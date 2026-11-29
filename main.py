@@ -2493,7 +2493,7 @@ def get_reverse_dcf(
             shares_outstanding = info.get("sharesOutstanding")
             beta               = info.get("beta") or 1.0
             market_cap         = info.get("marketCap")
-            total_debt, total_cash, _debt_note = resolve_debt_and_cash(info, balance_df)
+            total_debt, total_cash, _debt_note = resolve_debt_and_cash(info, None)
 
             # Pull latest income + cashflow statements
             inc_list = get_fmp_income(resolved, 3)
@@ -2527,7 +2527,8 @@ def get_reverse_dcf(
 
             income_df   = stock.financials
             cashflow_df = stock.cashflow
-
+            balance_df  = stock.balance_sheet
+            
             if income_df is None or income_df.empty:
                 return {"error": "Income statement not available for this ticker (yfinance)."}
             if cashflow_df is None or cashflow_df.empty:
@@ -2651,7 +2652,7 @@ def get_reverse_dcf(
             })
 
         interpretation = (
-            "The market is pricing in HIGH growth expectations — stock may be expensive unless growth materializes."
+            "The market is pricing in HIGH growth expectations, so the stock may be expensive unless growth materializes."
             if implied_growth > 0.15 else
             "The market expects MODERATE growth — fairly valued if historical growth continues."
             if implied_growth > 0.05 else
