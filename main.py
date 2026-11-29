@@ -2523,11 +2523,11 @@ def get_reverse_dcf(
             shares_outstanding = info.get("sharesOutstanding")
             beta               = info.get("beta", 1.0) or 1.0
             market_cap         = info.get("marketCap")
+            balance_df         = stock.balance_sheet
             total_debt, total_cash, _debt_note = resolve_debt_and_cash(info, balance_df)
 
             income_df   = stock.financials
             cashflow_df = stock.cashflow
-            balance_df  = stock.balance_sheet
             
             if income_df is None or income_df.empty:
                 return {"error": "Income statement not available for this ticker (yfinance)."}
