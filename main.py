@@ -317,12 +317,12 @@ def get_valuation(
                         return None
             return None
  
-        current_price = info.get("currentPrice")
+        current_price      = info.get("currentPrice") or info.get("regularMarketPrice")
         eps           = info.get("trailingEps") or 0.0
         beta          = info.get("beta") or 1.0
         beta          = max(0.5, min(float(beta), 2.5))  # sanity clamp
         book_value    = info.get("bookValue")
-        shares        = info.get("sharesOutstanding")
+        shares_outstanding = info.get("sharesOutstanding") or info.get("impliedSharesOutstanding")
         market_cap    = info.get("marketCap") or (
             current_price * shares if current_price and shares else None)
         pe_ratio      = info.get("trailingPE") or (
@@ -515,7 +515,7 @@ def get_financials(
         info, income_df, balance_df, cashflow_df, data_source = get_company_data(
             ticker=ticker, market=market, source=source
         )
-        shares = info.get("sharesOutstanding")
+        shares_outstanding = info.get("sharesOutstanding") or info.get("impliedSharesOutstanding")
  
         def df_to_serializable(df, n=6):
             if df is None or df.empty:
@@ -654,7 +654,7 @@ def get_convergence(
  
         # ── Info fields ───────────────────────────────────────────────────────
         current_price      = info.get("currentPrice") or info.get("regularMarketPrice")
-        shares_outstanding = info.get("sharesOutstanding")
+        shares_outstanding = info.get("sharesOutstanding") or info.get("impliedSharesOutstanding")
         beta               = info.get("beta", 1.0) or 1.0
         market_cap         = info.get("marketCap")
         total_debt, total_cash, _debt_note = resolve_debt_and_cash(info, balance_df)
@@ -1323,8 +1323,8 @@ def get_dcf(
             return {"error": f"Could not fetch financial data: {fetch_err}"}
 
         # ── Info fields ───────────────────────────────────────────────────────
-        current_price      = info.get("currentPrice")
-        shares_outstanding = info.get("sharesOutstanding")
+        current_price      = info.get("currentPrice") or info.get("regularMarketPrice")
+        shares_outstanding = info.get("sharesOutstanding") or info.get("impliedSharesOutstanding")
         beta               = info.get("beta", 1.0) or 1.0
         # ── Beta: prefer OUR OWN computed value over the external one ───────
         # yfinance reported beta 0.162 for ExxonMobil (real: ~0.9-1.1), which
@@ -2489,8 +2489,8 @@ def get_reverse_dcf(
             if not info:
                 return {"error": f"FMP returned no data for {resolved}"}
 
-            current_price      = info.get("currentPrice")
-            shares_outstanding = info.get("sharesOutstanding")
+            current_price      = info.get("currentPrice") or info.get("regularMarketPrice")
+            shares_outstanding = info.get("sharesOutstanding") or info.get("impliedSharesOutstanding")
             beta               = info.get("beta") or 1.0
             market_cap         = info.get("marketCap")
             total_debt, total_cash, _debt_note = resolve_debt_and_cash(info, None)
@@ -2519,8 +2519,8 @@ def get_reverse_dcf(
         else:
             stock = yf.Ticker(resolved)
             info  = stock.info
-            current_price      = info.get("currentPrice")
-            shares_outstanding = info.get("sharesOutstanding")
+            current_price      = info.get("currentPrice") or info.get("regularMarketPrice")
+            shares_outstanding = info.get("sharesOutstanding") or info.get("impliedSharesOutstanding")
             beta               = info.get("beta", 1.0) or 1.0
             market_cap         = info.get("marketCap")
             balance_df         = stock.balance_sheet
@@ -2561,8 +2561,11 @@ def get_reverse_dcf(
             base_depr    = abs(sf(cashflow_df, depr_row) or 0)
             base_capex_proxy = base_depr
 
-        if not current_price or not shares_outstanding or not base_revenue:
-            return {"error": "Insufficient data for Reverse DCF."}
+        _missing = [name for name, val in [("current price", current_price),
+                                           ("shares outstanding", shares_outstanding),
+                                           ("base revenue", base_revenue)] if not val]
+        if _missing:
+            return {"error": f"Insufficient data for Reverse DCF. Missing: {', '.join(_missing)}."}
 
         # Use market_cap as the equity target (avoids shares_outstanding precision issues)
         # Add back debt, subtract cash to get implied EV, then solve for growth
@@ -4082,7 +4085,7 @@ def get_quality(
 
         # ── Owner Earnings (Buffett 1986) ────────────────────────────────────
         owner = None
-        shares = info.get("sharesOutstanding")
+        shares_outstanding = info.get("sharesOutstanding") or info.get("impliedSharesOutstanding")
         ni_now = newest(ni)
         if ni_now is not None and shares:
             d0 = newest(depr) or 0
@@ -4565,7 +4568,7 @@ def validate_financials(info, income_df, balance_df, cashflow_df, market="us"):
                        f"inputs are inconsistent; refusing to value."), warnings
 
     # ── 4. Shares outstanding required for a per-share value ─────────────────
-    shares = info.get("sharesOutstanding")
+    shares_outstanding = info.get("sharesOutstanding") or info.get("impliedSharesOutstanding")
     if not shares or shares <= 0:
         return False, "Shares outstanding unavailable - per-share value cannot be derived.", warnings
 
@@ -5120,7 +5123,7 @@ def get_residual_income(
         info, income_df, balance_df, cashflow_df, data_source = get_company_data(
             ticker=ticker, market=market, source="auto")
 
-        shares = info.get("sharesOutstanding")
+        shares_outstanding = info.get("sharesOutstanding") or info.get("impliedSharesOutstanding")
         if not shares or shares <= 0:
             return {"error": "Shares outstanding unavailable — cannot compute a "
                              "per-share value."}
@@ -5251,7 +5254,7 @@ def get_residual_income(
         value_mos    = value_ps * (1 - margin_of_safety)
         bvps         = bv0 / shares
 
-        price = info.get("currentPrice")
+        price = info.get("currentPrice") or info.get("regularMarketPrice")
         upside = ((value_ps - price) / price * 100) if price and price > 0 else None
         verdict = (None if upside is None else
                    "Potentially Undervalued" if upside > 20 else
