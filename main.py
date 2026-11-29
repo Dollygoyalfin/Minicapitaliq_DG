@@ -322,7 +322,7 @@ def get_valuation(
         beta          = info.get("beta") or 1.0
         beta          = max(0.5, min(float(beta), 2.5))  # sanity clamp
         book_value    = info.get("bookValue")
-        shares_outstanding = info.get("sharesOutstanding") or info.get("impliedSharesOutstanding")
+        shares        = info.get("sharesOutstanding") or info.get("impliedSharesOutstanding")
         market_cap    = info.get("marketCap") or (
             current_price * shares if current_price and shares else None)
         pe_ratio      = info.get("trailingPE") or (
@@ -515,7 +515,7 @@ def get_financials(
         info, income_df, balance_df, cashflow_df, data_source = get_company_data(
             ticker=ticker, market=market, source=source
         )
-        shares_outstanding = info.get("sharesOutstanding") or info.get("impliedSharesOutstanding")
+        shares = info.get("sharesOutstanding") or info.get("impliedSharesOutstanding")
  
         def df_to_serializable(df, n=6):
             if df is None or df.empty:
@@ -4085,7 +4085,7 @@ def get_quality(
 
         # ── Owner Earnings (Buffett 1986) ────────────────────────────────────
         owner = None
-        shares_outstanding = info.get("sharesOutstanding") or info.get("impliedSharesOutstanding")
+        shares = info.get("sharesOutstanding") or info.get("impliedSharesOutstanding")
         ni_now = newest(ni)
         if ni_now is not None and shares:
             d0 = newest(depr) or 0
@@ -4568,7 +4568,7 @@ def validate_financials(info, income_df, balance_df, cashflow_df, market="us"):
                        f"inputs are inconsistent; refusing to value."), warnings
 
     # ── 4. Shares outstanding required for a per-share value ─────────────────
-    shares_outstanding = info.get("sharesOutstanding") or info.get("impliedSharesOutstanding")
+    shares = info.get("sharesOutstanding") or info.get("impliedSharesOutstanding")
     if not shares or shares <= 0:
         return False, "Shares outstanding unavailable - per-share value cannot be derived.", warnings
 
@@ -5123,7 +5123,7 @@ def get_residual_income(
         info, income_df, balance_df, cashflow_df, data_source = get_company_data(
             ticker=ticker, market=market, source="auto")
 
-        shares_outstanding = info.get("sharesOutstanding") or info.get("impliedSharesOutstanding")
+        shares = info.get("sharesOutstanding") or info.get("impliedSharesOutstanding")
         if not shares or shares <= 0:
             return {"error": "Shares outstanding unavailable — cannot compute a "
                              "per-share value."}
