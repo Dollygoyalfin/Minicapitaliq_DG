@@ -1405,7 +1405,7 @@
 
       const scen = (d.scenarios || []).map(s => `
         <tr><td class="mono">${s.growth_rate ?? s.growth ?? "-"}%</td>
-            <td class="mono">${cur}${(s.implied_value ?? s.value ?? 0).toLocaleString()}</td>
+            <td class="mono">${cur}${(s.intrinsic_per_share ?? s.implied_value ?? 0).toLocaleString()}</td>
             <td style="font-size:0.78rem;opacity:0.7">${s.verdict ?? s.label ?? ""}</td></tr>`).join("");
 
       document.getElementById("reversedcf-results").innerHTML = `
@@ -1428,7 +1428,7 @@
           ${scen ? `<div style="margin-top:16px;font-weight:600;font-size:0.88rem">Scenarios</div>
             <table style="width:100%;border-collapse:collapse;font-size:0.85rem;margin-top:6px">
               <thead><tr style="opacity:0.6;font-size:0.75rem;text-align:left">
-                <th>Growth</th><th>Implied value</th><th></th></tr></thead>
+                <th>Growth</th><th>Value per share</th><th></th></tr></thead>
               <tbody>${scen}</tbody></table>` : ""}
           <div style="margin-top:12px;font-size:0.7rem;opacity:0.5">
             Compare the implied rate against the company's actual historical growth
