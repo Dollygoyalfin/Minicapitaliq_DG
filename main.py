@@ -2467,7 +2467,6 @@ def get_dcf(
 # ─────────────────────────────────────────────────────────────────────────────
 
 """
-"""
 REVERSE DCF v2 (1 Dec 2026). Replaces the whole @app.get("/reverse-dcf") function.
 
 What changed from v1:
