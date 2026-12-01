@@ -2662,7 +2662,7 @@ def get_reverse_dcf(
         return {
             "ticker":               resolved,
             "market":               market,
-            "data_source":          "FMP" if use_fmp else "yfinance",
+            "data_source":          data_source if not use_fmp else "FMP",
             "debt_note":            _debt_note,
             "current_price":        current_price,
             "implied_growth_rate":  round(implied_growth * 100, 2),
@@ -2671,14 +2671,14 @@ def get_reverse_dcf(
             "projection_years":     projection_years,
             "interpretation":       interpretation,
             "scenarios":            scenarios,
-            "debug_shares_outstanding":   shares_outstanding,
-            "debug_market_cap":           market_cap,
-            "debug_target_equity":        target_equity,
-            "debug_equity_at_implied":    round(compute_equity_value(implied_growth), 0),
-            "debug_total_cash":           total_cash,
-            "debug_total_debt":           total_debt,
-            "debug_base_revenue":         base_revenue,
-       }
+            "debug_shares_outstanding": shares_outstanding,
+            "debug_market_cap":         market_cap,
+            "debug_target_equity":      target_equity,
+            "debug_equity_at_implied":  round(compute_equity_value(implied_growth), 0),
+            "debug_total_cash":         total_cash,
+            "debug_total_debt":         total_debt,
+            "debug_base_revenue":       base_revenue,
+        }
     except Exception as e:
         return {"error": str(e)}
 
