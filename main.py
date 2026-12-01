@@ -2466,222 +2466,352 @@ def get_dcf(
 #  /reverse-dcf  — What growth rate does the current price imply?
 # ─────────────────────────────────────────────────────────────────────────────
 
+"""
+REVERSE DCF v2 (1 Dec 2026). Replaces the whole @app.get("/reverse-dcf") function.
+
+What changed from v1:
+  1. Risk-free rate and equity risk premium are set by market (India 6.5% and 6%,
+     US 4% and 5%). Change the defaults in one place if the yields move.
+  2. Capex is taken from the cash flow statement (3-year average as % of
+     revenue). Depreciation is subtracted to get NET investment, so growth
+     reinvests cash the way a real company does. v1 used depreciation as a
+     stand-in for capex, which overstated free cash flow.
+  3. Operating margin is an explicit input (3-year average of operating income
+     over revenue) and is held constant. v1 let margins expand with growth.
+  4. Growth fades linearly from the implied starting rate to the terminal rate
+     over the projection years. v1 dropped straight to the terminal rate.
+  5. A grid shows the implied growth for WACC -1%, base, +1%, so you can see
+     how sensitive the answer is.
+
+Every value used is returned under "assumptions", so the inputs can be audited.
+"""
+
+# ---------------------------------------------------------------------------
+# PURE CORE: no data access, testable on its own. The endpoint below feeds it.
+# ---------------------------------------------------------------------------
+
+def _reverse_dcf_core(base_revenue, margin, net_capex_pct, tax_rate,
+                      total_cash, total_debt, target_equity,
+                      wacc, terminal_growth_rate, projection_years,
+                      nwc_pct=0.0, terminal_roic=None,
+                      lo=-0.50, hi=1.50):
+    """Return (implied_growth, equity_at(g), path(g)).
+
+    margin:         operating margin before tax, held constant.
+    net_capex_pct:  (capex - depreciation) as a share of revenue.
+    Growth path:    g_t fades linearly from the starting rate g (year 1) to
+                    terminal_growth_rate (final year).
+    """
+    n = max(int(projection_years), 1)
+    nopat_margin = margin * (1 - tax_rate)
+
+    def growth_path(g):
+        if n == 1:
+            return [g]
+        return [g + (terminal_growth_rate - g) * (t / (n - 1)) for t in range(n)]
+
+    # Terminal reinvestment: growth must be funded. Reinvestment rate = g / ROIC,
+    # so the terminal cash flow is NOPAT x (1 - g / ROIC). ROIC must beat g.
+    roic = max(terminal_roic if terminal_roic else wacc + 0.03, terminal_growth_rate + 0.01)
+
+    def equity_at(g):
+        rev = base_revenue
+        prev = base_revenue
+        pv = 0.0
+        for t, gt in enumerate(growth_path(g), start=1):
+            rev = prev * (1 + gt)
+            # explicit years: net capex plus working capital build on the revenue increase
+            fcff = rev * (nopat_margin - net_capex_pct) - nwc_pct * (rev - prev)
+            pv += fcff / ((1 + wacc) ** t)
+            prev = rev
+        if wacc <= terminal_growth_rate:
+            tv = 0.0
+        else:
+            nopat_next = rev * (1 + terminal_growth_rate) * nopat_margin
+            fcff_next = nopat_next * (1 - terminal_growth_rate / roic)
+            tv = fcff_next / (wacc - terminal_growth_rate)
+        pv += tv / ((1 + wacc) ** n)
+        return pv + total_cash - total_debt
+
+    # Binary search for the starting growth rate that matches the market value.
+    a, b = lo, hi
+    implied = None
+    for _ in range(100):
+        mid = (a + b) / 2
+        eq = equity_at(mid)
+        if abs(eq - target_equity) < target_equity * 0.0005:
+            implied = mid
+            break
+        if eq < target_equity:
+            a = mid
+        else:
+            b = mid
+    if implied is None:
+        implied = (a + b) / 2
+    return implied, equity_at, growth_path
+
+
+def _wacc(market_cap, total_debt, beta, rf, erp, kd_spread, tax_rate):
+    cost_equity = rf + beta * erp
+    cost_debt = (rf + kd_spread) * (1 - tax_rate)
+    e = market_cap if market_cap else 1.0
+    d = total_debt if total_debt else 0.0
+    cap = e + d
+    if cap <= 0:
+        return cost_equity
+    return (e / cap) * cost_equity + (d / cap) * cost_debt
+
+
+# ---------------------------------------------------------------------------
+# ENDPOINT
+# ---------------------------------------------------------------------------
+
+def _rows_by_year(df, *keywords):
+    """Return {column: value} for the first row whose label contains all keywords."""
+    if df is None or getattr(df, "empty", True):
+        return None
+    for idx in df.index:
+        label = str(idx).lower()
+        if all(k in label for k in keywords):
+            return {c: df.loc[idx, c] for c in df.columns}
+    return None
+
+
+def _finite(v):
+    try:
+        f = float(v)
+    except (TypeError, ValueError):
+        return None
+    return f if f == f and abs(f) != float("inf") else None
+
+
 @app.get("/reverse-dcf")
 def get_reverse_dcf(
     ticker: str = Query(...),
     market: str = Query("us"),
     advanced: bool = Query(False),
-    risk_free_rate: float = Query(0.04),
-    market_return: float = Query(0.10),
+    risk_free_rate: float = Query(None, description="Default: 6.5% India, 4% US"),
+    equity_risk_premium: float = Query(None, description="Default: 6% India, 5% US"),
     terminal_growth_rate: float = Query(0.03),
     projection_years: int = Query(5),
 ):
-    """
-    Reverse DCF: given the current market price, solve for the implied
-    revenue growth rate that justifies it.
-    Uses binary search over growth_rate in [-10%, +100%].
-    """
+    """Reverse DCF v2: the starting revenue growth the current price implies."""
     try:
         resolved, use_fmp = resolve_ticker(ticker, market, advanced)
+        is_india = str(market).lower() == "india"
+
+        rf  = risk_free_rate if risk_free_rate is not None else (0.065 if is_india else 0.04)
+        erp = equity_risk_premium if equity_risk_premium is not None else (0.06 if is_india else 0.05)
+        kd_spread = 0.015
 
         if use_fmp:
             info = get_fmp_profile(resolved)
             if not info:
                 return {"error": f"FMP returned no data for {resolved}"}
-
-            current_price      = info.get("currentPrice") or info.get("regularMarketPrice")
-            shares_outstanding = info.get("sharesOutstanding") or info.get("impliedSharesOutstanding")
-            beta               = info.get("beta") or 1.0
-            market_cap         = info.get("marketCap")
-            total_debt, total_cash, _debt_note = resolve_debt_and_cash(info, None)
-
-            # Pull latest income + cashflow statements
             inc_list = get_fmp_income(resolved, 3)
-            cf_list  = get_fmp_cashflow(resolved, 1)
-
+            cf_list = get_fmp_cashflow(resolved, 1)
             if not inc_list:
                 return {"error": f"FMP income data unavailable for {resolved}"}
-
-            inc0 = inc_list[0]
-            base_revenue = float(inc0.get("revenue") or 0)
-            cogs         = float(inc0.get("costOfRevenue") or 0)
-            sgna         = float(inc0.get("operatingExpenses") or 0)
-            base_opex    = (cogs + sgna) if (cogs + sgna) > 0 else float(inc0.get("costAndExpenses") or 0)
-
-            pretax   = float(inc0.get("incomeBeforeTax") or 0)
-            tax_prov = float(inc0.get("incomeTaxExpense") or 0)
-            avg_tax_rate = max(0.05, min(abs(tax_prov / pretax), 0.40)) if pretax != 0 else 0.25
-
-            cf0 = cf_list[0] if cf_list else {}
-            base_depr        = abs(float(cf0.get("depreciationAndAmortization") or 0))
-            base_capex_proxy = abs(float(cf0.get("capitalExpenditure") or 0)) or base_depr
-
+            balance_df = None
+            income_df = None
+            cashflow_df = None
+            data_source = "FMP"
         else:
             info, income_df, balance_df, cashflow_df, data_source = get_company_data(
                 ticker=ticker, market=market, source="auto"
             )
-            current_price      = info.get("currentPrice") or info.get("regularMarketPrice")
-            shares_outstanding = info.get("sharesOutstanding") or info.get("impliedSharesOutstanding")
-            beta               = info.get("beta", 1.0) or 1.0
-            market_cap         = info.get("marketCap")
-            total_debt, total_cash, _debt_note = resolve_debt_and_cash(info, balance_df)
 
-            if income_df is None or income_df.empty:
-                return {"error": "Income statement not available for this ticker."}
-            if cashflow_df is None or cashflow_df.empty:
-                return {"error": "Cash flow statement not available for this ticker."}
-                
-            def find_row(df, *kw):
-                for idx in df.index:
-                    if all(k.lower() in idx.lower() for k in kw):
-                        return idx
-                return None
+        current_price      = _finite(info.get("currentPrice") or info.get("regularMarketPrice"))
+        shares_outstanding = _finite(info.get("sharesOutstanding") or info.get("impliedSharesOutstanding"))
+        market_cap         = _finite(info.get("marketCap"))
+        beta               = _finite(info.get("beta")) or 1.0
+        beta_missing       = _finite(info.get("beta")) is None
+        total_debt, total_cash, _debt_note = resolve_debt_and_cash(
+            info, balance_df if not use_fmp else None)
 
-            def sf(df, row, col=0):
-                if row is None: return None
-                try:
-                    v = df.loc[row].iloc[col]
-                    return float(v) if v is not None and str(v) != "nan" else None
-                except: return None
+        target_equity = market_cap or (current_price * shares_outstanding
+                                       if current_price and shares_outstanding else None)
 
-            rev_row  = find_row(income_df, "total revenue") or find_row(income_df, "revenue")
-            opex_row = find_row(income_df, "total operating expenses") or find_row(income_df, "cost of revenue")
-            tax_row  = find_row(income_df, "tax", "provision")
-            pre_row  = find_row(income_df, "pretax")
-            depr_row = find_row(cashflow_df, "depreciation")
+        notes = []
+        if beta_missing:
+            notes.append("Beta not available from the data source; default 1.0 used. Check it against a published beta.")
+        assumptions = {"risk_free_rate": rf, "equity_risk_premium": erp,
+                       "beta": beta, "cost_of_debt_spread": kd_spread,
+                       "terminal_growth_rate": terminal_growth_rate}
 
-            base_revenue = sf(income_df, rev_row) or 0
-            base_opex    = abs(sf(income_df, opex_row) or 0)
-            pretax_v     = sf(income_df, pre_row) or 0
-            tax_v        = sf(income_df, tax_row) or 0
-            avg_tax_rate = max(0.05, min(abs(tax_v / pretax_v), 0.40)) if pretax_v != 0 else 0.25
-            base_depr    = abs(sf(cashflow_df, depr_row) or 0)
-            base_capex_proxy = base_depr
+        if use_fmp:
+            inc0 = inc_list[0]
+            nwc_pct = 0.0
+            rev_now = _finite(inc0.get("revenue")) or 0.0
+            op_inc = _finite(inc0.get("operatingIncome"))
+            pretax = _finite(inc0.get("incomeBeforeTax")) or 0.0
+            tax_prov = _finite(inc0.get("incomeTaxExpense")) or 0.0
+            margin = (op_inc / rev_now) if (op_inc is not None and rev_now) else None
+            tax_rate = max(0.05, min(abs(tax_prov / pretax), 0.40)) if pretax else 0.25
+            cf0 = cf_list[0] if cf_list else {}
+            capex_now = abs(_finite(cf0.get("capitalExpenditure")) or 0.0)
+            dep_now = abs(_finite(cf0.get("depreciationAndAmortization")) or 0.0)
+            base_revenue = rev_now
+            capex_pct = capex_now / rev_now if rev_now else 0.0
+            dep_pct = dep_now / rev_now if rev_now else 0.0
+            nwc_pct = 0.0
+            notes.append("FMP: capex and margin from the latest year only (3-year averages need the full history).")
+            notes.append("FMP: working capital not modelled (no balance sheet loaded on this path).")
+        else:
+            rev_row = _rows_by_year(income_df, "total revenue") or _rows_by_year(income_df, "revenue")
+            opinc_row = _rows_by_year(income_df, "operating income")
+            pretax_row = _rows_by_year(income_df, "pretax")
+            tax_row = _rows_by_year(income_df, "tax", "provision")
+            capex_row = _rows_by_year(cashflow_df, "capital expenditure")
+            dep_row = _rows_by_year(cashflow_df, "depreciation")
 
-        _missing = [name for name, val in [("current price", current_price),
-                                           ("shares outstanding", shares_outstanding),
-                                           ("base revenue", base_revenue)] if not val]
-        if _missing:
-            return {"error": f"Insufficient data for Reverse DCF. Missing: {', '.join(_missing)}."}
+            if not rev_row:
+                return {"error": "Revenue not found in the income statement for this company."}
+            years = [c for c in income_df.columns if _finite(rev_row.get(c))]
+            years = years[:3]
+            if not years:
+                return {"error": "No usable revenue years for this company."}
+            base_revenue = _finite(rev_row[years[0]])
 
-        # Use market_cap as the equity target (avoids shares_outstanding precision issues)
-        # Add back debt, subtract cash to get implied EV, then solve for growth
-        target_equity = market_cap if market_cap else (current_price * shares_outstanding if (current_price and shares_outstanding) else None)
+            margins, taxes, capexes, deps = [], [], [], []
+            for c in years:
+                rv = _finite(rev_row.get(c))
+                if not rv:
+                    continue
+                if opinc_row and _finite(opinc_row.get(c)) is not None:
+                    margins.append(_finite(opinc_row[c]) / rv)
+                if pretax_row and tax_row:
+                    p = _finite(pretax_row.get(c)); t = _finite(tax_row.get(c))
+                    if p and t is not None:
+                        taxes.append(max(0.05, min(abs(t / p), 0.40)))
+                if capex_row and c in capex_row and _finite(capex_row.get(c)) is not None:
+                    capexes.append(abs(_finite(capex_row[c])) / rv)
+                if dep_row and c in dep_row and _finite(dep_row.get(c)) is not None:
+                    deps.append(abs(_finite(dep_row[c])) / rv)
+
+            if margins:
+                margin = sum(margins) / len(margins)
+                notes.append(f"Operating margin: average of {len(margins)} year(s) of operating income.")
+            else:
+                margin = None
+                notes.append("Operating income not found; margin cannot be computed.")
+            tax_rate = sum(taxes) / len(taxes) if taxes else 0.25
+            if capexes:
+                capex_pct = sum(capexes) / len(capexes)
+                dep_pct = (sum(deps) / len(deps)) if deps else 0.0
+                notes.append(f"Capex: average of {len(capexes)} year(s) from the cash flow statement.")
+            else:
+                dep_pct = (sum(deps) / len(deps)) if deps else 0.0
+                capex_pct = dep_pct
+                notes.append("WARNING: capex not found in the cash flow statement; using depreciation as a stand-in, which overstates free cash flow for capex-heavy companies.")
+
+            # Working capital: operating current assets less operating current liabilities,
+            # as a share of latest revenue. Cash and current debt are excluded.
+            nwc_pct = 0.0
+            ca_row = _rows_by_year(balance_df, "current assets")
+            cl_row = _rows_by_year(balance_df, "current liabilities")
+            cash_row_b = _rows_by_year(balance_df, "cash")
+            cdebt_row = _rows_by_year(balance_df, "current debt")
+            bcol = years[0] if (balance_df is not None and years[0] in balance_df.columns) else (
+                balance_df.columns[0] if balance_df is not None and len(balance_df.columns) else None)
+            ca = _finite(ca_row.get(bcol)) if (ca_row and bcol is not None) else None
+            cl = _finite(cl_row.get(bcol)) if (cl_row and bcol is not None) else None
+            cash_b = _finite(cash_row_b.get(bcol)) if (cash_row_b and bcol is not None) else 0.0
+            cdebt = _finite(cdebt_row.get(bcol)) if (cdebt_row and bcol is not None) else 0.0
+            if ca is not None and cl is not None and base_revenue:
+                nwc_pct = max(-0.5, min(0.5, ((ca - (cash_b or 0.0)) - (cl - (cdebt or 0.0))) / base_revenue))
+                notes.append(f"Working capital: {round(nwc_pct * 100, 2)}% of revenue, held as a constant share of revenue growth.")
+            else:
+                notes.append("WARNING: current assets or liabilities not found; working capital set to zero.")
+
+        missing = [name for name, val in [("current price", current_price),
+                                          ("shares outstanding", shares_outstanding),
+                                          ("base revenue", base_revenue),
+                                          ("operating margin", margin)] if not val]
+        if missing:
+            return {"error": f"Insufficient data for Reverse DCF. Missing: {', '.join(missing)}."}
         if not target_equity or target_equity <= 0:
-            return {"error": "Cannot determine market cap — check ticker."}
+            return {"error": "Cannot determine market cap for this ticker."}
 
-        # Guard: base_opex=0 causes div/zero in terminal formula
-        if base_revenue == 0:
-            return {"error": "Base revenue is zero — cannot run Reverse DCF."}
-        safe_base_opex = base_opex if base_opex > 0 else base_revenue * 0.6
+        tax_rate = _finite(tax_rate) or 0.25
+        net_capex_pct = capex_pct - dep_pct
+        assumptions.update({"operating_margin": round(margin * 100, 2),
+                            "tax_rate": round(tax_rate * 100, 2),
+                            "capex_pct_revenue": round(capex_pct * 100, 2),
+                            "depreciation_pct_revenue": round(dep_pct * 100, 2),
+                            "net_investment_pct_revenue": round(net_capex_pct * 100, 2)})
 
-        cost_of_equity = risk_free_rate + beta * (market_return - risk_free_rate)
-        equity_val     = market_cap if market_cap else 1
-        debt_val       = total_debt if total_debt else equity_val * 0.2
-        total_capital  = equity_val + debt_val
-        wacc = (
-            (equity_val / total_capital) * cost_of_equity +
-            (debt_val   / total_capital) * 0.06 * (1 - avg_tax_rate)
-        )
-
+        wacc = _wacc(target_equity, total_debt, beta, rf, erp, kd_spread, tax_rate)
         if wacc <= terminal_growth_rate:
             return {"error": "WACC must be greater than terminal growth rate."}
 
-        # target_equity already set above from market_cap — do NOT recompute here
-        def compute_equity_value(growth_rate: float) -> float:
-            """Returns equity value = EV + cash - debt"""
-            g = max(min(growth_rate, 1.0), -0.5)
-            pv_total  = 0.0
-            prev_rev  = base_revenue
-            prev_opex = safe_base_opex
+        terminal_roic = wacc + 0.03
+        assumptions.update({"working_capital_pct_revenue": round(nwc_pct * 100, 2),
+                            "terminal_roic": round(terminal_roic * 100, 2)})
+        notes.append("Terminal reinvestment = growth / ROIC, with terminal ROIC set at WACC + 3 points (assumption).")
 
-            for yr in range(1, projection_years + 1):
-                rev    = prev_rev  * (1 + g)
-                opex   = prev_opex * (1 + g * 0.9)  # opex grows slightly slower than revenue
-                nop_at = (rev - opex) * (1 - avg_tax_rate)
-                capex  = base_capex_proxy * (1 + g * 0.5)   # capex scales with growth
-                fcff   = nop_at - capex
-                pv_total += fcff / ((1 + wacc) ** yr)
-                prev_rev  = rev
-                prev_opex = opex
+        implied, equity_at, growth_path = _reverse_dcf_core(
+            base_revenue, margin, net_capex_pct, tax_rate, total_cash or 0.0,
+            total_debt or 0.0, target_equity, wacc, terminal_growth_rate, projection_years,
+            nwc_pct=nwc_pct, terminal_roic=terminal_roic)
 
-            # Terminal value
-            term_rev   = prev_rev  * (1 + terminal_growth_rate)
-            term_opex  = prev_opex * (1 + terminal_growth_rate)
-            term_fcff  = (term_rev - term_opex) * (1 - avg_tax_rate) - base_capex_proxy
-            if wacc <= terminal_growth_rate:
-                tv = 0
-            else:
-                tv = term_fcff / (wacc - terminal_growth_rate)
-            pv_total += tv / ((1 + wacc) ** projection_years)
+        def per_share(g):
+            return equity_at(g) / shares_outstanding
 
-            return pv_total + total_cash - total_debt
-
-        # Binary search: find growth_rate where compute_equity_value ≈ market_cap
-        lo, hi = -0.10, 1.50
-        implied_growth = None
-        for _ in range(80):
-            mid = (lo + hi) / 2
-            eq  = compute_equity_value(mid)
-            diff = eq - target_equity
-            if abs(diff) < target_equity * 0.0005:
-                implied_growth = mid
-                break
-            if eq < target_equity:
-                lo = mid
-            else:
-                hi = mid
-        if implied_growth is None:
-            implied_growth = (lo + hi) / 2
-
-        # Scenarios
         scenarios = []
-        for label, g in [("Bear (-5%)", implied_growth - 0.05),
-                          ("Bear (-2%)", implied_growth - 0.02),
-                          ("Base (Implied)", implied_growth),
-                          ("Bull (+2%)", implied_growth + 0.02),
-                          ("Bull (+5%)", implied_growth + 0.05)]:
-            eq   = compute_equity_value(g)
-            ivps = eq / shares_outstanding if shares_outstanding else None
+        for label, g in [("Bear (-5%)", implied - 0.05), ("Bear (-2%)", implied - 0.02),
+                         ("Base (Implied)", implied),
+                         ("Bull (+2%)", implied + 0.02), ("Bull (+5%)", implied + 0.05)]:
+            ivps = per_share(g)
             scenarios.append({
-                "scenario":             label,
-                "growth_rate":          round(g * 100, 2),
-                "implied_equity_value": round(eq, 0),
-                "intrinsic_per_share":  round(ivps, 2) if ivps else None,
-                "vs_current_price":     round(((ivps - current_price) / current_price) * 100, 1) if ivps and current_price else None,
+                "scenario": label,
+                "growth_rate": round(g * 100, 2),
+                "implied_equity_value": round(equity_at(g), 0),
+                "intrinsic_per_share": round(ivps, 2),
+                "vs_current_price": round((ivps - current_price) / current_price * 100, 1),
             })
 
-        interpretation = (
-            "The market is pricing in HIGH growth expectations, so the stock may be expensive unless growth materializes."
-            if implied_growth > 0.15 else
-            "The market expects MODERATE growth — fairly valued if historical growth continues."
-            if implied_growth > 0.05 else
-            "The market expects LOW or NO growth — potential value opportunity if business improves."
-        )
+        grid = []
+        for dw in (-0.01, 0.0, 0.01):
+            w = wacc + dw
+            if w <= terminal_growth_rate:
+                continue
+            g_w, _, _ = _reverse_dcf_core(base_revenue, margin, net_capex_pct, tax_rate,
+                                          total_cash or 0.0, total_debt or 0.0, target_equity,
+                                          w, terminal_growth_rate, projection_years,
+                                          nwc_pct=nwc_pct, terminal_roic=w + 0.03)
+            grid.append({"wacc": round(w * 100, 2), "implied_growth_rate": round(g_w * 100, 2)})
+
+        path = [round(x * 100, 2) for x in growth_path(implied)]
+
+        if implied > 0.15:
+            interpretation = ("The market is pricing in HIGH growth expectations, so the stock may be "
+                              "expensive unless growth materializes.")
+        elif implied > 0.05:
+            interpretation = "The market expects MODERATE growth, fairly valued if historical growth continues."
+        else:
+            interpretation = "The market expects LOW or NO growth, potential value opportunity if business improves."
 
         return {
-            "ticker":               resolved,
-            "market":               market,
-            "data_source":          data_source if not use_fmp else "FMP",
-            "debt_note":            _debt_note,
-            "current_price":        current_price,
-            "implied_growth_rate":  round(implied_growth * 100, 2),
-            "wacc_used":            round(wacc * 100, 2),
+            "ticker": resolved,
+            "market": market,
+            "data_source": data_source,
+            "debt_note": _debt_note,
+            "current_price": current_price,
+            "implied_growth_rate": round(implied * 100, 2),
+            "wacc_used": round(wacc * 100, 2),
             "terminal_growth_rate": round(terminal_growth_rate * 100, 2),
-            "projection_years":     projection_years,
-            "interpretation":       interpretation,
-            "scenarios":            scenarios,
-            "debug_shares_outstanding": shares_outstanding,
-            "debug_market_cap":         market_cap,
-            "debug_target_equity":      target_equity,
-            "debug_equity_at_implied":  round(compute_equity_value(implied_growth), 0),
-            "debug_total_cash":         total_cash,
-            "debug_total_debt":         total_debt,
-            "debug_base_revenue":       base_revenue,
+            "projection_years": projection_years,
+            "growth_path": path,
+            "interpretation": interpretation,
+            "scenarios": scenarios,
+            "grid": grid,
+            "assumptions": assumptions,
+            "notes": notes,
         }
+
     except Exception as e:
         return {"error": str(e)}
-
 
 # ─────────────────────────────────────────────────────────────────────────────
 #  /insider-transactions  — FMP for US, yfinance fallback for India
