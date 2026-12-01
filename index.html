@@ -1391,7 +1391,7 @@
     try {
       const d = await safeFetch(
         `${BASE}/reverse-dcf?ticker=${ticker}&market=${market}` +
-        `&risk_free_rate=0.04&market_return=0.10&terminal_growth_rate=0.03&projection_years=5`);
+        `&terminal_growth_rate=0.03&projection_years=5`);
       if (d.error) { setError("reversedcf-results", d.error); return; }
 
       const g   = d.implied_growth_rate;
@@ -1430,6 +1430,19 @@
               <thead><tr style="opacity:0.6;font-size:0.75rem;text-align:left">
                 <th>Growth</th><th>Value per share</th><th></th></tr></thead>
               <tbody>${scen}</tbody></table>` : ""}
+                    ${d.grid && d.grid.length ? `<div style="margin-top:16px;font-weight:600;font-size:0.88rem">Sensitivity to WACC</div>
+            <table style="width:100%;border-collapse:collapse;font-size:0.85rem;margin-top:6px">
+              <thead><tr style="opacity:0.6;font-size:0.75rem;text-align:left">
+                <th>WACC</th><th>Implied growth</th></tr></thead>
+              <tbody>${d.grid.map(x => `<tr><td class="mono">${x.wacc}%</td><td class="mono">${x.implied_growth_rate}%</td></tr>`).join("")}</tbody></table>` : ""}
+          ${d.assumptions ? `<details style="margin-top:14px;font-size:0.78rem">
+            <summary style="cursor:pointer;opacity:0.75">Assumptions and checks</summary>
+            <ul style="margin:8px 0 0 16px;line-height:1.6">
+              ${Object.entries(d.assumptions).map(([k, v]) => `<li>${k.replace(/_/g, " ")}: ${v}</li>`).join("")}
+            </ul>
+            <ul style="margin:6px 0 0 16px;line-height:1.6;opacity:0.85">
+              ${(d.notes || []).map(n => `<li>${n}</li>`).join("")}
+            </ul></details>` : ""}
           <div style="margin-top:12px;font-size:0.7rem;opacity:0.5">
             Compare the implied rate against the company's actual historical growth
             (see the Financials tab). A market assuming far more than the business
