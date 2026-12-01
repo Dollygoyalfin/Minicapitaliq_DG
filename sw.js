@@ -1,4 +1,4 @@
-// MiniTradeIQ Service Worker — v4
+// MiniTradeIQ Service Worker — v5
 //
 // Two rules, both learned the hard way:
 //
@@ -14,7 +14,7 @@
 //    only the files below are cached; anything else goes to the network,
 //    untouched. New endpoints need no changes here.
 
-const VERSION = "v4";
+const VERSION = "v5";
 const SHELL_CACHE = `minitradeiq-shell-${VERSION}`;
 const ASSET_CACHE = `minitradeiq-assets-${VERSION}`;
 const STATIC_ASSETS = ["/manifest.json", "/icon-192.png", "/icon-512.png"];
