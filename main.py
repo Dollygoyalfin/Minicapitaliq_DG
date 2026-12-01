@@ -2467,6 +2467,7 @@ def get_dcf(
 # ─────────────────────────────────────────────────────────────────────────────
 
 """
+"""
 REVERSE DCF v2 (1 Dec 2026). Replaces the whole @app.get("/reverse-dcf") function.
 
 What changed from v1:
@@ -2639,6 +2640,7 @@ def get_reverse_dcf(
                        "beta": beta, "cost_of_debt_spread": kd_spread,
                        "terminal_growth_rate": terminal_growth_rate}
 
+        income_labels = []
         if use_fmp:
             inc0 = inc_list[0]
             nwc_pct = 0.0
@@ -2659,7 +2661,14 @@ def get_reverse_dcf(
             notes.append("FMP: working capital not modelled (no balance sheet loaded on this path).")
         else:
             rev_row = _rows_by_year(income_df, "total revenue") or _rows_by_year(income_df, "revenue")
-            opinc_row = _rows_by_year(income_df, "operating income")
+            # Store and yfinance use different labels for operating profit.
+            opinc_row = (_rows_by_year(income_df, "operating income")
+                         or _rows_by_year(income_df, "operating profit")
+                         or _rows_by_year(income_df, "ebit")
+                         or _rows_by_year(income_df, "operating income loss"))
+            opex_row = (_rows_by_year(income_df, "total operating expenses")
+                        or _rows_by_year(income_df, "operating expenses"))
+            income_labels = [str(i) for i in income_df.index][:60] if income_df is not None else []
             pretax_row = _rows_by_year(income_df, "pretax")
             tax_row = _rows_by_year(income_df, "tax", "provision")
             capex_row = _rows_by_year(cashflow_df, "capital expenditure")
@@ -2680,6 +2689,9 @@ def get_reverse_dcf(
                     continue
                 if opinc_row and _finite(opinc_row.get(c)) is not None:
                     margins.append(_finite(opinc_row[c]) / rv)
+                elif opex_row and _finite(opex_row.get(c)) is not None:
+                    # no operating profit row: revenue less operating expenses
+                    margins.append((rv - abs(_finite(opex_row[c]))) / rv)
                 if pretax_row and tax_row:
                     p = _finite(pretax_row.get(c)); t = _finite(tax_row.get(c))
                     if p and t is not None:
@@ -2729,7 +2741,10 @@ def get_reverse_dcf(
                                           ("base revenue", base_revenue),
                                           ("operating margin", margin)] if not val]
         if missing:
-            return {"error": f"Insufficient data for Reverse DCF. Missing: {', '.join(missing)}."}
+            msg = f"Insufficient data for Reverse DCF. Missing: {', '.join(missing)}."
+            if "operating margin" in missing and not use_fmp:
+                msg += " Income statement rows found: " + "; ".join(income_labels)
+            return {"error": msg}
         if not target_equity or target_equity <= 0:
             return {"error": "Cannot determine market cap for this ticker."}
 
@@ -2812,7 +2827,6 @@ def get_reverse_dcf(
 
     except Exception as e:
         return {"error": str(e)}
-
 # ─────────────────────────────────────────────────────────────────────────────
 #  /insider-transactions  — FMP for US, yfinance fallback for India
 # ─────────────────────────────────────────────────────────────────────────────
