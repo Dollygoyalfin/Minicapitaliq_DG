@@ -2661,12 +2661,15 @@ def get_reverse_dcf(
         else:
             rev_row = _rows_by_year(income_df, "total revenue") or _rows_by_year(income_df, "revenue")
             # Store and yfinance use different labels for operating profit.
-            opinc_row = (_rows_by_year(income_df, "operating income")
-                         or _rows_by_year(income_df, "operating profit")
-                         or _rows_by_year(income_df, "ebit")
-                         or _rows_by_year(income_df, "operating income loss"))
-            opex_row = (_rows_by_year(income_df, "total operating expenses")
-                        or _rows_by_year(income_df, "operating expenses"))
+            # Each year takes its value from the first candidate row that has one,
+            # so a row that is blank for recent years does not block the others.
+            op_rows = [r for r in (_rows_by_year(income_df, "operating income"),
+                                   _rows_by_year(income_df, "operating profit"),
+                                   _rows_by_year(income_df, "ebit"),
+                                   _rows_by_year(income_df, "operating income loss")) if r]
+            exp_rows = [r for r in (_rows_by_year(income_df, "total operating expenses"),
+                                    _rows_by_year(income_df, "operating expenses"),
+                                    _rows_by_year(income_df, "total expenses")) if r]
             income_labels = [str(i) for i in income_df.index][:60] if income_df is not None else []
             pretax_row = _rows_by_year(income_df, "pretax")
             tax_row = _rows_by_year(income_df, "tax", "provision")
@@ -2686,11 +2689,15 @@ def get_reverse_dcf(
                 rv = _finite(rev_row.get(c))
                 if not rv:
                     continue
-                if opinc_row and _finite(opinc_row.get(c)) is not None:
-                    margins.append(_finite(opinc_row[c]) / rv)
-                elif opex_row and _finite(opex_row.get(c)) is not None:
-                    # no operating profit row: revenue less operating expenses
-                    margins.append((rv - abs(_finite(opex_row[c]))) / rv)
+                op_val = next((_finite(r.get(c)) for r in op_rows
+                               if _finite(r.get(c)) is not None), None)
+                if op_val is not None:
+                    margins.append(op_val / rv)
+                else:
+                    ex_val = next((_finite(r.get(c)) for r in exp_rows
+                                   if _finite(r.get(c)) is not None), None)
+                    if ex_val is not None:
+                        margins.append((rv - abs(ex_val)) / rv)
                 if pretax_row and tax_row:
                     p = _finite(pretax_row.get(c)); t = _finite(tax_row.get(c))
                     if p and t is not None:
