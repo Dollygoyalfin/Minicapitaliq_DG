@@ -2517,23 +2517,20 @@ def get_reverse_dcf(
             base_capex_proxy = abs(float(cf0.get("capitalExpenditure") or 0)) or base_depr
 
         else:
-            stock = yf.Ticker(resolved)
-            info  = stock.info
+            info, income_df, balance_df, cashflow_df, data_source = get_company_data(
+                ticker=ticker, market=market, source="auto"
+            )
             current_price      = info.get("currentPrice") or info.get("regularMarketPrice")
             shares_outstanding = info.get("sharesOutstanding") or info.get("impliedSharesOutstanding")
             beta               = info.get("beta", 1.0) or 1.0
             market_cap         = info.get("marketCap")
-            balance_df         = stock.balance_sheet
             total_debt, total_cash, _debt_note = resolve_debt_and_cash(info, balance_df)
 
-            income_df   = stock.financials
-            cashflow_df = stock.cashflow
-            
             if income_df is None or income_df.empty:
-                return {"error": "Income statement not available for this ticker (yfinance)."}
+                return {"error": "Income statement not available for this ticker."}
             if cashflow_df is None or cashflow_df.empty:
-                return {"error": "Cash flow statement not available for this ticker (yfinance)."}
-
+                return {"error": "Cash flow statement not available for this ticker."}
+                
             def find_row(df, *kw):
                 for idx in df.index:
                     if all(k.lower() in idx.lower() for k in kw):
