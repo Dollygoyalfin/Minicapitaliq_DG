@@ -593,8 +593,8 @@
       <div class="param-grid">
         <div class="param-group"><label>Projection Years</label><input type="number" id="dcf-years" value="5" min="1" max="10"/></div>
         <div class="param-group"><label>Terminal Growth Rate</label><input type="number" id="dcf-terminal" value="0.03" step="0.01"/></div>
-        <div class="param-group"><label>Risk-Free Rate</label><input type="number" id="dcf-rf" value="0.04" step="0.01"/></div>
-        <div class="param-group"><label>Market Return</label><input type="number" id="dcf-mr" value="0.10" step="0.01"/></div>
+        <div class="param-group"><label>Risk-Free Rate</label><input type="number" id="dcf-rf" value="" placeholder="auto" step="0.001"/></div>
+        <div class="param-group"><label>Market Return</label><input type="number" id="dcf-mr" value="" placeholder="auto" step="0.001"/></div>
         <div class="param-group"><label>Margin of Safety</label><input type="number" id="dcf-mos" value="0.25" step="0.05"/></div>
       </div>
 
@@ -1665,16 +1665,14 @@
   // Auto-update DCF and Verdict defaults when market changes
   document.getElementById("market").addEventListener("change", function() {
     const isIndia = this.value === "india";
-    const rf  = isIndia ? "0.04" : "0.04";
-    const mr  = isIndia ? "0.10" : "0.10";
     const tg  = isIndia ? "0.05" : "0.03";
-    document.getElementById("dcf-rf").value      = rf;
-    document.getElementById("dcf-mr").value      = mr;
+    document.getElementById("dcf-rf").value      = "";
+    document.getElementById("dcf-mr").value      = "";
     document.getElementById("dcf-terminal").value = tg;
 
   });
 
-  function switchTab(name, el) {
+  function switchTab(name, el, autorun = true) {
     document.querySelectorAll(".tab-content").forEach(t => t.classList.remove("active"));
     document.querySelectorAll(".tab").forEach(t => t.classList.remove("active"));
     document.getElementById("tab-" + name).classList.add("active");
@@ -1682,7 +1680,9 @@
     if (name === "ipos") runIpos();
     if (name === "commodities") runCommodities();
     if (name === "verdict") updateVerdictStatus();
-    if (name === "convergence" && getTicker()) runConvergence();
+    // autorun is false when runConvergence itself switches the tab;
+    // otherwise the two called each other in a loop (thousands of requests)
+    if (name === "convergence" && autorun && getTicker()) runConvergence();
   }
 
   function setLoading(id, msg="Loading...") {
@@ -2113,8 +2113,8 @@
 
     const years    = document.getElementById("dcf-years").value    || 5;
     const terminal = document.getElementById("dcf-terminal").value || 0.03;
-    const rf       = document.getElementById("dcf-rf").value       || 0.04;
-    const mr       = document.getElementById("dcf-mr").value       || 0.10;
+    const rf       = document.getElementById("dcf-rf").value;
+    const mr       = document.getElementById("dcf-mr").value;
     const mos      = document.getElementById("dcf-mos").value      || 0.25;
     const mbasis   = document.getElementById("dcf-marginbasis").value || "current";
     const bmin     = document.getElementById("dcf-betamin").value  || 0.50;
@@ -2122,7 +2122,7 @@
 
 
     try {
-      const __RES = await safeFetch(`${BASE}/dcf?ticker=${ticker}&market=${market}&projection_years=${years}&terminal_growth_rate=${terminal}&risk_free_rate=${rf}&market_return=${mr}&margin_of_safety=${mos}&beta_floor=${bmin}&beta_ceiling=${bmax}&margin_basis=${mbasis}`);
+      const __RES = await safeFetch(`${BASE}/dcf?ticker=${ticker}&market=${market}&projection_years=${years}&terminal_growth_rate=${terminal}${rf ? `&risk_free_rate=${rf}` : ""}${mr ? `&market_return=${mr}` : ""}&margin_of_safety=${mos}&beta_floor=${bmin}&beta_ceiling=${bmax}&margin_basis=${mbasis}`);
       const d = __RES;
       if (d.error) { setError("dcf-results", d.error); return; }
 
@@ -2301,8 +2301,8 @@
             <table class="data-table" style="min-width:800px">
               <thead><tr>
                 <th>Year</th>
-                <th>Current Assets</th>
-                <th>Current Liabilities</th>
+                <th>Operating CA</th>
+                <th>Operating CL</th>
                 <th>Cash</th>
                 <th>CPLTD</th>
                 <th>Working Capital</th>
@@ -2335,18 +2335,18 @@
   async function runConvergence() {
     const ticker = getTicker(), market = getMarket();
     if (!ticker) { setError("convergence-results", "Please enter a ticker symbol first."); return; }
-    switchTab("convergence", document.querySelector(".tab-row .tab:nth-child(5)"));
+    switchTab("convergence", document.querySelector(".tab-row .tab:nth-child(5)"), false);
     setLoading("convergence-results", `Running 5 valuation models for ${ticker.toUpperCase()}...`);
 
-    const rf  = document.getElementById("dcf-rf").value      || 0.04;
-    const mr  = document.getElementById("dcf-mr").value      || 0.10;
+    const rf  = document.getElementById("dcf-rf").value;
+    const mr  = document.getElementById("dcf-mr").value;
     const tg  = document.getElementById("dcf-terminal").value || (market === "india" ? 0.05 : 0.03);
     const mos = document.getElementById("dcf-mos").value      || 0.25;
 
     try {
       const d = await safeFetch(
         `${BASE}/convergence?ticker=${ticker}&market=${market}` +
-        `&risk_free_rate=${rf}&market_return=${mr}&terminal_growth_rate=${tg}&margin_of_safety=${mos}`
+        `${rf ? `&risk_free_rate=${rf}` : ""}${mr ? `&market_return=${mr}` : ""}&terminal_growth_rate=${tg}&margin_of_safety=${mos}`
       );
       if (d.error) { setError("convergence-results", d.error); return; }
 
