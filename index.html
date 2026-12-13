@@ -1799,7 +1799,7 @@
         <div class="verdict-strip ${cls}">
           <div>
             <div class="verdict-main">${isBuy ? "Undervalued - Consider Buying" : "Overvalued - Exercise Caution"}</div>
-            <div class="verdict-sub">${d.ticker} &nbsp;·&nbsp; Gordon Growth Model &nbsp;·&nbsp; ${market === "india" ? "NSE" : "NYSE / NASDAQ"}</div>
+            <div class="verdict-sub">${d.ticker} &nbsp;·&nbsp; Two-stage equity model &nbsp;·&nbsp; ${market === "india" ? "NSE" : "NYSE / NASDAQ"}</div>
           </div>
           <div style="text-align:right">
             <div class="verdict-pct">${upside !== null ? pctFmt(upside) : "-"}</div>
@@ -1815,11 +1815,11 @@
           <div class="hero-stat">
             <div class="h-label">Intrinsic Value</div>
             <div class="h-value" style="color:${isBuy ? 'var(--green)' : 'var(--red)'}">${d.intrinsic_value ? Number(d.intrinsic_value).toFixed(2) : "-"}</div>
-            <div class="h-sub">Gordon Growth</div>
+            <div class="h-sub">Discounted at cost of equity</div>
           </div>
           <div class="hero-stat">
-            <div class="h-label">WACC</div>
-            <div class="h-value">${d.wacc ? fmtPct(d.wacc * 100) : "-"}</div>
+            <div class="h-label">Cost of Equity</div>
+            <div class="h-value">${d.cost_of_equity ? fmtPct(d.cost_of_equity * 100) : "-"}</div>
             <div class="h-sub">Discount Rate</div>
           </div>
           <div class="hero-stat">
