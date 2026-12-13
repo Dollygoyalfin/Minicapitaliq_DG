@@ -290,140 +290,350 @@ def _ownership_block(ticker: str, market: str) -> dict:
 
 
 
+# ── Market inputs: one place, with sources and dates ─────────────────────────
+# Update gov_bond_yield when yields move materially, and erp / default_spread
+# once a year when Damodaran publishes his January update.
+#
+# Risk-free rate = 10-year government bond yield MINUS the country's default
+# spread. The equity risk premium below already includes the country risk
+# premium, so using the raw bond yield as well would count country risk twice.
+MARKET_INPUTS_BUILD = "2026-12-13"
+MARKET_INPUTS = {
+    "india": {
+        "gov_bond_yield":  0.0738,
+        "gov_bond_as_of":  "2026-12-04",
+        "gov_bond_source": "India 10-year G-sec benchmark yield after the RBI policy decision of 4 Dec 2026",
+        "default_spread":  0.0187,
+        "erp":             0.0708,
+        "erp_as_of":       "2026-01-05",
+        "erp_source":      "Damodaran, country equity risk premiums, January 2026 (India, Baa3: default spread 1.87%, total ERP 7.08%)",
+        "stable_growth":   0.05,
+    },
+    "us": {
+        "gov_bond_yield":  0.0488,
+        "gov_bond_as_of":  "2026-12-11",
+        "gov_bond_source": "US 10-year Treasury yield, close of 11 Dec 2026",
+        "default_spread":  0.0023,
+        "erp":             0.0446,
+        "erp_as_of":       "2026-01-05",
+        "erp_source":      "Damodaran, country equity risk premiums, January 2026 (United States, Aa1: default spread 0.23%, total ERP 4.46%)",
+        "stable_growth":   0.03,
+    },
+}
+
+
+def _market_inputs(market, risk_free_rate=None, market_return=None):
+    """Return (risk_free, equity_risk_premium, inputs_dict) for a market.
+    A risk_free_rate or market_return passed in the URL overrides the table."""
+    m = MARKET_INPUTS.get((market or "us").lower(), MARKET_INPUTS["us"])
+    rf = (risk_free_rate if risk_free_rate is not None
+          else m["gov_bond_yield"] - m["default_spread"])
+    erp = (market_return - rf) if market_return is not None else m["erp"]
+    return rf, erp, m
+
+
+def _equity_beta(raw_ticker, info, floor=0.50, ceiling=2.50):
+    """Same rule as the DCF: our own 2-year regression beta when the market
+    explains at least 10% of the stock's movement, otherwise the external
+    figure. Returns (beta_used, details)."""
+    raw, source, r2, computed = float(info.get("beta") or 1.0), "external (yfinance or store)", None, None
+    try:
+        from data_store import _conn as _bconn
+        with _bconn() as _bc:
+            with _bc.cursor() as _bcur:
+                _bcur.execute("""SELECT beta_2y, beta_r2 FROM stock_signatures
+                                 WHERE ticker = %s AND beta_2y IS NOT NULL
+                                 ORDER BY date DESC LIMIT 1""", (raw_ticker,))
+                _br = _bcur.fetchone()
+        if _br and _br[0] is not None:
+            computed = float(_br[0])
+            r2 = float(_br[1]) if _br[1] is not None else None
+            if r2 is not None and r2 >= 0.10:
+                raw, source = computed, "computed from own price history (2y daily)"
+    except Exception:
+        pass
+    used = max(floor, min(raw, ceiling))
+    return used, {"source": source, "raw": round(raw, 3), "used": round(used, 3),
+                  "clamped": abs(raw - used) > 1e-9, "bounds": [floor, ceiling],
+                  "computed_beta": round(computed, 3) if computed is not None else None,
+                  "regression_r2": round(r2, 3) if r2 is not None else None}
+
+
 @app.get("/valuation")
 def get_valuation(
     ticker: str = Query(...),
     market: str = Query("us"),
     advanced: bool = Query(False),          # kept for URL compatibility
     source: str = Query("auto"),
-    risk_free_rate: float = Query(0.04),
-    market_return: float = Query(0.10),
-    growth_rate: float = Query(0.08),
+    risk_free_rate: Optional[float] = Query(None, description="Override; default from MARKET_INPUTS"),
+    market_return: Optional[float] = Query(None, description="Override; default rf + ERP from MARKET_INPUTS"),
+    growth_rate: Optional[float] = Query(None, description="Override for first-year earnings growth"),
+    stable_growth: Optional[float] = Query(None, description="Override for stable growth"),
+    high_growth_years: int = Query(5, description="Years before stable growth"),
+    stable_roe: Optional[float] = Query(None, description="Override for ROE in the stable stage"),
 ):
+    """Two-stage equity valuation (dividend discount with sustainable payout).
+
+    Earnings belong to shareholders, so they are discounted at the COST OF
+    EQUITY, not WACC. Growth has to be paid for: a company earning ROE can
+    grow at g only by retaining g / ROE of its earnings, so the cash paid out
+    is EPS x (1 - g / ROE). That ties growth to reinvestment instead of
+    assuming earnings grow while all of them are paid out.
+
+    Stage 1 (high_growth_years): growth fades in a straight line from the
+    company's own earnings growth to stable growth, as in the DCF.
+    Stage 2 (perpetuity): stable growth, capped at the risk-free rate.
+        Value = sum of PV(EPS_t x payout_t) + PV(terminal value)
+        terminal value = EPS_(N+1) x (1 - g_s / ROE_s) / (Ke - g_s)
+    """
     try:
         info, income_df, balance_df, cashflow_df, data_source = get_company_data(
             ticker=ticker, market=market, source=source
         )
- 
-        def _row(df, *keys):
+        notes = []
+        raw_ticker = ticker.upper()
+        if market.lower() == "india" and not raw_ticker.endswith(".NS"):
+            raw_ticker += ".NS"
+
+        def _num(v):
+            try:
+                v = float(v)
+            except (TypeError, ValueError):
+                return None
+            return v if v == v and abs(v) != float("inf") else None
+
+        def _label(df, exact, contains, exclude=()):
+            """Exact labels first, then the first label containing `contains`
+            and none of `exclude`. Substring-first matching picked the wrong
+            line before (for example a figure that includes minority holders)."""
             if df is None or df.empty:
                 return None
+            for e in exact:
+                if e in df.index:
+                    return e
             for idx in df.index:
-                if all(k.lower() in idx.lower() for k in keys):
-                    try:
-                        v = df.loc[idx].iloc[0]
-                        return None if v is None or str(v) == "nan" else float(v)
-                    except Exception:
-                        return None
+                low = idx.lower()
+                if contains in low and not any(x in low for x in exclude):
+                    return idx
             return None
- 
-        current_price      = info.get("currentPrice") or info.get("regularMarketPrice")
-        eps           = info.get("trailingEps") or 0.0
-        beta          = info.get("beta") or 1.0
-        beta          = max(0.5, min(float(beta), 2.5))  # sanity clamp
-        book_value    = info.get("bookValue")
-        shares        = info.get("sharesOutstanding") or info.get("impliedSharesOutstanding")
-        market_cap    = info.get("marketCap") or (
+
+        def _col_year(c):
+            y = getattr(c, "year", None)
+            if y is not None:
+                return int(y)
+            try:
+                return int(str(c)[:4])
+            except ValueError:
+                return None
+
+        current_price = _num(info.get("currentPrice")) or _num(info.get("regularMarketPrice"))
+        eps_latest    = _num(info.get("trailingEps"))
+        book_value    = _num(info.get("bookValue"))
+        shares        = _num(info.get("sharesOutstanding")) or _num(info.get("impliedSharesOutstanding"))
+        market_cap    = _num(info.get("marketCap")) or (
             current_price * shares if current_price and shares else None)
-        pe_ratio      = info.get("trailingPE") or (
-            current_price / eps if current_price and eps > 0 else None)
-        pb_ratio      = info.get("priceToBook") or (
-            current_price / book_value if current_price and book_value else None)
- 
-        # ROE and D/E from the store's own statements
-        net_income = info.get("netIncome") or _row(income_df, "net income")
-        equity     = _row(balance_df, "stockholders equity") or _row(balance_df, "total equity")
-        total_debt, _, _ = resolve_debt_and_cash(info, balance_df)
-        roe        = info.get("returnOnEquity") or (
-            net_income / equity if net_income and equity else None)
-        de_ratio   = (total_debt / equity * 100) if equity else None
- 
-        # WACC — real debt when available, 80/20 otherwise
-        cost_of_equity = risk_free_rate + beta * (market_return - risk_free_rate)
-        cost_of_debt   = 0.06
-        if market_cap:
-            equity_value = market_cap
-            debt_value   = total_debt if total_debt else market_cap * 0.2
-        else:
-            debt_value   = total_debt if total_debt else 1.0
-            equity_value = debt_value * 4.0
-        wacc = ((equity_value / (equity_value + debt_value)) * cost_of_equity +
-                (debt_value / (equity_value + debt_value)) * cost_of_debt)
- 
-        # Gordon Growth with a denominator floor — growth is capped so the
-        # spread (wacc - g) never drops below 4%, preventing absurd values
-        # (e.g. the old ₹4,472 base case from a 1.3% denominator)
-        # ── Gordon Growth on NORMALISED earnings ────────────────────────────
-        # This previously capitalised the LATEST year's EPS in perpetuity. For
-        # a cyclical at peak profitability that values a peak year forever —
-        # the same defect corrected in the DCF. NALCO's ₹836 came from one
-        # exceptional year's ₹31.56 EPS against a 5-year average near ₹19.
-        eps_history = []
-        if income_df is not None and not income_df.empty and shares:
-            for idx in income_df.index:
-                if "net income" in idx.lower():
-                    for col in income_df.columns[:6]:
-                        try:
-                            v = float(income_df.loc[idx, col])
-                            if v == v and v > 0:
-                                eps_history.append(v / shares)
-                        except Exception:
-                            pass
-                    break
- 
-        eps_used, eps_basis = eps, "latest year"
-        if len(eps_history) >= 3 and eps:
-            avg_eps = sum(eps_history) / len(eps_history)
-            # More than 40% above the company's own multi-year average means
-            # the latest year is an outlier, not a run rate.
-            if avg_eps > 0 and eps > avg_eps * 1.4:
+
+        # ── Net income and equity by fiscal year (newest first) ─────────────
+        ni_row = _label(income_df, ["Net Income Common Stockholders", "Net Income"],
+                        "net income", exclude=("minority", "noncontrolling", "including"))
+        eq_row = _label(balance_df, ["Total Stockholders Equity", "Stockholders Equity",
+                                     "Common Stock Equity"],
+                        "stockholders equity", exclude=("gross", "minority", "noncontrolling"))
+        eq_by_year = {}
+        if eq_row is not None:
+            for c in balance_df.columns:
+                y, v = _col_year(c), _num(balance_df.loc[eq_row, c])
+                if y is not None and v is not None and y not in eq_by_year:
+                    eq_by_year[y] = v
+        years, ni_hist = [], []
+        if ni_row is not None:
+            for c in list(income_df.columns)[:6]:
+                v = _num(income_df.loc[ni_row, c])
+                if v is not None:
+                    years.append(_col_year(c))
+                    ni_hist.append(v)
+
+        # ── Earnings per share used ─────────────────────────────────────────
+        # History uses today's share count for every year. Bonuses and splits
+        # are then consistent, but new share issues overstate past EPS.
+        eps_hist = [v / shares for v in ni_hist] if shares else []
+        eps0 = eps_latest if eps_latest is not None else (eps_hist[0] if eps_hist else None)
+        eps_used, eps_basis = eps0, "latest year"
+        if eps0 is not None and len(eps_hist) >= 3:
+            avg_eps = sum(eps_hist) / len(eps_hist)     # loss years included
+            if avg_eps > 0 and eps0 <= 0:
                 eps_used = avg_eps
-                eps_basis = (f"{len(eps_history)}-year average — the latest "
-                             f"year was {eps/avg_eps:.1f}x that average")
- 
-        # Terminal growth cannot exceed the risk-free rate; no company
-        # outgrows the economy in perpetuity. This replaces the arbitrary
-        # "wacc - g >= 4%" floor with the reason it existed.
-        g_eff = min(growth_rate, risk_free_rate)
-        if wacc - g_eff < 0.02:
-            g_eff = wacc - 0.02
- 
-        intrinsic_value = None
-        if eps_used and eps_used > 0 and wacc > g_eff:
-            intrinsic_value = (eps_used * (1 + g_eff)) / (wacc - g_eff)
- 
-        valuation_low = valuation_high = None
-        if eps_used and eps_used > 0:
-            g_low,  d_low  = g_eff - 0.02, wacc + 0.02
-            g_high, d_high = g_eff + 0.01, max(wacc - 0.01, g_eff + 0.04)
-            if d_low > g_low:
-                valuation_low = (eps_used * (1 + g_low)) / (d_low - g_low)
-            if d_high > g_high:
-                valuation_high = (eps_used * (1 + g_high)) / (d_high - g_high)
- 
+                eps_basis = (f"{len(eps_hist)}-year average (the latest year was a "
+                             f"loss, so the average is used)")
+            elif avg_eps > 0 and (eps0 > avg_eps * 1.4 or eps0 < avg_eps / 1.4):
+                eps_used = avg_eps
+                eps_basis = (f"{len(eps_hist)}-year average (latest year was "
+                             f"{eps0 / avg_eps:.2f}x the average, so it is treated "
+                             f"as unusual in either direction)")
+            elif avg_eps <= 0:
+                eps_used, eps_basis = avg_eps, f"{len(eps_hist)}-year average (not positive)"
+        if shares and len(eps_hist) >= 2:
+            notes.append("Past EPS uses today's share count. If the company issued "
+                         "new shares (QIP, rights, conversion), past EPS is overstated.")
+
+        # ── Return on equity (opening equity, median over years) ────────────
+        roe_obs = []
+        for y, ni in zip(years, ni_hist):
+            base = eq_by_year.get(y - 1) if y is not None else None
+            basis = "opening"
+            if not base or base <= 0:
+                base, basis = (eq_by_year.get(y) if y is not None else None), "closing"
+            if base and base > 0:
+                roe_obs.append(ni / base)
+        roe = sorted(roe_obs)[len(roe_obs) // 2] if roe_obs else None
+        if roe is None and _num(info.get("returnOnEquity")) is not None:
+            roe = _num(info.get("returnOnEquity"))
+        roe_latest = roe_obs[0] if roe_obs else roe
+
+        # ── Rates ────────────────────────────────────────────────────────────
+        rf, erp, mkt = _market_inputs(market, risk_free_rate, market_return)
+        beta, beta_info = _equity_beta(raw_ticker, info)
+        ke = rf + beta * erp
+
+        g_s = stable_growth if stable_growth is not None else mkt["stable_growth"]
+        g_s_capped = g_s > rf
+        if g_s_capped:
+            g_s = rf
+            notes.append("Stable growth was capped at the risk-free rate: no company "
+                         "outgrows the economy forever.")
+
+        # First-year growth: median year-on-year growth of net income
+        if growth_rate is not None:
+            g1, g1_basis = growth_rate, "user input"
+        else:
+            rates = [(ni_hist[i] - ni_hist[i + 1]) / ni_hist[i + 1]
+                     for i in range(len(ni_hist) - 1)
+                     if ni_hist[i] > 0 and ni_hist[i + 1] > 0]
+            if rates:
+                rates.sort()
+                n_r = len(rates)
+                g1 = (rates[n_r // 2] if n_r % 2
+                      else (rates[n_r // 2 - 1] + rates[n_r // 2]) / 2)
+                g1_basis = f"median year-on-year net income growth ({n_r} years)"
+            else:
+                g1, g1_basis = g_s, "no usable history: stable growth from year one"
+
+        roe_s = stable_roe if stable_roe is not None else roe
+        if roe is not None and g1 > roe:
+            notes.append(f"First-year growth ({g1:.1%}) was above ROE ({roe:.1%}). "
+                         f"Growing faster than ROE needs new equity, so it was "
+                         f"capped at ROE.")
+            g1 = roe
+
+        n = max(int(high_growth_years), 1)
+        path = [g1 + (g_s - g1) * (t / n) for t in range(n)]  # same fade as the DCF
+
+        def _value(ke_, gs_):
+            if eps_used is None or eps_used <= 0 or not roe or roe <= 0 \
+                    or not roe_s or roe_s <= gs_ or ke_ <= gs_:
+                return None, []
+            path_ = [g1 + (gs_ - g1) * (t / n) for t in range(n)]
+            rows, eps_t, pv_sum = [], eps_used, 0.0
+            for t in range(n):
+                g_t = path_[t]
+                eps_t = eps_t * (1 + g_t)
+                # Retention this year pays for NEXT year's growth
+                g_next = path_[t + 1] if t + 1 < n else gs_
+                payout = max(0.0, 1 - g_next / roe)
+                dps = eps_t * payout
+                pv = dps / ((1 + ke_) ** (t + 1))
+                pv_sum += pv
+                rows.append({"year": f"Year {t + 1}", "growth": round(g_t, 4),
+                             "eps": round(eps_t, 2), "payout": round(payout, 4),
+                             "dividend": round(dps, 2), "pv": round(pv, 2)})
+            eps_next = eps_t * (1 + gs_)
+            tv = eps_next * (1 - gs_ / roe_s) / (ke_ - gs_)
+            pv_tv = tv / ((1 + ke_) ** n)
+            rows.append({"year": "Terminal", "growth": round(gs_, 4),
+                         "eps": round(eps_next, 2),
+                         "payout": round(1 - gs_ / roe_s, 4),
+                         "terminal_value": round(tv, 2), "pv": round(pv_tv, 2)})
+            return pv_sum + pv_tv, rows
+
+        intrinsic_value, stage_rows = _value(ke, g_s)
+        valuation_low, _ = _value(ke + 0.01, g_s - 0.01)
+        valuation_high, _ = _value(ke - 0.01, min(g_s + 0.01, rf))
+
+        if intrinsic_value is None:
+            if eps_used is None or eps_used <= 0:
+                notes.append("Earnings are not positive, so an earnings-based value "
+                             "cannot be calculated.")
+            elif not roe or roe <= 0:
+                notes.append("Return on equity is not positive or not available, so "
+                             "the payout the company can afford cannot be set.")
+            elif roe_s <= g_s:
+                notes.append("ROE is at or below stable growth: growth would need new "
+                             "equity, and the model is not meaningful.")
+        pv_terminal_share = None
+        if intrinsic_value and stage_rows:
+            pv_terminal_share = stage_rows[-1]["pv"] / intrinsic_value
+
+        # ── Ratios for display ───────────────────────────────────────────────
+        net_income = ni_hist[0] if ni_hist else _num(info.get("netIncome"))
+        equity = eq_by_year.get(years[0]) if years and years[0] in eq_by_year else (
+            next(iter(eq_by_year.values()), None))
+        total_debt, _, _ = resolve_debt_and_cash(info, balance_df)
+        de_ratio = (total_debt / equity) if equity else None    # a ratio, not %
+        pe_ratio = _num(info.get("trailingPE")) or (
+            current_price / eps0 if current_price and eps0 and eps0 > 0 else None)
+        pb_ratio = _num(info.get("priceToBook")) or (
+            current_price / book_value if current_price and book_value else None)
+
         return {
             "ticker":          ticker.upper(),
             "market":          market,
             "data_source":     data_source,
+            "model":           "Two-stage equity model (dividend discount, sustainable payout)",
             "current_price":   current_price,
-            "eps":             round(eps, 2) if eps else 0.0,
+            "eps":             round(eps0, 2) if eps0 is not None else None,
             "pe_ratio":        round(pe_ratio, 2) if pe_ratio else None,
             "forward_pe":      info.get("forwardPE"),
-            "beta":            beta,
+            "beta":            round(beta, 3),
             "pb_ratio":        round(pb_ratio, 2) if pb_ratio else None,
             "book_value":      round(book_value, 2) if book_value else None,
             "market_cap":      market_cap,
-            "roe":             round(roe, 4) if roe else None,
-            "de_ratio":        round(de_ratio, 2) if de_ratio else None,
+            "roe":             round(roe_latest, 4) if roe_latest is not None else None,
+            "de_ratio":        round(de_ratio, 2) if de_ratio is not None else None,
             "intrinsic_value": round(intrinsic_value, 2) if intrinsic_value else None,
             "valuation_low":   round(valuation_low, 2) if valuation_low else None,
             "valuation_high":  round(valuation_high, 2) if valuation_high else None,
-            "eps_used":           round(eps_used, 2) if eps_used else None,
-            "eps_basis":          eps_basis,
-            "eps_latest":         round(eps, 2) if eps else None,
-            "growth_rate_used":   round(g_eff, 4),
-            "discount_rate_used": round(wacc, 4),
-            "wacc":               round(wacc, 4),
+            "eps_used":        round(eps_used, 2) if eps_used is not None else None,
+            "eps_basis":       eps_basis,
+            "eps_latest":      round(eps0, 2) if eps0 is not None else None,
+            "growth_rate_used":   round(g_s, 4),
+            "discount_rate_used": round(ke, 4),
+            "cost_of_equity":     round(ke, 4),
+            "wacc":               None,   # not used: equity cash flows take the cost of equity
+            "terminal_share_of_value": (round(pv_terminal_share, 4)
+                                        if pv_terminal_share is not None else None),
+            "stages":          stage_rows,
+            "assumptions": {
+                "risk_free_rate":   round(rf, 4),
+                "risk_free_basis":  (f"{mkt['gov_bond_source']} ({mkt['gov_bond_yield']:.2%}) "
+                                     f"minus default spread {mkt['default_spread']:.2%}"
+                                     if risk_free_rate is None else "user input"),
+                "equity_risk_premium": round(erp, 4),
+                "erp_basis":        mkt["erp_source"] if market_return is None else "user input (market return minus risk-free)",
+                "beta":             beta_info,
+                "cost_of_equity":   round(ke, 4),
+                "first_year_growth": round(g1, 4),
+                "first_year_growth_basis": g1_basis,
+                "high_growth_years": n,
+                "growth_path":      [round(g, 4) for g in path],
+                "stable_growth":    round(g_s, 4),
+                "stable_growth_capped_at_risk_free": g_s_capped,
+                "roe_used":         round(roe, 4) if roe is not None else None,
+                "roe_basis":        f"median of {len(roe_obs)} years, net income / opening equity" if roe_obs else "external figure",
+                "stable_roe":       round(roe_s, 4) if roe_s is not None else None,
+                "range_rule":       "Low: cost of equity +1 point, stable growth -1 point. High: cost of equity -1 point, stable growth +1 point (capped at risk-free).",
+                "inputs_build":     MARKET_INPUTS_BUILD,
+            },
+            "notes":           notes,
             **_ownership_block(ticker, market),
         }
     except Exception as e:
@@ -616,8 +826,8 @@ def get_convergence(
     ticker: str = Query(...),
     market: str = Query("us"),
     source: str = Query("auto", description="auto / yfinance / fmp"),
-    risk_free_rate: float = Query(0.04),
-    market_return: float = Query(0.10),
+    risk_free_rate: Optional[float] = Query(None),
+    market_return: Optional[float] = Query(None),
     terminal_growth_rate: float = Query(0.03),
     margin_of_safety: float = Query(0.25),
 ):
@@ -639,6 +849,9 @@ def get_convergence(
     - Model convergence signal
     - Margin of safety buy zone
     """
+    # Rates from the same table as /dcf and /valuation
+    risk_free_rate, _erp_c, _ = _market_inputs(market, risk_free_rate, market_return)
+    market_return = risk_free_rate + _erp_c
     try:
         # ── Fetch data ────────────────────────────────────────────────────────
         raw_ticker = ticker.upper()
@@ -1129,7 +1342,7 @@ def get_convergence(
 # ─────────────────────────────────────────────────────────────────────────────
 
 # Requires: from fmp_data_layer import get_company_data   (add this import to main.py)
-DCF_BUILD = "2026-10-08 (shared debt/cash resolver: DCF, reverse DCF, convergence)"
+DCF_BUILD = "2026-12-13b (driver-based working capital; cash-like items in the bridge; reported capex; terminal depreciation on opening PP&E; rates table)"
 
  
 def _json_safe(fn):
@@ -1241,8 +1454,8 @@ def get_dcf(
     market: str = Query("us"),
     source: str = Query("auto", description="Data source: auto / yfinance / fmp. Auto = yfinance for India, FMP for US."),
     projection_years: int = Query(5, description="Number of years to project FCFF"),
-    risk_free_rate: float = Query(0.04, description="Risk-free rate (decimal)"),
-    market_return: float = Query(0.10, description="Expected market return (decimal)"),
+    risk_free_rate: Optional[float] = Query(None, description="Override; default from MARKET_INPUTS"),
+    market_return: Optional[float] = Query(None, description="Override; default risk-free + ERP from MARKET_INPUTS"),
     terminal_growth_rate: float = Query(0.03, description="Terminal growth rate for perpetuity (decimal)"),
     margin_of_safety: float = Query(0.25, description="Margin of safety (decimal, e.g. 0.25 = 25%)"),
     # ── Modelling guardrails, exposed rather than hidden ──────────────────
@@ -1267,7 +1480,11 @@ def get_dcf(
     # Off unless explicitly requested.
     use_cost_split: bool = Query(False,
                                  description="Fit fixed+variable costs instead of a flat margin"),
-    custom_margin: float = Query(0.0, description="Used when margin_basis=custom")
+    custom_margin: float = Query(0.0, description="Used when margin_basis=custom"),
+    # Working-capital days. Default: the latest actual year.
+    target_dso: Optional[float] = Query(None, description="Target days sales outstanding"),
+    target_dio: Optional[float] = Query(None, description="Target days inventory outstanding"),
+    target_dpo: Optional[float] = Query(None, description="Target days payable outstanding"),
 ):
     """
     Cash-based FCFF DCF Valuation.
@@ -1289,9 +1506,10 @@ def get_dcf(
       - Terminal Year = rolling avg of previous 5 projected years
 
     Derived each year:
-      WC    = CA - CL - Cash - CPLTD
+      WC    = (CA - Cash - cash-like) - (CL - CPLTD)
       ΔNWC  = WC(year) - WC(year-1)
-      CapEx = Net PPE(year) - Net PPE(year-1) + Depreciation(year)
+      CapEx = reported capex; fallback Net PPE + CWIP (year) - (year-1) + Depreciation
+    Projected working capital: DSO / DIO / DPO plus other operating items.
 
     NOP   = Revenue - Total Expenses          (= EBIT; expenses include D&A)
     FCFF  = NOP*(1-t) + Depreciation - ΔNWC - CapEx
@@ -1300,6 +1518,21 @@ def get_dcf(
     Equity = EV + Cash + Investments - Debt - Minority Interest
     """
     try:
+        # ── Rates: one table for every valuation endpoint ───────────────────
+        _rf_given, _mr_given = risk_free_rate, market_return
+        risk_free_rate, _erp_used, _mkt_inputs = _market_inputs(
+            market, risk_free_rate, market_return)
+        market_return = risk_free_rate + _erp_used
+
+        # Terminal growth capped BEFORE the projection, so the growth fade
+        # and the terminal year use the same rate. (The cap used to be applied
+        # after the projection, so the fade could aim at an uncapped rate.)
+        if terminal_growth_rate > risk_free_rate:
+            terminal_growth_capped = True
+            terminal_growth_rate = risk_free_rate
+        else:
+            terminal_growth_capped = False
+
         # ── Ticker setup + fetch via hybrid data layer ──────────────────────────
         raw_ticker = ticker.upper()
         if market.lower() == "india" and not raw_ticker.endswith(".NS"):
@@ -1469,6 +1702,48 @@ def get_dcf(
             window = projected[-5:] if len(projected) >= 5 else projected
             return sum(window) / len(window)
 
+        # ── Balance sheet columns matched to income years BY YEAR ────────────
+        # Columns used to be matched by position (column 0 with column 0).
+        # That is only right when both statements cover exactly the same
+        # years. Matching by fiscal year also lets the model use a balance
+        # sheet one year OLDER than the oldest income statement, so the
+        # oldest year's change in working capital and capex can be computed
+        # instead of shown as zero.
+        def _col_year(c):
+            y = getattr(c, "year", None)
+            if y is not None:
+                return int(y)
+            try:
+                return int(str(c)[:4])
+            except ValueError:
+                return None
+
+        _bal_year_to_col = {}
+        for _j, _c in enumerate(balance_df.columns):
+            _y = _col_year(_c)
+            if _y is not None and _y not in _bal_year_to_col:
+                _bal_year_to_col[_y] = _j
+
+        _cf_year_to_col = {}
+        for _j, _c in enumerate(cashflow_df.columns):
+            _y = _col_year(_c)
+            if _y is not None and _y not in _cf_year_to_col:
+                _cf_year_to_col[_y] = _j
+
+        def _cf_col_for(inc_col):
+            _y = _col_year(income_df.columns[inc_col])
+            if _y is not None and _cf_year_to_col:
+                return _cf_year_to_col.get(_y)
+            return inc_col if inc_col < len(cashflow_df.columns) else None
+
+        def _bal_col_for(inc_col, years_back=0):
+            _y = _col_year(income_df.columns[inc_col])
+            if _y is not None and _bal_year_to_col:
+                return _bal_year_to_col.get(_y - years_back)
+            # Labels without a year: fall back to position, as before
+            _p = inc_col + years_back
+            return _p if _p < len(balance_df.columns) else None
+
         # ── Identify rows ─────────────────────────────────────────────────────
         revenue_row  = find_row(income_df, "total revenue") or find_row(income_df, "revenue")
         opex_row     = (find_row(income_df, "total expenses")
@@ -1479,17 +1754,59 @@ def get_dcf(
         tax_row      = find_row(income_df, "tax", "provision") or find_row(income_df, "income tax")
         interest_row = find_row(income_df, "interest", "expense")
 
+        def find_row_x(df, exact=(), contains=None, exclude=()):
+            """Exact label first; then the first label containing every word
+            in `contains` and none in `exclude`. Plain substring matching
+            picked lines such as "Total Non Current Assets" for "current
+            assets", or a combined cash-and-investments line for "cash"."""
+            if df is None or df.empty:
+                return None
+            for e in exact:
+                if e in df.index:
+                    return e
+            if contains:
+                for idx in df.index:
+                    low = idx.lower()
+                    if (all(k in low for k in contains)
+                            and not any(x in low for x in exclude)):
+                        return idx
+            return None
+
         # Balance sheet rows
-        ca_row      = find_row(balance_df, "current assets")
-        cl_row      = find_row(balance_df, "current liabilities")
-        cash_row    = (find_row(balance_df, "cash and cash equivalents")
-                       or find_row(balance_df, "cash"))
-        cpltd_row   = (find_row(balance_df, "current portion", "long term")
+        ca_row      = find_row_x(balance_df, ("Total Current Assets", "Current Assets"),
+                                 ("current assets",), ("non",))
+        cl_row      = find_row_x(balance_df, ("Total Current Liabilities", "Current Liabilities"),
+                                 ("current liabilities",), ("non",))
+        cash_row    = find_row_x(balance_df, ("Cash And Cash Equivalents",),
+                                 ("cash and cash equivalents",), ("short term", "restricted"))
+        cpltd_row   = (find_row_x(balance_df, ("Current Portion Of Long Term Debt",
+                                               "Current Debt And Capital Lease Obligation",
+                                               "Current Debt"))
+                       or find_row(balance_df, "current portion", "long term")
                        or find_row(balance_df, "current", "long term debt")
                        or find_row(balance_df, "current portion"))
         net_ppe_row = (find_row(balance_df, "net ppe")
                        or find_row(balance_df, "net property plant")
                        or find_row(balance_df, "property plant equipment"))
+        # Cash-like current assets: treated exactly like cash, so they are
+        # taken OUT of working capital and ADDED in the equity bridge.
+        obb_row     = find_row_x(balance_df, ("Other Bank Balances",),
+                                 ("bank balances",), ("cash and cash",))
+        cinv_row    = find_row_x(balance_df, ("Current Investments", "Other Short Term Investments",
+                                              "Short Term Investments"),
+                                 ("current investments",), ("non", "cash"))
+        # Capital work in progress: part of the fixed-asset base
+        cwip_row    = find_row_x(balance_df, ("Capital Work In Progress", "Construction In Progress"),
+                                 ("work in progress",), ("inventor", "process"))
+        # Working-capital components
+        ar_row      = find_row_x(balance_df, ("Accounts Receivable", "Trade Receivables"),
+                                 ("receivable",), ("non", "other", "loan"))
+        inv_row     = find_row_x(balance_df, ("Inventory", "Inventories"))
+        ap_row      = find_row_x(balance_df, ("Accounts Payable", "Trade Payables"),
+                                 ("payable",), ("non", "other", "tax", "dividend", "interest"))
+        cogs_row    = find_row_x(income_df, ("Cost Of Revenue",), ("cost of revenue",))
+        capex_rep_row = find_row_x(cashflow_df, ("Capital Expenditure",),
+                                   ("capital expenditure",), ("reported",))
 
         # Depreciation — check income statement first, then cashflow
         depr_row_inc = (find_row(income_df, "reconciled depreciation")
@@ -1526,6 +1843,14 @@ def get_dcf(
         cpltd_series   = []
         net_ppe_series = []
         depr_series    = []
+        # Prior-year balance sheet for each year (None when not available)
+        wc_prior_series  = []
+        ppe_prior_series = []
+        prior_year_labels = []
+        cashlike_series  = []   # other bank balances + current investments
+        cwip_series      = []
+        ar_series, inv_series, ap_series, cogs_series = [], [], [], []
+        capex_reported_series = []
 
         for col in range(n_years):
             revenue  = safe_float(income_df, revenue_row, col) or 0.0
@@ -1561,14 +1886,51 @@ def get_dcf(
                 ebit_val    = safe_float(income_df, ebit_row_fb, col) or 0.0
                 opex        = abs(revenue - ebit_val)
 
-            # Balance sheet values
-            ca      = safe_float(balance_df, ca_row,      col) or 0.0
-            cl      = safe_float(balance_df, cl_row,      col) or 0.0
-            csh     = safe_float(balance_df, cash_row,    col) or 0.0
-            cpltd   = safe_float(balance_df, cpltd_row,   col) or 0.0
-            net_ppe = safe_float(balance_df, net_ppe_row, col) or 0.0
+            # Balance sheet values, from the balance sheet of the SAME year
+            bcol = _bal_col_for(col)
+            def _bv(row, c=bcol):
+                return (safe_float(balance_df, row, c) if c is not None else None) or 0.0
+            ca      = _bv(ca_row)
+            cl      = _bv(cl_row)
+            csh     = _bv(cash_row)
+            cpltd   = _bv(cpltd_row)
+            cashlike = _bv(obb_row) + _bv(cinv_row)
+            cwip    = _bv(cwip_row)
+            # Fixed-asset base = net PP&E + capital work in progress. CWIP is
+            # money already spent on assets not yet in use; leaving it out
+            # understated capex in every build-out year.
+            net_ppe = _bv(net_ppe_row) + cwip
+            ar_v, inv_v, ap_v = _bv(ar_row), _bv(inv_row), _bv(ap_row)
+            cogs_v  = safe_float(income_df, cogs_row, col)
+            _cfc    = _cf_col_for(col)
+            _cx     = safe_float(cashflow_df, capex_rep_row, _cfc) if _cfc is not None else None
+            capex_rep = abs(_cx) if _cx is not None else None
+
+            # ...and the balance sheet of the year BEFORE, for dNWC and capex.
+            # Both years' balance sheets must exist; a missing one is not zero.
+            pcol = _bal_col_for(col, years_back=1)
+            _bs_here = bcol is not None and (safe_float(balance_df, ca_row, bcol) is not None
+                                             or safe_float(balance_df, cl_row, bcol) is not None)
+            if _bs_here and pcol is not None and (safe_float(balance_df, ca_row, pcol) is not None
+                                     or safe_float(balance_df, cl_row, pcol) is not None):
+                p_ca    = _bv(ca_row,    pcol)
+                p_cl    = _bv(cl_row,    pcol)
+                p_csh   = _bv(cash_row,  pcol)
+                p_cpltd = _bv(cpltd_row, pcol)
+                p_cashlike = _bv(obb_row, pcol) + _bv(cinv_row, pcol)
+                wc_prior  = p_ca - p_cl - p_csh - p_cashlike + p_cpltd
+                ppe_prior = safe_float(balance_df, net_ppe_row, pcol)
+                if ppe_prior is not None:
+                    ppe_prior += _bv(cwip_row, pcol)
+                if safe_float(balance_df, net_ppe_row, bcol) is None:
+                    ppe_prior = None
+                prior_lbl = str(_col_year(balance_df.columns[pcol]) or "")
+            else:
+                wc_prior = ppe_prior = None
+                prior_lbl = None
             depr    = abs(safe_float(income_df,   depr_row_inc, col) or
-                          safe_float(cashflow_df, depr_row_cf,  col) or 0.0)
+                          (safe_float(cashflow_df, depr_row_cf, _cfc) if _cfc is not None else None)
+                          or 0.0)
 
             col_val = income_df.columns[col]
             try:
@@ -1586,6 +1948,16 @@ def get_dcf(
             cpltd_series.append(cpltd)
             net_ppe_series.append(net_ppe)
             depr_series.append(depr)
+            wc_prior_series.append(wc_prior)
+            ppe_prior_series.append(ppe_prior)
+            prior_year_labels.append(prior_lbl)
+            cashlike_series.append(cashlike)
+            cwip_series.append(cwip)
+            ar_series.append(ar_v)
+            inv_series.append(inv_v)
+            ap_series.append(ap_v)
+            cogs_series.append(cogs_v)
+            capex_reported_series.append(capex_rep)
 
         if not revenue_series:
             return {"error": "No valid historical revenue data found for this ticker."}
@@ -1593,32 +1965,56 @@ def get_dcf(
         n_valid = len(revenue_series)
 
         # ── Derive historical WC and CapEx ────────────────────────────────────
-        # WC = CA - CL - Cash - CPLTD
+        # Non-cash working capital
+        #   = (CA - cash - other bank balances - current investments)
+        #   - (CL - CPLTD)
+        #   = CA - CL - cash - cash-like + CPLTD
+        # CPLTD is ADDED back: it sits inside current liabilities, so taking
+        # debt out of working capital means removing it from CL. The old
+        # formula "CA - CL - Cash - CPLTD" subtracted it a second time, which
+        # put every debt repayment or new short-term loan into dNWC, i.e.
+        # financing flows inside unlevered free cash flow.
         wc_series = [
-            ca_series[i] - cl_series[i] - cash_series[i] - cpltd_series[i]
+            ca_series[i] - cl_series[i] - cash_series[i] - cashlike_series[i]
+            + cpltd_series[i]
             for i in range(n_valid)
         ]
 
-        # CapEx(i) = Net PPE(i) - Net PPE(i+1) + Depr(i)
-        # i=0 is most recent, i+1 is prior year
-        capex_series = []
+        # CapEx(year) = Net PPE(year) - Net PPE(year - 1) + Depr(year)
+        # The prior year comes from the balance sheet dated one year earlier,
+        # which may be a year older than the oldest income statement. With no
+        # such balance sheet, capex for that year is None (shown as "-"),
+        # not depreciation dressed up as capex.
+        # Reported capex (cash flow statement) is the primary source: it is
+        # what the company actually spent. The PP&E identity is the fallback,
+        # and it is NOT floored at zero any more: a negative figure means
+        # asset sales or impairments, which the old max(capex, 0) hid.
+        capex_series, capex_basis_series = [], []
         for i in range(n_valid):
-            if i + 1 < len(net_ppe_series):
-                capex_val = net_ppe_series[i] - net_ppe_series[i + 1] + depr_series[i]
+            if capex_reported_series[i] is not None:
+                capex_series.append(capex_reported_series[i])
+                capex_basis_series.append("reported (cash flow statement)")
+            elif ppe_prior_series[i] is not None:
+                capex_val = net_ppe_series[i] - ppe_prior_series[i] + depr_series[i]
+                capex_series.append(capex_val)
+                capex_basis_series.append(
+                    "derived: change in PP&E + CWIP + depreciation"
+                    + (" (negative: disposals or impairments)" if capex_val < 0 else ""))
             else:
-                # No prior year available — use depr as proxy (maintenance CapEx floor)
-                capex_val = depr_series[i]
-            capex_series.append(max(capex_val, 0.0))  # CapEx can't be negative
+                capex_series.append(None)
+                capex_basis_series.append(None)
 
 
         # ── Historical ΔNWC ───────────────────────────────────────────────────
         # ΔNWC(i) = WC(i) - WC(i+1)  [i=0 most recent, i+1 prior year]
+        # dNWC(year) = WC(year) - WC(year - 1); None when the prior balance
+        # sheet is not available (previously shown as 0, which is a claim)
         delta_nwc_series = []
         for i in range(n_valid):
-            if i + 1 < len(wc_series):
-                delta_nwc_series.append(wc_series[i] - wc_series[i + 1])
+            if wc_prior_series[i] is not None:
+                delta_nwc_series.append(wc_series[i] - wc_prior_series[i])
             else:
-                delta_nwc_series.append(0.0)
+                delta_nwc_series.append(None)
 
         # ── Average growth rates ───────────────────────────────────────────────
         revenue_growth = avg_yoy_growth(revenue_series)
@@ -1683,8 +2079,8 @@ def get_dcf(
         #   4. no estimate at all — the DCF then refuses rather than inventing
         # Rate at which the company depreciates its opening asset base
         _dr = []
-        for _i in range(len(depr_series) - 1):
-            _d, _p = depr_series[_i], net_ppe_series[_i + 1]
+        for _i in range(len(depr_series)):
+            _d, _p = depr_series[_i], ppe_prior_series[_i]
             if _d and _p and _p > 0:
                 _r = _d / _p
                 if 0.005 <= _r <= 0.60:
@@ -1776,7 +2172,8 @@ def get_dcf(
             # year, in every valuation this app has ever produced.
             nop    = rev - opex
             nop_at = nop * (1 - t)
-            fcff   = nop_at + depr - d_nwc - capex
+            fcff   = (nop_at + depr - d_nwc - capex
+                      if d_nwc is not None and capex is not None else None)
 
             historical_table.append({
                 "year":               year_labels[i],
@@ -1786,14 +2183,27 @@ def get_dcf(
                 "tax_rate":           round(t,     4),
                 "nop_after_tax":      round(nop_at,2),
                 "depreciation_addback": round(depr, 2),
-                "delta_nwc":          round(-d_nwc, 2),
-                "capex":              round(-capex, 2),
-                "fcff":               round(fcff,  2),
-                # Balance sheet components for transparency
-                "bs_ca":              round(ca_series[i],      2),
-                "bs_cl":              round(cl_series[i],      2),
+                "delta_nwc":          round(-d_nwc, 2) if d_nwc is not None else None,
+                "capex":              round(-capex, 2) if capex is not None else None,
+                "fcff":               round(fcff,  2) if fcff is not None else None,
+                "capex_basis":        capex_basis_series[i],
+                "prior_year_balance_sheet": prior_year_labels[i],
+                "bs_wc_prior_year":   (round(wc_prior_series[i], 2)
+                                       if wc_prior_series[i] is not None else None),
+                # Balance sheet components for transparency. bs_ca / bs_cl
+                # are OPERATING current assets / liabilities, so that
+                # bs_ca - bs_cl = bs_wc in every row, actual or projected.
+                "bs_ca":              round(ca_series[i] - cash_series[i] - cashlike_series[i], 2),
+                "bs_cl":              round(cl_series[i] - cpltd_series[i], 2),
+                "bs_ca_total":        round(ca_series[i],      2),
+                "bs_cl_total":        round(cl_series[i],      2),
                 "bs_cash":            round(cash_series[i],    2),
+                "bs_cash_like":       round(cashlike_series[i], 2),
                 "bs_cpltd":           round(cpltd_series[i],   2),
+                "bs_receivables":     round(ar_series[i],      2),
+                "bs_inventory":       round(inv_series[i],     2),
+                "bs_payables":        round(ap_series[i],      2),
+                "bs_cwip":            round(cwip_series[i],    2),
                 "bs_net_ppe":         round(net_ppe_series[i], 2),
                 "bs_depreciation":    round(depr_series[i],    2),
                 "bs_wc":              round(wc_series[i],      2),
@@ -1990,16 +2400,12 @@ def get_dcf(
                     return out
             return []
 
-        ar_series   = _series_from(balance_df, "accounts receivable")
-        inv_series  = _series_from(balance_df, "inventory")
-        ap_series   = _series_from(balance_df, "accounts payable")
-        cogs_series = _series_from(income_df,  "cost of revenue")
-
+        # Historical median ratios, for information (latest year drives)
         def _median_ratio(numer, denom):
             vals = []
             for i in range(min(len(numer), len(denom))):
                 n_i, d_i = numer[i], denom[i]
-                if n_i is not None and d_i and d_i > 0:
+                if n_i and d_i and d_i > 0:
                     r = n_i / d_i
                     if 0 < r < 3:            # discard extraction errors
                         vals.append(r)
@@ -2008,13 +2414,82 @@ def get_dcf(
             vals.sort()
             return vals[len(vals) // 2]
 
-        dso_ratio = _median_ratio(ar_series,  revenue_series)      # AR / revenue
-        dio_ratio = _median_ratio(inv_series, cogs_series or opex_series)
-        dpo_ratio = _median_ratio(ap_series,  cogs_series or opex_series)
+        _has_cogs = cogs_series and cogs_series[0] not in (None, 0)
+        _cost_hist = [c if c else None for c in cogs_series] if _has_cogs else opex_series
+        dso_ratio = _median_ratio(ar_series,  revenue_series)
+        dio_ratio = _median_ratio(inv_series, _cost_hist)
+        dpo_ratio = _median_ratio(ap_series,  _cost_hist)
 
-        wc_method = "components (DSO/DIO/DPO)" if (
-            dso_ratio is not None and dio_ratio is not None
-            and dpo_ratio is not None) else "aggregate current assets/liabilities"
+        # ── Working capital: driven by the business, line by line ───────────
+        #   Receivables          = DSO / 365 x revenue
+        #   Inventory            = DIO / 365 x cost of revenue
+        #   Payables             = DPO / 365 x cost of revenue
+        #   Other operating CA   grows with revenue
+        #   Other operating CL   grows with operating expenses
+        #   Cash, other bank balances, current investments: NOT working
+        #     capital. They are valued once, at the balance-sheet date, in the
+        #     equity bridge. Projecting cash (opening + net cash flow) would
+        #     need financing assumptions (dividends, borrowing) and cannot
+        #     change an unlevered FCFF value.
+        #   CPLTD: debt, not working capital. Repayments are financing flows
+        #     and do not touch FCFF; total debt (CPLTD included) is deducted
+        #     in the bridge.
+        # The opening balance is the ACTUAL latest balance sheet split into
+        # the same lines, so Year 1 compares like with like.
+        base_rev0  = revenue_series[0]
+        base_opex0 = opex_series[0] if opex_series and opex_series[0] else None
+        _cogs_share = (cogs_series[0] / base_opex0) if (_has_cogs and base_opex0) else None
+        cost_base_label = ("cost of revenue" if _cogs_share
+                           else "total operating expenses (no cost-of-revenue line)")
+
+        def _cost_for(opex_t):
+            return opex_t * _cogs_share if _cogs_share else opex_t
+
+        _base_cost = _cost_for(base_opex0) if base_opex0 else None
+        dso_days = (target_dso if target_dso is not None
+                    else (ar_series[0] / base_rev0 * 365 if base_rev0 else 0.0))
+        dio_days = (target_dio if target_dio is not None
+                    else (inv_series[0] / _base_cost * 365 if _base_cost else 0.0))
+        dpo_days = (target_dpo if target_dpo is not None
+                    else (ap_series[0] / _base_cost * 365 if _base_cost else 0.0))
+
+        # Cash-like items missing from the balance sheet: the store does not
+        # yet hold other bank balances or current investments for every
+        # company. If the company's total cash figure is clearly larger than
+        # balance-sheet cash, the difference is cash-like money sitting inside
+        # current assets. It is taken out of working capital and added to the
+        # bridge, the same treatment as rule 2, and flagged.
+        _info_cash = total_cash
+        _inferred_cashlike = 0.0
+        _oca_before = ca_series[0] - cash_series[0] - cashlike_series[0] - ar_series[0] - inv_series[0]
+        if (cashlike_series[0] == 0 and _info_cash
+                and _info_cash > cash_series[0] * 1.10 and _oca_before > 0):
+            _inferred_cashlike = min(_info_cash - cash_series[0], _oca_before)
+            _dq_warnings.append(
+                f"Other bank balances and current investments are not in the "
+                f"stored balance sheet. Total cash per company data "
+                f"({_info_cash:,.0f}) exceeds balance-sheet cash "
+                f"({cash_series[0]:,.0f}), so the difference "
+                f"({_inferred_cashlike:,.0f}) is treated as cash-like: out of "
+                f"working capital, into the bridge. Re-ingest to use the "
+                f"reported lines.")
+
+        base_oca_other = _oca_before - _inferred_cashlike
+        base_ocl_other = cl_series[0] - cpltd_series[0] - ap_series[0]
+
+        def _nwc_parts(rev_t, opex_t):
+            cost_t = _cost_for(opex_t) if opex_t else rev_t
+            ar_t   = dso_days / 365 * rev_t
+            inv_t  = dio_days / 365 * cost_t
+            ap_t   = dpo_days / 365 * cost_t
+            oca_t  = base_oca_other * (rev_t / base_rev0)
+            ocl_t  = (base_ocl_other * (opex_t / base_opex0) if base_opex0
+                      else base_ocl_other * (rev_t / base_rev0))
+            parts = {"receivables": ar_t, "inventory": inv_t, "payables": ap_t,
+                     "other_operating_ca": oca_t, "other_operating_cl": ocl_t}
+            return parts, ar_t + inv_t + oca_t - ap_t - ocl_t
+
+        wc_method = "drivers: DSO, DIO, DPO; other operating items with revenue / opex"
 
         # Asset intensity: net PP&E per unit of revenue, from this company's
         # own history. Median, so one heavy-capex year does not set the norm.
@@ -2028,7 +2503,10 @@ def get_dcf(
         _ai.sort()
         asset_intensity = _ai[len(_ai) // 2] if _ai else None
 
-        prev_wc          = wc_series[0]   # base WC = most recent historical year
+        # Opening working capital: actual, same lines as the projection
+        prev_wc          = wc_series[0] - _inferred_cashlike
+        opening_wc_used  = prev_wc
+        proj_depr_used   = []
 
         for year in range(projection_years):
             idx = year  # 0-indexed
@@ -2051,17 +2529,8 @@ def get_dcf(
             proj_rev     = proj_rev_list[idx]
             proj_opex    = proj_opex_list[idx]
 
-            # WC derived from projected BS lines
-            if wc_method.startswith("components"):
-                # Receivables follow revenue; inventory and payables follow
-                # cost of revenue, which is what they actually scale with.
-                _cogs_proj = proj_rev * (1 - margin_used)
-                _ar  = dso_ratio * proj_rev
-                _inv = dio_ratio * _cogs_proj
-                _ap  = dpo_ratio * _cogs_proj
-                proj_wc = _ar + _inv - _ap
-            else:
-                proj_wc = proj_ca - proj_cl - proj_csh - proj_cpltd
+            # Working capital from its drivers
+            _wcp, proj_wc = _nwc_parts(proj_rev, proj_opex)
 
             # ΔNWC = WC(this year) - WC(prior year)
             proj_delta_nwc = proj_wc - prev_wc
@@ -2097,6 +2566,7 @@ def get_dcf(
             proj_nop_at = proj_nop * (1 - avg_tax_rate)
             # Non-cash depreciation added back — see the historical block above
             proj_fcff   = proj_nop_at + proj_depr - proj_delta_nwc - proj_capex
+            proj_depr_used.append(proj_depr)
 
             pv = proj_fcff / ((1 + wacc) ** (year + 1))
 
@@ -2112,11 +2582,18 @@ def get_dcf(
                 "capex":              round(-proj_capex,        2),
                 "fcff":               round(proj_fcff,         2),
                 "pv_fcff":            round(pv,                2),
-                # Projected BS components
-                "bs_ca":              round(proj_ca,           2),
-                "bs_cl":              round(proj_cl,           2),
-                "bs_cash":            round(proj_csh,          2),
-                "bs_cpltd":           round(proj_cpltd,        2),
+                # Projected working-capital lines. Cash and CPLTD are not
+                # projected: they are not working capital (see above).
+                "bs_ca":              round(_wcp["receivables"] + _wcp["inventory"]
+                                            + _wcp["other_operating_ca"], 2),
+                "bs_cl":              round(_wcp["payables"] + _wcp["other_operating_cl"], 2),
+                "bs_cash":            None,
+                "bs_cpltd":           None,
+                "bs_receivables":     round(_wcp["receivables"], 2),
+                "bs_inventory":       round(_wcp["inventory"], 2),
+                "bs_payables":        round(_wcp["payables"], 2),
+                "bs_other_operating_ca": round(_wcp["other_operating_ca"], 2),
+                "bs_other_operating_cl": round(_wcp["other_operating_cl"], 2),
                 "bs_net_ppe":         round(proj_net_ppe,      2),
                 "bs_depreciation":    round(proj_depr,         2),
                 "bs_wc":              round(proj_wc,           2),
@@ -2127,45 +2604,35 @@ def get_dcf(
         total_pv_fcff = sum(pv_fcffs)
 
         # ── Terminal Year ─────────────────────────────────────────────────────────
-        # Revenue & OpEx: grow at terminal_growth_rate from last projected year
-        # BS lines: rolling avg of last 5 projected years (mean-reverting)
-        # Economic constraint (Damodaran): no company outgrows the economy in
-        # perpetuity, and the risk-free rate is the standard proxy for
-        # long-run nominal economic growth. This replaces the arbitrary
-        # "WACC - g >= 4%" floor with the actual reason such a floor existed.
-        if terminal_growth_rate > risk_free_rate:
-            terminal_growth_capped = True
-            terminal_growth_rate = risk_free_rate
+        # Everything rolls forward one more year with the same formulas.
+        # (Terminal growth was capped against the risk-free rate at the top.)
+        term_rev = proj_rev_list[-1] * (1 + terminal_growth_rate)
+        if variable_rate is not None:
+            # Same cost model as the projection years (it used a flat margin
+            # here even when the projection used fixed + variable costs)
+            term_opex = (fixed_cost * ((1 + terminal_growth_rate) ** (projection_years + 1))
+                         + variable_rate * term_rev)
         else:
-            terminal_growth_capped = False
+            term_opex = term_rev * (1 - margin_used)
 
-        term_rev     = proj_rev_list[-1]  * (1 + terminal_growth_rate)
-        term_opex    = term_rev * (1 - margin_used)
-        term_ca      = rolling_avg_terminal(proj_ca_list)
-        term_cl      = rolling_avg_terminal(proj_cl_list)
-        term_cash    = rolling_avg_terminal(proj_cash_list)
-        term_cpltd   = rolling_avg_terminal(proj_cpltd_list)
-        term_net_ppe = rolling_avg_terminal(proj_net_ppe_list)
-        term_depr    = rolling_avg_terminal(proj_depr_list)
-
-        # WC and CapEx from terminal BS
-        term_wc_raw    = term_ca - term_cl - term_cash - term_cpltd
-        # Terminal WC should not be lower than last projected year WC for a going concern
-        # If rolling avg pulls it down, use last projected WC grown at terminal_growth_rate
-        last_proj_wc   = proj_ca_list[-1] - proj_cl_list[-1] - proj_cash_list[-1] - proj_cpltd_list[-1]
-        term_wc        = max(term_wc_raw, last_proj_wc * (1 + terminal_growth_rate))
-        if wc_method.startswith("components"):
-            _term_cogs = term_rev * (1 - margin_used)
-            term_wc = (dso_ratio * term_rev + dio_ratio * _term_cogs
-                       - dpo_ratio * _term_cogs)
+        # Working capital from the same drivers
+        _twcp, term_wc = _nwc_parts(term_rev, term_opex)
         term_delta_nwc = term_wc - prev_wc   # prev_wc = WC at end of last projected year
-        # CapEx floor = depreciation (minimum maintenance CapEx)
-        # In perpetuity a business cannot keep investing above replacement
-        # level. Terminal capex = depreciation (replace what wears out) plus
-        # only what is needed to support terminal growth in the asset base.
-        if asset_intensity:
-            term_net_ppe = asset_intensity * term_rev
-        term_capex = max(term_net_ppe - proj_net_ppe_list[-1] + term_depr, term_depr)
+
+        # PP&E roll-forward extended one year: terminal depreciation is
+        # rate x OPENING fixed assets (= closing Year N), the same formula as
+        # every projected year. It used to be a rolling average of a
+        # separately compounded depreciation series.
+        _term_open_ppe = proj_net_ppe_list[-1]
+        if _depr_rate_on_ppe and _term_open_ppe:
+            term_depr = _depr_rate_on_ppe * _term_open_ppe
+        else:
+            term_depr = (proj_depr_used[-1] if proj_depr_used else 0.0) * (1 + terminal_growth_rate)
+        term_net_ppe = (asset_intensity * term_rev if asset_intensity
+                        else _term_open_ppe * (1 + terminal_growth_rate))
+        # In perpetuity the asset base is not run down: capex covers at least
+        # depreciation (replacement) plus growth in the asset base.
+        term_capex = max(term_net_ppe - _term_open_ppe + term_depr, term_depr)
 
         term_nop    = term_rev - term_opex
         term_nop_at = term_nop * (1 - avg_tax_rate)
@@ -2183,10 +2650,16 @@ def get_dcf(
             "delta_nwc":          round(-term_delta_nwc,   2),
             "capex":              round(-term_capex,        2),
             "fcff":               round(term_fcff,         2),
-            "bs_ca":              round(term_ca,           2),
-            "bs_cl":              round(term_cl,           2),
-            "bs_cash":            round(term_cash,         2),
-            "bs_cpltd":           round(term_cpltd,        2),
+            "bs_ca":              round(_twcp["receivables"] + _twcp["inventory"]
+                                        + _twcp["other_operating_ca"], 2),
+            "bs_cl":              round(_twcp["payables"] + _twcp["other_operating_cl"], 2),
+            "bs_cash":            None,
+            "bs_cpltd":           None,
+            "bs_receivables":     round(_twcp["receivables"], 2),
+            "bs_inventory":       round(_twcp["inventory"], 2),
+            "bs_payables":        round(_twcp["payables"], 2),
+            "bs_other_operating_ca": round(_twcp["other_operating_ca"], 2),
+            "bs_other_operating_cl": round(_twcp["other_operating_cl"], 2),
             "bs_net_ppe":         round(term_net_ppe,      2),
             "bs_depreciation":    round(term_depr,         2),
             "bs_wc":              round(term_wc,           2),
@@ -2215,6 +2688,18 @@ def get_dcf(
                              or find_row(balance_df, "noncontrolling interest"))
         investments_raw   = safe_float(balance_df, investments_row, 0) or 0.0
         minority_interest = safe_float(balance_df, minority_row,    0) or 0.0
+
+        # Cash in the bridge = exactly what was taken out of working capital:
+        # cash + other bank balances + current investments at the latest
+        # balance-sheet date (plus any inferred cash-like amount, flagged
+        # above). The company-level total cash figure is used only when the
+        # balance sheet has no cash line.
+        if cash_row is not None and any(cash_series):
+            total_cash = cash_series[0] + cashlike_series[0] + _inferred_cashlike
+            cash_basis = ("balance sheet: cash + other bank balances + current investments"
+                          + (" + inferred cash-like amount" if _inferred_cashlike else ""))
+        else:
+            cash_basis = "company total cash (no balance-sheet cash line)"
 
         # Avoid double-counting: only add investments if different from total_cash
         # yfinance sometimes returns same value for both
@@ -2281,10 +2766,6 @@ def get_dcf(
             "derived_growth_rates": {
                 "revenue_growth":  round(revenue_growth,  4),
                 "opex_growth":     round(opex_growth,     4),
-                "ca_growth":       round(ca_growth,       4),
-                "cl_growth":       round(cl_growth,       4),
-                "cash_growth":     round(cash_growth,     4),
-                "cpltd_growth":    round(cpltd_growth,    4),
                 "net_ppe_growth":  round(net_ppe_growth,  4),
                 "depr_growth":     round(depr_growth,     4),
                 "terminal_growth": terminal_growth_rate,
@@ -2311,7 +2792,9 @@ def get_dcf(
             "pv_terminal_value": round(pv_terminal_value, 2),
 
             # Equity bridge
-            "total_cash":         total_cash,
+            "total_cash":         round(total_cash, 2),
+            "cash_basis":         cash_basis,
+            "cash_like_in_bridge": round(cashlike_series[0] + _inferred_cashlike, 2),
             "investments":        round(investments,       2),
             "total_debt":         total_debt,
             "minority_interest":  round(minority_interest, 2),
@@ -2332,8 +2815,15 @@ def get_dcf(
                 "equity_weight":     round(equity_val / total_capital, 4),
                 "debt_weight":       round(debt_val / total_capital, 4),
                 "equity_basis":      _mcap_basis,
-                "risk_free_rate":    risk_free_rate,
-                "market_return":     market_return,
+                "risk_free_rate":    round(risk_free_rate, 4),
+                "risk_free_basis":   (f"{_mkt_inputs['gov_bond_source']} "
+                                      f"({_mkt_inputs['gov_bond_yield']:.2%}) minus default "
+                                      f"spread {_mkt_inputs['default_spread']:.2%}"
+                                      if _rf_given is None else "user input"),
+                "equity_risk_premium": round(_erp_used, 4),
+                "erp_basis":         (_mkt_inputs["erp_source"] if _mr_given is None
+                                      else "user input (market return minus risk-free)"),
+                "market_return":     round(market_return, 4),
                 "note": ("WACC = equity weight x cost of equity + debt weight x "
                          "after-tax cost of debt. Every input is listed here so "
                          "an implausible WACC can be traced to the input that "
@@ -2389,6 +2879,9 @@ def get_dcf(
                 "capital_intensity": {
                     "net_ppe_to_revenue": (round(asset_intensity, 3)
                                            if asset_intensity else None),
+                    "fixed_asset_base": ("net PP&E + capital work in progress"
+                                         if any(cwip_series) else "net PP&E (no CWIP line)"),
+                    "historical_capex_basis": capex_basis_series[:display_years],
                     "note": ("Net PP&E is projected at this company's own asset "
                              "intensity rather than an independent growth rate, "
                              "so investment scales with the business and falls "
@@ -2399,20 +2892,31 @@ def get_dcf(
                 },
                 "working_capital": {
                     "method": wc_method,
-                    "ar_to_revenue":   round(dso_ratio, 4) if dso_ratio else None,
-                    "inv_to_cogs":     round(dio_ratio, 4) if dio_ratio else None,
-                    "ap_to_cogs":      round(dpo_ratio, 4) if dpo_ratio else None,
-                    "days_sales_outstanding": (round(dso_ratio * 365)
-                                               if dso_ratio else None),
-                    "days_inventory":         (round(dio_ratio * 365)
-                                               if dio_ratio else None),
-                    "days_payable":           (round(dpo_ratio * 365)
-                                               if dpo_ratio else None),
-                    "note": ("Receivables are driven by revenue and inventory / "
-                             "payables by cost of revenue, using this company's "
-                             "own historical ratios. Where those components are "
-                             "not available the model falls back to aggregate "
-                             "current assets and liabilities, which is weaker."),
+                    "days_sales_outstanding":  round(dso_days, 1),
+                    "days_inventory":          round(dio_days, 1),
+                    "days_payable":            round(dpo_days, 1),
+                    "days_basis": ("latest actual year"
+                                   if (target_dso, target_dio, target_dpo) == (None, None, None)
+                                   else "target days given in the request, latest year otherwise"),
+                    "cost_base_for_inventory_and_payables": cost_base_label,
+                    "historical_median_days": {
+                        "dso": round(dso_ratio * 365, 1) if dso_ratio else None,
+                        "dio": round(dio_ratio * 365, 1) if dio_ratio else None,
+                        "dpo": round(dpo_ratio * 365, 1) if dpo_ratio else None,
+                    },
+                    "opening_working_capital": round(opening_wc_used, 2),
+                    "other_operating_ca_opening": round(base_oca_other, 2),
+                    "other_operating_cl_opening": round(base_ocl_other, 2),
+                    "cash_like_inferred": round(_inferred_cashlike, 2),
+                    "prior_year_balance_sheet": prior_year_labels[-1] if prior_year_labels else None,
+                    "note": ("Receivables = DSO x revenue, inventory and payables "
+                             "= DIO / DPO x cost of revenue, other operating "
+                             "current assets grow with revenue, other operating "
+                             "current liabilities with operating expenses. Cash, "
+                             "other bank balances, current investments and the "
+                             "current portion of debt are outside working "
+                             "capital; cash-like items are added and debt "
+                             "deducted in the equity bridge."),
                 },
                 "depreciation": {
                     "basis":      depr_basis,
@@ -2590,8 +3094,8 @@ def get_reverse_dcf(
     ticker: str = Query(...),
     market: str = Query("us"),
     advanced: bool = Query(False),
-    risk_free_rate: float = Query(None, description="Default: 6.5% India, 4% US"),
-    equity_risk_premium: float = Query(None, description="Default: 6% India, 5% US"),
+    risk_free_rate: Optional[float] = Query(None, description="Default: MARKET_INPUTS table"),
+    equity_risk_premium: Optional[float] = Query(None, description="Default: MARKET_INPUTS table"),
     terminal_growth_rate: float = Query(0.03),
     projection_years: int = Query(5),
 ):
@@ -2600,8 +3104,9 @@ def get_reverse_dcf(
         resolved, use_fmp = resolve_ticker(ticker, market, advanced)
         is_india = str(market).lower() == "india"
 
-        rf  = risk_free_rate if risk_free_rate is not None else (0.065 if is_india else 0.04)
-        erp = equity_risk_premium if equity_risk_premium is not None else (0.06 if is_india else 0.05)
+        _rf_t, _erp_t, _ = _market_inputs(market)
+        rf  = risk_free_rate if risk_free_rate is not None else _rf_t
+        erp = equity_risk_premium if equity_risk_premium is not None else _erp_t
         kd_spread = 0.015
 
         if use_fmp:
@@ -5255,8 +5760,8 @@ RIM_BUILD = "2026-09-26 (lenders and insurers)"
 def get_residual_income(
     ticker: str = Query(...),
     market: str = Query("india"),
-    risk_free_rate: float = Query(0.04),
-    market_return: float = Query(0.10),
+    risk_free_rate: Optional[float] = Query(None),
+    market_return: Optional[float] = Query(None),
     projection_years: int = Query(10, description="Years before terminal"),
     roe_basis: str = Query("median", description="median | average | latest"),
     fade_to_coe: bool = Query(True,
@@ -5265,6 +5770,9 @@ def get_residual_income(
         description="Share of final-year residual income assumed to persist (0-1)"),
     margin_of_safety: float = Query(0.25),
 ):
+    # Rates from the same table as /dcf and /valuation
+    risk_free_rate, _erp_r, _ = _market_inputs(market, risk_free_rate, market_return)
+    market_return = risk_free_rate + _erp_r
     try:
         from fmp_data_layer import get_company_data
         import math
@@ -5500,4 +6008,3 @@ def get_residual_income(
 
     except Exception as e:
         return {"error": f"Residual income model failed: {e}"}
-
