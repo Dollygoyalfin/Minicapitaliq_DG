@@ -454,6 +454,31 @@ _IND_EXACT = {
     "jewellery": "Retail (Special Lines)", "diversified retail": "Retail (General)",
     "speciality retail": "Retail (Special Lines)", "e-retail/ e-commerce": "Retail (General)",
     "internet & catalogue retail": "Software (Internet)",
+    "private sector bank": "Banks (Regional)", "public sector bank": "Banks (Regional)",
+    "other bank": "Banks (Regional)", "life insurance": "Insurance (Life)",
+    "general insurance": "Insurance (General)",
+    "non banking financial company (nbfc)": "Financial Svcs. (Non-bank & Insurance)",
+    "housing finance company": "Financial Svcs. (Non-bank & Insurance)",
+    "asset management company": "Investments & Asset Management",
+    "stockbroking & allied": "Brokerage & Investment Banking",
+    "depositories, clearing houses and other intermediaries": "Brokerage & Investment Banking",
+    "exchange and data platform": "Information Services",
+    "packaged foods": "Food Processing", "sugar": "Food Processing",
+    "footwear": "Shoe", "garments & apparels": "Apparel", "other textile products": "Apparel",
+    "consumer electronics": "Electronics (Consumer & Office)",
+    "household appliances": "Electronics (Consumer & Office)",
+    "pharmaceuticals & biotechnology": "Drugs (Pharmaceutical)",
+    "healthcare service provider": "Healthcare Support Services",
+    "medical equipment & supplies": "Healthcare Products",
+    "telecom - infrastructure": "Telecom. Services", "media & entertainment": "Entertainment",
+    "tv broadcasting & software production": "Broadcasting",
+    "film production, distribution & exhibition": "Entertainment",
+    "steel": "Steel", "logistics solution provider": "Transportation",
+    "road assets-toll, annuity, hybrid-annuity": "Transportation",
+    "ship building & allied services": "Shipbuilding & Marine",
+    "electrical equipment": "Electrical Equipment", "cables - electricals": "Electrical Equipment",
+    "plastic products - industrial": "Packaging & Container",
+    "petrochemicals": "Chemical (Basic)", "commodity chemicals": "Chemical (Basic)",
 }
 _IND_COARSE = {
     # NSE top-level industries (Nifty 500 list) and sectors
@@ -507,11 +532,14 @@ def _damodaran_industry(info, override=None):
                 return name, "chosen by user (beta_industry)", override
         raise ValueError(f"Unknown beta_industry '{override}'. Use one of: "
                          + "; ".join(sorted(INDUSTRY_BETAS)))
-    for field in ("industry", "sector"):
+    # Detailed labels first (stored at ingest since Dec 2026): Yahoo's
+    # industry, which follows Damodaran's vocabulary closely, then NSE's
+    # basic industry. For live (non-store) data "industry" is Yahoo's.
+    for field in ("industryYahoo", "industryNseBasic", "industry", "sector"):
         label = str((info or {}).get(field) or "").strip()
         low = label.lower()
         if low in _IND_EXACT:
-            return _IND_EXACT[low], "exact", label
+            return _IND_EXACT[low], f"exact ({field}: '{label}')", label
     for field in ("industry", "sector"):
         label = str((info or {}).get(field) or "").strip()
         low = label.lower()
@@ -573,7 +601,16 @@ def _equity_beta(raw_ticker, info, floor=0.50, ceiling=2.50, market=None,
             source = ("stored value (the India pipeline stores 1.0 as a placeholder)"
                       if ds.startswith("store") else "external (data provider)")
             details["why"] = "own regression unusable and no industry match for this company"
-    used = max(floor, min(raw, ceiling))
+    # The floor and ceiling guard against a bad SINGLE-STOCK estimate (a
+    # regression or a provider's figure). An industry beta is an average
+    # over hundreds of firms; flooring it would overstate the cost of
+    # equity for genuinely defensive industries (tobacco 0.37, utilities
+    # 0.33), so it is used as is.
+    if source.startswith("industry beta"):
+        used = raw
+        details["bounds_note"] = "floor and ceiling apply to single-stock betas only"
+    else:
+        used = max(floor, min(raw, ceiling))
     details.update({"source": source, "raw": round(raw, 3), "used": round(used, 3),
                     "clamped": abs(raw - used) > 1e-9})
     return used, details
@@ -1586,7 +1623,7 @@ def get_convergence(
 # ─────────────────────────────────────────────────────────────────────────────
 
 # Requires: from fmp_data_layer import get_company_data   (add this import to main.py)
-DCF_BUILD = "2026-12-22a (line-by-line working capital; maintenance + growth capex; industry beta; synthetic cost of debt; no assumed debt; no MI cap; data-error gate)"
+DCF_BUILD = "2026-12-22b (line-by-line working capital; maintenance + growth capex; industry beta on detailed industry, no floor on industry betas; synthetic cost of debt; no assumed debt; no MI cap; data-error gate)"
 
  
 def _json_safe(fn):
@@ -2170,9 +2207,11 @@ def get_dcf(
             obb_v   = _bv(obb_row)
             # Are the Dec 2026 lines reported for this year? (Years filled
             # from Yahoo, or stored before the change, do not have them.)
-            _lines_here = bcol is not None and any(
-                safe_float(balance_df, r, bcol) is not None
-                for r in (loans_row, cta_row, ctl_row) if r)
+            # Checked line by line: (current loans, current tax assets,
+            # current tax liabilities).
+            _lines_here = tuple(bool(r) and bcol is not None
+                                and safe_float(balance_df, r, bcol) is not None
+                                for r in (loans_row, cta_row, ctl_row))
             # Fixed-asset base = net PP&E + capital work in progress. CWIP is
             # money already spent on assets not yet in use; leaving it out
             # understated capex in every build-out year.
@@ -2201,9 +2240,9 @@ def get_dcf(
                 wc_prior  = (p_ca - p_cl - p_csh - p_cashlike - p_loans - p_cta
                              + p_cpltd + p_ctl)
                 nct_prior = p_ctl - p_cta
-                p_lines = any(safe_float(balance_df, r, pcol) is not None
-                              for r in (loans_row, cta_row, ctl_row) if r)
-                p_extra = p_loans + p_cta - p_ctl
+                p_lines = tuple(bool(r) and safe_float(balance_df, r, pcol) is not None
+                                for r in (loans_row, cta_row, ctl_row))
+                p_extra = (p_loans, p_cta, p_ctl)
                 ppe_prior = safe_float(balance_df, net_ppe_row, pcol)
                 if ppe_prior is not None:
                     ppe_prior += _bv(cwip_row, pcol)
@@ -2212,7 +2251,7 @@ def get_dcf(
                 prior_lbl = str(_col_year(balance_df.columns[pcol]) or "")
             else:
                 wc_prior = ppe_prior = nct_prior = None
-                p_lines, p_extra = False, 0.0
+                p_lines, p_extra = (False, False, False), (0.0, 0.0, 0.0)
                 prior_lbl = None
             depr    = abs(safe_float(income_df,   depr_row_inc, col) or
                           (safe_float(cashflow_df, depr_row_cf, _cfc) if _cfc is not None else None)
@@ -2317,21 +2356,27 @@ def get_dcf(
                 delta_nwc_series.append(wc_series[i] - wc_prior_series[i])
             else:
                 delta_nwc_series.append(None)
-        # When only ONE of the two years reports the separate lines (current
-        # loans, current tax), compare both years on the old basis (those
-        # lines inside working capital), so the change is like for like.
+        # Like-for-like history, LINE BY LINE: a separate line (current
+        # loans, current tax assets, current tax liabilities) is taken out of
+        # working capital only when BOTH years report it. Otherwise it stays
+        # inside working capital in both years. (A year that reports loans
+        # but not the tax lines used to have its tax counted as zero.)
+        _signs = (1.0, 1.0, -1.0)            # loans, tax assets, tax liabilities
         for i in range(n_valid):
-            if (delta_nwc_series[i] is not None
-                    and lines_present_series[i] != prior_lines_series[i]):
-                _extra_i = loans_series[i] + cta_series[i] - ctl_series[i]
-                delta_nwc_series[i] = ((wc_series[i] + _extra_i)
-                                       - (wc_prior_series[i] + prior_extra_series[i]))
-        # Change in net current tax (tax payable minus tax receivable); an
-        # increase means tax charged but not yet paid, i.e. cash kept. Only
-        # when both years report the lines.
+            if delta_nwc_series[i] is None:
+                continue
+            _here = (loans_series[i], cta_series[i], ctl_series[i])
+            for k in range(3):
+                if not (lines_present_series[i][k] and prior_lines_series[i][k]):
+                    delta_nwc_series[i] += _signs[k] * (_here[k] - prior_extra_series[i][k])
+        # Change in net current tax: only when each tax line is reported in
+        # both years or in neither, and at least one is reported.
+        def _tax_lines_comparable(i):
+            h, p = lines_present_series[i], prior_lines_series[i]
+            return (h[1] == p[1] and h[2] == p[2]) and (h[1] or h[2])
         d_nct_hist = [(nct_series[i] - nct_prior_series[i])
-                      if (nct_prior_series[i] is not None and lines_present_series[i]
-                          and prior_lines_series[i]) else None
+                      if (nct_prior_series[i] is not None and _tax_lines_comparable(i))
+                      else None
                       for i in range(n_valid)]
 
         # ── Average growth rates ───────────────────────────────────────────────
