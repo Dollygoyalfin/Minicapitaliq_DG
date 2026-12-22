@@ -2236,7 +2236,9 @@
 
       document.getElementById("dcf-results").innerHTML = `
         ${window._dcfClampHtml || ""}
+        ${(d.reliability_warning || (d.data_quality_warnings || []).length) ? `<div style="background:var(--red-light);border-left:4px solid var(--red);padding:10px 14px;margin-bottom:12px;font-size:0.8rem;line-height:1.5">${d.reliability_warning ? `<div><b>Warning:</b> ${d.reliability_warning}</div>` : ""}${(d.data_quality_warnings || []).map(w => `<div>&bull; ${w}</div>`).join("")}</div>` : ""}
         <div class="verdict-strip ${cls}">
+
           <div>
             <div class="verdict-main">${d.verdict ?? "-"}</div>
             <div class="verdict-sub">${d.ticker} &nbsp;·&nbsp; Cash-Based FCFF &nbsp;·&nbsp; ${d.historical_years_used}-yr data &nbsp;·&nbsp; WACC ${d.wacc ? fmtPct(d.wacc*100) : "-"}</div>
