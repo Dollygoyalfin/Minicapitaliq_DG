@@ -19,7 +19,7 @@ Requirements: httpx, pdfplumber (fallback only)
 Env: GROQ_API_KEY (fallback only)
 """
 
-INDIA_PIPELINE_BUILD = "2026-12-21a (integrated filing FY2025+, exact XBRL tags, line-by-line balance sheet, one reporting basis)"
+INDIA_PIPELINE_BUILD = "2026-12-22a (integrated filing FY2025+, exact XBRL tags, line-by-line balance sheet, one reporting basis, detailed industry)"
 
 import os
 import io
@@ -413,6 +413,37 @@ def fetch_detailed_industry(symbol: str):
     except Exception as e:
         _LAST_INDUSTRY_ERROR["yahoo"] = str(e)[:160]
     return None, None
+
+
+def fetch_industry_details(symbol: str) -> dict:
+    """Both detailed industry labels, for the industry beta in the DCF:
+      nse_basic: NSE's most detailed level (quote API industryInfo.basicIndustry)
+      yahoo:     Yahoo's industry for SYMBOL.NS ("Household & Personal
+                 Products", "Tobacco", "Packaged Foods"), which matches
+                 Damodaran's industry list almost one to one.
+    Either can be None; the reason is kept in "errors"."""
+    out = {"nse_basic": None, "nse_industry": None, "yahoo": None, "errors": {}}
+    try:
+        data = _nse_get_json(f"https://www.nseindia.com/api/quote-equity?symbol={_q(symbol)}")
+        ii = (data or {}).get("industryInfo", {}) or {}
+        out["nse_basic"] = (ii.get("basicIndustry") or "").strip() or None
+        out["nse_industry"] = (ii.get("industry") or "").strip() or None
+        if not out["nse_basic"]:
+            out["errors"]["nse"] = f"no basicIndustry (keys: {sorted((data or {}).keys())[:8]})"
+    except Exception as e:
+        out["errors"]["nse"] = str(e)[:160]
+    try:
+        import logging
+        import yfinance as yf
+        logging.getLogger("yfinance").setLevel(logging.CRITICAL)
+        tk = yf.Ticker(f"{symbol.upper()}.NS")
+        info = tk.get_info() if hasattr(tk, "get_info") else tk.info
+        out["yahoo"] = ((info or {}).get("industry") or (info or {}).get("industryDisp") or "").strip() or None
+        if not out["yahoo"]:
+            out["errors"]["yahoo"] = "no industry field"
+    except Exception as e:
+        out["errors"]["yahoo"] = str(e)[:160]
+    return out
 
 
 def fetch_nse_basic_industry(symbol: str):
@@ -1141,6 +1172,24 @@ def ingest_india_own(ticker: str) -> bool:
                                  L.get("current_investments")) if v is not None) or L.get("cash")
 
     sector, industry = fetch_nse_sector(symbol)
+
+    # Detailed industry for the DCF's industry beta. Industries rarely
+    # change, so the stored labels are reused for 90 days instead of calling
+    # NSE and Yahoo on every nightly run.
+    ind_yahoo = ind_nse_basic = None
+    try:
+        from data_store import get_industry_details
+        cached = get_industry_details(store_ticker)
+    except Exception:
+        cached = None
+    if cached and (cached.get("yahoo") or cached.get("nse_basic")) and cached.get("fresh"):
+        ind_yahoo, ind_nse_basic = cached.get("yahoo"), cached.get("nse_basic")
+        print(f"  industry (stored): yahoo={ind_yahoo!r} nse={ind_nse_basic!r}")
+    else:
+        det = fetch_industry_details(symbol)
+        ind_yahoo, ind_nse_basic = det["yahoo"], det["nse_basic"]
+        print(f"  industry (fetched): yahoo={ind_yahoo!r} nse={ind_nse_basic!r}"
+              + (f" | not found: {det['errors']}" if det["errors"] else ""))
     info = {
         "longName":          symbol,
         "sector":            sector,
@@ -1152,6 +1201,8 @@ def ingest_india_own(ticker: str) -> bool:
         "bookValue":         None,
         "trailingEps":       eps_best,
         "_cik":              None,
+        "_industry_yahoo":     ind_yahoo,
+        "_industry_nse_basic": ind_nse_basic,
     }
     if shares:
         eq = next((yearly[y]["total_equity"] for y in got_years if yearly[y].get("total_equity")), None)
