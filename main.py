@@ -383,6 +383,18 @@ INDUSTRY_BETAS = {
     "Utility (General)": 0.33, "Utility (Water)": 0.45,
 }
 
+# Financial firms: Damodaran's LEVERED industry beta, used as is. For a bank
+# or insurer, debt (deposits, policy liabilities) is the raw material of the
+# business, not a financing choice, so un-levering and re-levering is not
+# meaningful (it gave banks about 0.30). Same table, "Beta" column.
+FINANCIAL_LEVERED_BETAS = {
+    "Bank (Money Center)": 0.70, "Banks (Regional)": 0.51,
+    "Brokerage & Investment Banking": 0.98, "Financial Svcs. (Non-bank & Insurance)": 0.82,
+    "Insurance (General)": 0.51, "Insurance (Life)": 0.80, "Insurance (Prop/Cas.)": 0.43,
+    "Investments & Asset Management": 0.75, "Reinsurance": 0.99, "R.E.I.T.": 0.56,
+    "Retail (REITs)": 0.61,
+}
+
 # Store industry / sector labels -> Damodaran industry, with match quality.
 # "exact": a specific industry label (Yahoo industry, NSE basic industry).
 # "coarse": a broad label (NSE's top-level industry or a sector), which can
@@ -426,6 +438,18 @@ _IND_EXACT = {
     "packaging & containers": "Packaging & Container", "marine shipping": "Shipbuilding & Marine",
     "integrated freight & logistics": "Transportation", "railroads": "Transportation (Railroads)",
     "furnishings, fixtures & appliances": "Furn/Home Furnishings",
+    # Yahoo financial-sector industries
+    "banks - regional": "Banks (Regional)", "banks - diversified": "Bank (Money Center)",
+    "credit services": "Financial Svcs. (Non-bank & Insurance)",
+    "mortgage finance": "Financial Svcs. (Non-bank & Insurance)",
+    "financial conglomerates": "Financial Svcs. (Non-bank & Insurance)",
+    "capital markets": "Brokerage & Investment Banking",
+    "asset management": "Investments & Asset Management",
+    "insurance - life": "Insurance (Life)", "insurance - diversified": "Insurance (General)",
+    "insurance - property & casualty": "Insurance (Prop/Cas.)",
+    "insurance - specialty": "Insurance (General)", "insurance - reinsurance": "Reinsurance",
+    "insurance brokers": "Insurance (General)",
+    "financial data & stock exchanges": "Information Services",
     # NSE basic industries
     "personal care": "Household Products", "household products": "Household Products",
     "diversified fmcg": "Household Products", "dairy products": "Food Processing",
@@ -582,7 +606,19 @@ def _equity_beta(raw_ticker, info, floor=0.50, ceiling=2.50, market=None,
         raw, source = computed, "computed from own price history (2y daily, R² >= 0.10)"
     else:
         ind, match, label = _damodaran_industry(info, industry_override)
-        if ind:
+        if ind and ind in FINANCIAL_LEVERED_BETAS:
+            raw = FINANCIAL_LEVERED_BETAS[ind]
+            source = f"industry beta: {ind} (Damodaran), levered"
+            details.update({
+                "why": ("own regression R² below 0.10" if computed is not None
+                        else "no own regression available"),
+                "industry": ind, "industry_match": match, "industry_label_used": label,
+                "levered_beta": raw, "industry_source": INDUSTRY_BETAS_SOURCE.replace(
+                    "unlevered beta corrected for cash", "levered beta"),
+                "financial_firm_note": ("debt is the raw material of a financial firm, so the "
+                                        "industry's levered beta is used without re-levering"),
+                "override": "add beta_industry=<Damodaran industry> to the URL to choose another"})
+        elif ind:
             bu = INDUSTRY_BETAS[ind]
             t = m.get("marginal_tax", 0.25)
             de = max(float(de_ratio or 0.0), 0.0)
@@ -1623,7 +1659,7 @@ def get_convergence(
 # ─────────────────────────────────────────────────────────────────────────────
 
 # Requires: from fmp_data_layer import get_company_data   (add this import to main.py)
-DCF_BUILD = "2026-12-22b (line-by-line working capital; maintenance + growth capex; industry beta on detailed industry, no floor on industry betas; synthetic cost of debt; no assumed debt; no MI cap; data-error gate)"
+DCF_BUILD = "2026-12-23a (levered industry beta for financial firms; line-by-line working capital; maintenance + growth capex; industry beta on detailed industry, no floor on industry betas; synthetic cost of debt; no assumed debt; no MI cap; data-error gate)"
 
  
 def _json_safe(fn):
