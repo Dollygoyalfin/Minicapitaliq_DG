@@ -19,7 +19,7 @@ Requirements: httpx, pdfplumber (fallback only)
 Env: GROQ_API_KEY (fallback only)
 """
 
-INDIA_PIPELINE_BUILD = "2026-12-22a (integrated filing FY2025+, exact XBRL tags, line-by-line balance sheet, one reporting basis, detailed industry)"
+INDIA_PIPELINE_BUILD = "2026-12-23a (NSE quote 403 stops after first; integrated filing FY2025+, exact XBRL tags, line-by-line balance sheet, one reporting basis, detailed industry)"
 
 import os
 import io
@@ -373,6 +373,7 @@ def _load_sector_map() -> dict:
 
 
 _LAST_INDUSTRY_ERROR = {}
+_NSE_QUOTE_BLOCKED = None      # set after the first 403 from NSE's quote API in a run
 
 
 def fetch_detailed_industry(symbol: str):
@@ -387,9 +388,12 @@ def fetch_detailed_industry(symbol: str):
        "Banks - Regional", "Mortgage Finance", "Credit Services") — the same
        vocabulary the DCF gate already reads for US stocks.
     Returns (None, None) if neither answers."""
+    global _NSE_QUOTE_BLOCKED
     try:
+        if _NSE_QUOTE_BLOCKED:
+            raise RuntimeError(f"skipped: NSE refused the quote API earlier ({_NSE_QUOTE_BLOCKED})")
         data = _nse_get_json(
-            f"https://www.nseindia.com/api/quote-equity?symbol={_q(symbol)}"
+            f"https://www.nseindia.com/api/quote-equity?symbol={_q(symbol)}", retries=1
         )
         info = (data or {}).get("industryInfo", {}) or {}
         label = (info.get("basicIndustry") or info.get("industry") or "").strip()
@@ -399,6 +403,8 @@ def fetch_detailed_industry(symbol: str):
                                        f"(keys: {sorted((data or {}).keys())[:8]})")
     except Exception as e:
         _LAST_INDUSTRY_ERROR["nse"] = str(e)[:160]
+        if "HTTP 403" in str(e) or "HTTP 401" in str(e):
+            _NSE_QUOTE_BLOCKED = "HTTP 403/401"
 
     try:
         import logging
@@ -422,9 +428,15 @@ def fetch_industry_details(symbol: str) -> dict:
                  Products", "Tobacco", "Packaged Foods"), which matches
                  Damodaran's industry list almost one to one.
     Either can be None; the reason is kept in "errors"."""
+    global _NSE_QUOTE_BLOCKED
     out = {"nse_basic": None, "nse_industry": None, "yahoo": None, "errors": {}}
     try:
-        data = _nse_get_json(f"https://www.nseindia.com/api/quote-equity?symbol={_q(symbol)}")
+        if _NSE_QUOTE_BLOCKED:
+            raise RuntimeError(f"skipped: NSE refused the quote API earlier in this run ({_NSE_QUOTE_BLOCKED})")
+        # One attempt only: NSE answers this endpoint with HTTP 403 from many
+        # networks, and three retries with pauses cost about 6 seconds a company.
+        data = _nse_get_json(f"https://www.nseindia.com/api/quote-equity?symbol={_q(symbol)}",
+                             retries=1)
         ii = (data or {}).get("industryInfo", {}) or {}
         out["nse_basic"] = (ii.get("basicIndustry") or "").strip() or None
         out["nse_industry"] = (ii.get("industry") or "").strip() or None
@@ -432,6 +444,8 @@ def fetch_industry_details(symbol: str) -> dict:
             out["errors"]["nse"] = f"no basicIndustry (keys: {sorted((data or {}).keys())[:8]})"
     except Exception as e:
         out["errors"]["nse"] = str(e)[:160]
+        if "HTTP 403" in str(e) or "HTTP 401" in str(e):
+            _NSE_QUOTE_BLOCKED = "HTTP 403/401"
     try:
         import logging
         import yfinance as yf
