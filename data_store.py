@@ -148,6 +148,9 @@ def init_db():
     );
 
     ALTER TABLE companies ADD COLUMN IF NOT EXISTS pipeline_build TEXT;
+    ALTER TABLE companies ADD COLUMN IF NOT EXISTS industry_yahoo TEXT;
+    ALTER TABLE companies ADD COLUMN IF NOT EXISTS industry_nse_basic TEXT;
+    ALTER TABLE companies ADD COLUMN IF NOT EXISTS industry_detail_updated TIMESTAMP;
 
     CREATE TABLE IF NOT EXISTS price_history (
         ticker  TEXT,
@@ -181,6 +184,9 @@ def init_db():
 
 _SCHEMA_EXTENDED = False
 _NEW_COLUMN_DDL = """
+ALTER TABLE companies ADD COLUMN IF NOT EXISTS industry_yahoo TEXT;
+ALTER TABLE companies ADD COLUMN IF NOT EXISTS industry_nse_basic TEXT;
+ALTER TABLE companies ADD COLUMN IF NOT EXISTS industry_detail_updated TIMESTAMP;
 ALTER TABLE balance_sheets ADD COLUMN IF NOT EXISTS total_equity_incl_nci DOUBLE PRECISION;
 ALTER TABLE balance_sheets ADD COLUMN IF NOT EXISTS other_bank_balances DOUBLE PRECISION;
 ALTER TABLE balance_sheets ADD COLUMN IF NOT EXISTS current_investments DOUBLE PRECISION;
@@ -260,14 +266,17 @@ def _current_build(market: str) -> str:
 
 
 def _upsert_company_inner(info: dict, ticker: str, market: str, data_source: str):
+    _ensure_new_columns()
     with _conn() as conn:
         with conn.cursor() as cur:
             cur.execute("""
                 INSERT INTO companies
                     (ticker, name, sector, industry, market, cik,
                      shares_outstanding, beta, total_debt, total_cash,
-                     book_value, eps, data_source, pipeline_build, updated_at)
-                VALUES (%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s, NOW())
+                     book_value, eps, data_source, pipeline_build,
+                     industry_yahoo, industry_nse_basic, industry_detail_updated, updated_at)
+                VALUES (%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,
+                        CASE WHEN %s THEN NOW() ELSE NULL END, NOW())
                 ON CONFLICT (ticker) DO UPDATE SET
                     name = EXCLUDED.name,
                     sector = EXCLUDED.sector,
@@ -282,12 +291,20 @@ def _upsert_company_inner(info: dict, ticker: str, market: str, data_source: str
                     eps = EXCLUDED.eps,
                     data_source = EXCLUDED.data_source,
                     pipeline_build = EXCLUDED.pipeline_build,
+                    -- Keep stored labels when this write has none (other
+                    -- pipelines, or a failed lookup on a later run)
+                    industry_yahoo = COALESCE(EXCLUDED.industry_yahoo, companies.industry_yahoo),
+                    industry_nse_basic = COALESCE(EXCLUDED.industry_nse_basic, companies.industry_nse_basic),
+                    industry_detail_updated = COALESCE(EXCLUDED.industry_detail_updated,
+                                                       companies.industry_detail_updated),
                     updated_at = NOW();
             """, (
                 ticker, info.get("longName"), info.get("sector"), info.get("industry"),
                 market, info.get("_cik"), info.get("sharesOutstanding"), info.get("beta"),
                 info.get("totalDebt"), info.get("totalCash"), info.get("bookValue"),
                 info.get("trailingEps"), data_source, _current_build(market),
+                info.get("_industry_yahoo"), info.get("_industry_nse_basic"),
+                bool(info.get("_industry_yahoo") or info.get("_industry_nse_basic")),
             ))
         conn.commit()
 
@@ -589,6 +606,9 @@ def get_from_store(ticker: str, market: str = "us"):
         "longName":           company["name"],
         "sector":             company["sector"],
         "industry":           company["industry"],
+        # Detailed labels for the DCF's industry beta (None before Dec 2026)
+        "industryYahoo":      company.get("industry_yahoo"),
+        "industryNseBasic":   company.get("industry_nse_basic"),
         "sharesOutstanding":  company["shares_outstanding"],
         "beta":               company["beta"] or 1.0,
         "totalDebt":          company["total_debt"],
@@ -783,6 +803,22 @@ def get_sector_depreciation_rates(max_age_hours: float = 12.0) -> dict:
     _SECTOR_DEPR_CACHE["data"] = rates
     _SECTOR_DEPR_CACHE["time"] = now
     return rates
+
+
+def get_industry_details(ticker: str, max_age_days: int = 90):
+    """Stored detailed industry labels: {"yahoo", "nse_basic", "fresh"} or None."""
+    try:
+        with _conn() as conn:
+            with conn.cursor() as cur:
+                cur.execute("""SELECT industry_yahoo, industry_nse_basic,
+                                      industry_detail_updated > NOW() - (%s || ' days')::interval
+                               FROM companies WHERE ticker = %s""", (str(max_age_days), ticker))
+                row = cur.fetchone()
+    except Exception:
+        return None
+    if not row:
+        return None
+    return {"yahoo": row[0], "nse_basic": row[1], "fresh": bool(row[2])}
 
 
 def store_has_ticker(ticker: str, market: str = "us") -> bool:
