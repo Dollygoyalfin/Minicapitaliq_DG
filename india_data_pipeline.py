@@ -19,7 +19,7 @@ Requirements: httpx, pdfplumber (fallback only)
 Env: GROQ_API_KEY (fallback only)
 """
 
-INDIA_PIPELINE_BUILD = "2026-07-27a (working capital components)"
+INDIA_PIPELINE_BUILD = "2026-12-21a (integrated filing FY2025+, exact XBRL tags, line-by-line balance sheet, one reporting basis)"
 
 import os
 import io
@@ -184,6 +184,131 @@ def fetch_annual_filings(symbol: str) -> dict:
             by_fy[fy] = {"xbrl": xbrl, "consolidated": is_cons,
                          "to_date": to_date, "format": fmt}
     return by_fy
+
+
+def _row_ts(s):
+    """Filing timestamp from NSE list rows (used to keep the latest revision)."""
+    for fmt in ("%d-%b-%Y %H:%M:%S", "%d-%b-%Y %H:%M", "%d-%b-%Y"):
+        try:
+            return datetime.strptime((s or "").strip(), fmt)
+        except ValueError:
+            continue
+    return datetime.min
+
+
+def _is_xbrl_url(u) -> bool:
+    return str(u or "").strip().lower().endswith(".xml")
+
+
+def _basis_of(v) -> str:
+    return "consolidated" if str(v or "").strip().lower() == "consolidated" else "standalone"
+
+
+def _keep_latest(out: dict, fy: int, basis: str, rec: dict):
+    slot = out.setdefault(fy, {"consolidated": None, "standalone": None})
+    if slot[basis] is None or rec["filed"] > slot[basis]["filed"]:
+        slot[basis] = rec
+
+
+def fetch_annual_filings_all(symbol: str) -> dict:
+    """Annual results up to FY2024 (NSE's old results feed), BOTH bases:
+    {fy: {"consolidated": rec|None, "standalone": rec|None}}. When a year and
+    basis are listed more than once, the latest filing (a revision) wins."""
+    url = (f"https://www.nseindia.com/api/corporates-financial-results"
+           f"?index=equities&symbol={_q(symbol)}&period=Annual")
+    data = _nse_get_json(url)
+    rows = data if isinstance(data, list) else data.get("data", [])
+    if not rows:
+        global _nse_client
+        _nse_client = None
+        time.sleep(2)
+        data = _nse_get_json(url)
+        rows = data if isinstance(data, list) else data.get("data", [])
+    out: dict = {}
+    for r in rows:
+        if not _is_xbrl_url(r.get("xbrl")):
+            continue                      # "Old" format rows have no XBRL ("-")
+        d = _parse_date(r.get("toDate", ""))
+        if not d:
+            continue
+        _keep_latest(out, d.year, _basis_of(r.get("consolidated")), {
+            "xbrl": r["xbrl"].strip(), "to_date": r.get("toDate", ""),
+            "filed": _row_ts(r.get("filingDate") or r.get("broadCastDate")),
+            "source": "nse_results"})
+    return out
+
+
+def fetch_integrated_annual_filings(symbol: str, fy_end_month: int = 3) -> dict:
+    """Annual results from FY2025 on. NSE moved results filed for the
+    quarter ended March 2025 and later to "Integrated Filing - Financials";
+    the old feed stops at FY2024. The fiscal-year-end quarter's filing holds
+    the full-year figures (context FourD spans the whole year). Same shape
+    as fetch_annual_filings_all."""
+    from urllib.parse import urlencode
+    params = {"index": "equities", "type": "Integrated Filing- Financials",
+              "page": 1, "size": 100, "symbol": symbol}
+    url = "https://www.nseindia.com/api/integrated-filing-results?" + urlencode(params)
+    data = _nse_get_json(url)
+    rows = data if isinstance(data, list) else (data.get("data") or [])
+    out: dict = {}
+    for r in rows:
+        if not _is_xbrl_url(r.get("xbrl")):
+            continue
+        d = _parse_date(str(r.get("qe_Date", "")))
+        if not d or d.month != fy_end_month:
+            continue                      # only the fiscal-year-end quarter
+        _keep_latest(out, d.year, _basis_of(r.get("consolidated")), {
+            "xbrl": r["xbrl"].strip(), "to_date": d.strftime("%d-%b-%Y"),
+            "filed": _row_ts(r.get("broadcast_Date") or r.get("creation_Date")),
+            "source": "nse_integrated"})
+    return out
+
+
+def fetch_all_annual_filings(symbol: str) -> dict:
+    """Both NSE feeds merged. The integrated feed wins for any year it has."""
+    old = {}
+    try:
+        old = fetch_annual_filings_all(symbol)
+    except Exception as e:
+        print(f"  old results feed failed ({e})")
+    months = [_parse_date(v["to_date"]).month
+              for slot in old.values() for v in slot.values()
+              if v and _parse_date(v["to_date"])]
+    fy_end_month = max(set(months), key=months.count) if months else 3
+    new = {}
+    try:
+        new = fetch_integrated_annual_filings(symbol, fy_end_month)
+    except Exception as e:
+        print(f"  integrated filing feed failed ({e})")
+    merged = {fy: dict(slot) for fy, slot in old.items()}
+    for fy, slot in new.items():
+        m = merged.setdefault(fy, {"consolidated": None, "standalone": None})
+        for b, rec in slot.items():
+            if rec is not None:
+                m[b] = rec
+    return merged
+
+
+def choose_basis(all_filings: dict, years: list):
+    """One reporting basis for every year: consolidated if every year has
+    it; otherwise standalone if every year has it (companies without
+    subsidiaries, or that file standalone only); otherwise consolidated
+    where filed, with the other years left out. Returns (basis, note)."""
+    if not years:
+        return "consolidated", None
+    has_c = [y for y in years if all_filings[y]["consolidated"]]
+    has_s = [y for y in years if all_filings[y]["standalone"]]
+    if len(has_c) == len(years):
+        return "consolidated", None
+    if len(has_s) == len(years):
+        note = None
+        if has_c:
+            note = (f"consolidated results exist only for FY{min(has_c)}-FY{max(has_c)}; "
+                    f"standalone used for every year so all years are on one basis")
+        return "standalone", note
+    missing = sorted(set(years) - set(has_c))
+    return "consolidated", (f"no single basis covers every year; consolidated used, "
+                            f"FY{missing} left out")
 
 
 # ── 1b) Sector classification from NSE quote API ───────────────────────────────
@@ -405,6 +530,15 @@ def parse_xbrl(xml_bytes: bytes, period_end: date) -> dict:
 
     primary_dur  = max(dur_candidates,  key=lambda c: counts.get(c, 0), default=None)
     primary_inst = max(inst_candidates, key=lambda c: counts.get(c, 0), default=None)
+    # Legacy files (FY2022 and older): the main contexts are USED by facts
+    # but never DEFINED, so they carry no dates and the date rule above only
+    # finds one-fact segment contexts. NSE names them consistently (FourD =
+    # cumulative year, OneI = balance-sheet date), so fall back to the name
+    # when the undefined named context holds more facts.
+    if "FourD" not in contexts and counts.get("FourD", 0) > counts.get(primary_dur, 0):
+        primary_dur = "FourD"
+    if "OneI" not in contexts and counts.get("OneI", 0) > counts.get(primary_inst, 0):
+        primary_inst = "OneI"
     keep = {c for c in (primary_dur, primary_inst) if c is not None}
 
     # ── Facts from the primary contexts only ─────────────────────────────────
@@ -433,158 +567,159 @@ def _pick(facts: dict, *candidates, contains: str = None):
     return None
 
 
+def _exact(f: dict, *names):
+    """First of the given tag names present (exact, case-insensitive).
+    No substring matching: it stored the minority's share of PROFIT as
+    minority interest. A missing tag stays None and is reported."""
+    for n in names:
+        v = f.get(n.lower())
+        if v is not None:
+            return v
+    return None
+
+
+def _sum_parts(*vals):
+    vals = [v for v in vals if v is not None]
+    return sum(vals) if vals else None
+
+
 def extract_financials_from_xbrl(xml_bytes: bytes, period_end: date) -> dict:
-    """Map raw XBRL facts → our store schema fields (absolute rupees)."""
+    """Map XBRL facts to store fields (absolute rupees), exact tags only."""
     f = parse_xbrl(xml_bytes, period_end)
 
-    # ── Filer structure: Indian banks/NBFCs file a different statement from
-    # corporates (interest earned + other income; interest expended +
-    # operating expenses), so extraction is keyed to the structure THIS
-    # filing uses rather than one generic rule for all 500 companies.
+    # Filer structure: banks/NBFCs file a different statement from corporates
     is_bank = any(k in f for k in ("interestearned", "interestexpended",
                                    "incomeinterestearned"))
     is_nbfc = (not is_bank) and ("financecosts" in f
-                                 and _pick(f, "RevenueFromOperations") is None
+                                 and _exact(f, "RevenueFromOperations") is None
                                  and any("interestincome" in k for k in f))
 
     if is_bank or is_nbfc:
-        # Revenue = total income line when reported, else interest + other
-        revenue = _pick(f, "Income", "TotalIncome", "TotalRevenueFromOperations")
+        revenue = _exact(f, "Income", "TotalIncome", "TotalRevenueFromOperations")
         if revenue is None:
-            parts = [_pick(f, "InterestEarned", "IncomeInterestEarned",
-                           contains="interestearned"),
-                     _pick(f, "OtherIncome")]
-            parts = [p for p in parts if p is not None]
-            revenue = sum(parts) if parts else None
-        # Expenses = total expenditure line, else interest expended + opex
-        # (pre-provision basis — provisions are a separate, volatile line)
-        expenses = _pick(f, "TotalExpenditure", "Expenses", "TotalExpenses")
+            revenue = _sum_parts(_exact(f, "InterestEarned", "IncomeInterestEarned"),
+                                 _exact(f, "OtherIncome"))
+        expenses = _exact(f, "TotalExpenditure", "Expenses", "TotalExpenses")
         if expenses is None:
-            eparts = [_pick(f, "InterestExpended", contains="interestexpended"),
-                      _pick(f, "OperatingExpenses", "EmployeeBenefitExpense")]
-            eparts = [p for p in eparts if p is not None]
-            expenses = sum(eparts) if eparts else None
+            expenses = _sum_parts(_exact(f, "InterestExpended"),
+                                  _exact(f, "OperatingExpenses", "EmployeeBenefitExpense"))
     else:
-        # Corporate structure: revenue from operations is the top line
-        # (total income would wrongly fold in other income)
-        revenue = _pick(f, "RevenueFromOperations", contains="revenuefromoperations")
+        # Revenue from operations is the top line (total income folds in other income)
+        revenue = _exact(f, "RevenueFromOperations")
         if revenue is None:
-            revenue = _pick(f, "Income", "TotalIncome")
-        expenses = _pick(f, "Expenses", "TotalExpenses", contains="totalexpense")
-    pbt      = _pick(f, "ProfitBeforeTax", "ProfitLossBeforeTax",
-                     contains="profitbeforetax")
-    tax      = _pick(f, "TaxExpense", "TotalTaxExpenses", contains="taxexpense")
-    pat      = _pick(f, "ProfitLossForPeriod", "ProfitLossForThePeriod",
-                     "NetProfitLossForThePeriod", contains="profitlossforperiod")
-    eps      = _pick(f, "BasicEarningsLossPerShareFromContinuingOperations",
-                     "BasicEarningsLossPerShareFromContinuingAndDiscontinuedOperations",
-                     contains="basicearnings")
-    depr     = _pick(f, "DepreciationDepletionAndAmortisationExpense",
-                     contains="depreciation")
-    fincost  = _pick(f, "FinanceCosts", contains="financecost")
+            revenue = _exact(f, "Income", "TotalIncome")
+        expenses = _exact(f, "Expenses", "TotalExpenses")
 
-    if tax is None and pbt is not None and pat is not None:
-        tax = pbt - pat
+    pbt       = _exact(f, "ProfitBeforeTax", "ProfitLossBeforeTax")
+    tax       = _exact(f, "TaxExpense", "TotalTaxExpenses")
+    pat_total = _exact(f, "ProfitLossForPeriod", "ProfitLossForThePeriod",
+                       "NetProfitLossForThePeriod")
+    pat_disc  = _exact(f, "ProfitLossFromDiscontinuedOperationsAfterTax")
+    pat_nci   = _exact(f, "ProfitOrLossAttributableToNonControllingInterests")
+    pat_parent = _exact(f, "ProfitOrLossAttributableToOwnersOfParent")
+    if pat_parent is None and pat_total is not None:
+        pat_parent = pat_total - (pat_nci or 0)
+    # Profit excluding discontinued operations. Not the
+    # "...FromContinuingOperations" tag: that one also excludes the share of
+    # associates and joint ventures, which is ongoing business.
+    pat_cont = (pat_total - (pat_disc or 0)) if pat_total is not None else None
+    eps       = _exact(f, "BasicEarningsLossPerShareFromContinuingOperations",
+                       "BasicEarningsLossPerShareFromContinuingAndDiscontinuedOperations")
+    eps_total = _exact(f, "BasicEarningsLossPerShareFromContinuingAndDiscontinuedOperations",
+                       "BasicEarningsLossPerShareFromContinuingOperations")
+    depr      = _exact(f, "DepreciationDepletionAndAmortisationExpense",
+                       "DepreciationAndAmortisationExpense")
+    fincost   = _exact(f, "FinanceCosts")
+    if tax is None and pbt is not None and pat_cont is not None:
+        tax = pbt - pat_cont
 
-    # Balance sheet (instant facts, present in annual/half-yearly filings)
-    curr_assets = _pick(f, "CurrentAssets", "TotalCurrentAssets",
-                        contains="currentassets")
-    curr_liab   = _pick(f, "CurrentLiabilities", "TotalCurrentLiabilities",
-                        contains="currentliabilities")
-    cash        = _pick(f, "CashAndCashEquivalents", contains="cashandcashequivalents")
-    ppe         = _pick(f, "PropertyPlantAndEquipment", contains="propertyplantandequipment")
-    equity      = _pick(f, "Equity", "EquityAttributableToOwnersOfParent",
-                        contains="equityattributable")
-    # Borrowings: careful — "noncurrentborrowings" CONTAINS the substring
-    # "currentborrowings", so current must exclude "non" explicitly
-    borrow_nc  = _pick(f, "NonCurrentBorrowings", "LongTermBorrowings",
-                       "BorrowingsNonCurrent", contains="noncurrentborrowings")
-    borrow_cur = _pick(f, "CurrentBorrowings", "ShortTermBorrowings",
-                       "BorrowingsCurrent")
-    if borrow_cur is None:
-        for k, v in f.items():
-            if "borrowings" in k and "noncurrent" not in k and "current" in k:
-                borrow_cur = v
-                break
-    # Some filings report a single combined "borrowings" figure
+    # Balance sheet
+    curr_assets = _exact(f, "CurrentAssets", "TotalCurrentAssets")
+    curr_liab   = _exact(f, "CurrentLiabilities", "TotalCurrentLiabilities")
+    cash        = _exact(f, "CashAndCashEquivalents")
+    ppe         = _exact(f, "PropertyPlantAndEquipment")
+    nci         = _exact(f, "NonControllingInterest", "NonControllingInterests")
+    eq_total    = _exact(f, "Equity")
+    eq_parent   = _exact(f, "EquityAttributableToOwnersOfParent")
+    if eq_parent is None and eq_total is not None:
+        eq_parent = eq_total - (nci or 0)
+    borrow_nc  = _exact(f, "BorrowingsNoncurrent", "LongTermBorrowings")
+    borrow_cur = _exact(f, "BorrowingsCurrent", "CurrentBorrowings", "ShortTermBorrowings")
     if borrow_cur is None and borrow_nc is None:
-        borrow_nc = _pick(f, "Borrowings")
-    minority    = _pick(f, "NonControllingInterests", contains="noncontrolling")
-    investments = _pick(f, "NonCurrentInvestments", contains="noncurrentinvestments")
-
+        borrow_nc = _exact(f, "Borrowings")
     total_debt = None
     if borrow_cur is not None or borrow_nc is not None:
         total_debt = (borrow_cur or 0) + (borrow_nc or 0)
+    investments = _exact(f, "NoncurrentInvestments")
 
-    # ── Working-capital components (Ind-AS) ─────────────────────────────
-    # Indian filings use "Trade Receivables" / "Trade Payables"; note that
-    # "recievables" is a persistent misspelling in real NSE filings, so both
-    # spellings are matched.
-    receivables = _pick(f, "TradeReceivablesCurrent", "TradeReceivables",
-                        contains="tradereceivable")
-    if receivables is None:
-        receivables = _pick(f, contains="traderecievable")   # filing typo
-    inventories = _pick(f, "Inventories", "InventoriesCurrent",
-                        contains="inventor")
-    payables    = _pick(f, "TradePayablesCurrent", "TradePayables",
-                        contains="tradepayable")
-    if payables is None:
-        payables = _pick(f, contains="tradepaybles")         # filing typo
+    # Working-capital components ("Recievables"/"Paybles" are real filing typos)
+    receivables = _exact(f, "TradeReceivablesCurrent", "TradeReceivables",
+                         "TradeRecievablesCurrent", "TradeRecievables")
+    inventories = _exact(f, "Inventories", "InventoriesCurrent")
+    payables    = _exact(f, "TradePayablesCurrent", "TradePayables",
+                         "TradePayblesCurrent", "TradePaybles")
+    cost_of_revenue = _sum_parts(
+        _exact(f, "CostOfMaterialsConsumed"),
+        _exact(f, "PurchasesOfStockInTrade"),
+        _exact(f, "ChangesInInventoriesOfFinishedGoodsWorkInProgressAndStockInTrade"))
 
-    # Cost of revenue: Ind-AS reports components rather than a single line,
-    # so sum the ones that constitute cost of goods sold.
-    _cor_parts = [
-        _pick(f, "CostOfMaterialsConsumed", contains="costofmaterial"),
-        _pick(f, "PurchasesOfStockInTrade", contains="purchasesofstock"),
-        _pick(f, "ChangesInInventoriesOfFinishedGoodsWorkInProgressAndStockInTrade",
-              contains="changesininventories"),
-    ]
-    _cor_parts = [p for p in _cor_parts if p is not None]
-    cost_of_revenue = sum(_cor_parts) if _cor_parts else None
-
-    # Cash flow (present in annual filings)
-    # Exact tags first; the old loose contains="operatingactivities" could
-    # first-match unrelated small facts (e.g. adjustments lines), which
-    # produced ~5%-of-NI phantom OCF for TCS's XBRL years
-    ocf = _pick(f, "NetCashFlowsFromUsedInOperatingActivities",
-                "CashFlowsFromUsedInOperatingActivities",
-                "NetCashFlowFromOperatingActivities")
-    if ocf is None:
-        for k, v in f.items():
-            if "netcash" in k and "operatingactivities" in k:
-                ocf = v
-                break
-    capex = _pick(f, "PurchaseOfPropertyPlantAndEquipment",
-                  "PaymentsToAcquirePropertyPlantAndEquipment",
-                  contains="purchaseofproperty")
+    # Cash flow
+    ocf   = _exact(f, "CashFlowsFromUsedInOperatingActivities",
+                   "NetCashFlowsFromUsedInOperatingActivities",
+                   "NetCashFlowFromOperatingActivities")
+    capex = _exact(f, "PurchaseOfPropertyPlantAndEquipmentClassifiedAsInvestingActivities",
+                   "PurchaseOfPropertyPlantAndEquipment",
+                   "PaymentsToAcquirePropertyPlantAndEquipment")
 
     return {
         # P&L
-        "revenue":          revenue,
-        "total_expenses":   expenses,
-        "pretax_income":    pbt,
-        "tax_provision":    tax,
-        "net_income":       pat,
-        "eps":              eps,
-        "depreciation":     depr,
-        "interest_expense": fincost,
+        "revenue":               revenue,
+        "total_expenses":        expenses,
+        "pretax_income":         pbt,
+        "tax_provision":         tax,
+        "net_income":            pat_parent,       # attributable to the parent
+        "net_income_total":      pat_total,        # including minority holders
+        "net_income_continuing": pat_cont,         # excluding discontinued operations
+        "eps":                   eps,
+        "eps_total":             eps_total,
+        "depreciation":          depr,
+        "interest_expense":      fincost,
+        "cost_of_revenue":       cost_of_revenue,
         # Balance sheet
-        "current_assets":      curr_assets,
-        "current_liabilities": curr_liab,
-        "cash":                cash,
-        "net_ppe":             ppe,
-        "total_equity":        equity,
-        "cpltd":               borrow_cur,
-        "total_debt":          total_debt,
-        "minority_interest":   minority,
+        "current_assets":        curr_assets,
+        "current_liabilities":   curr_liab,
+        "cash":                  cash,
+        "net_ppe":               ppe,
+        "total_equity":          eq_parent,        # parent's equity
+        "total_equity_incl_nci": eq_total,
+        "minority_interest":     nci,
+        "cpltd":                 borrow_cur,       # current borrowings
+        "total_debt":            total_debt,       # borrowings; leases are not tagged
         "long_term_investments": investments,
+        "accounts_receivable":   receivables,
+        "inventory":             inventories,
+        "accounts_payable":      payables,
+        "other_bank_balances":   _exact(f, "BankBalanceOtherThanCashAndCashEquivalents"),
+        "current_investments":   _exact(f, "CurrentInvestments"),
+        "cwip":                  _exact(f, "CapitalWorkInProgress"),
+        "loans_current":         _exact(f, "LoansCurrent"),
+        "other_current_financial_assets": _exact(f, "OtherCurrentFinancialAssets"),
+        "other_current_assets":  _exact(f, "OtherCurrentAssets"),
+        "current_tax_assets":    _exact(f, "CurrentTaxAssets", "CurrentTaxAssetsNet"),
+        "other_current_financial_liabilities": _exact(f, "OtherCurrentFinancialLiabilities"),
+        "other_current_liabilities": _exact(f, "OtherCurrentLiabilities"),
+        "provisions_current":    _exact(f, "ProvisionsCurrent"),
+        "current_tax_liabilities": _exact(f, "CurrentTaxLiabilities", "CurrentTaxLiabilitiesNet"),
+        "deferred_govt_grants_current": _exact(f, "DeferredGovernmentGrantsCurrent"),
+        "deferred_tax_assets":   _exact(f, "DeferredTaxAssetsNet"),
+        "deferred_tax_liabilities": _exact(f, "DeferredTaxLiabilitiesNet"),
+        "trade_payables_noncurrent": _exact(f, "TradePayablesNoncurrent"),
+        # Share count inputs (paid-up capital / face value)
+        "paid_up_capital":       _exact(f, "PaidUpValueOfEquityShareCapital", "EquityShareCapital"),
+        "face_value":            _exact(f, "FaceValueOfEquityShareCapital"),
         # Cash flow
-        "accounts_receivable": receivables,
-        "inventory":           inventories,
-        "accounts_payable":    payables,
-        "cost_of_revenue":     cost_of_revenue,
-        "operating_cash_flow": ocf,
-        "capex":               abs(capex) if capex is not None else None,
+        "operating_cash_flow":   ocf,
+        "capex":                 abs(capex) if capex is not None else None,
         # Diagnostics
         "_facts_found": len(f),
     }
@@ -672,6 +807,141 @@ DOCUMENT:
 
 # ── 4) Full ingestion for one symbol ────────────────────────────────────────────
 
+# Fields that make up a balance sheet (used to fill balance-sheet gaps)
+_BS_FIELDS = ("current_assets", "current_liabilities", "cash", "net_ppe",
+              "total_equity", "total_equity_incl_nci", "minority_interest",
+              "cpltd", "total_debt", "long_term_investments",
+              "accounts_receivable", "inventory", "accounts_payable",
+              "current_investments")
+
+_CA_PARTS = ("inventory", "current_investments", "accounts_receivable", "cash",
+             "other_bank_balances", "loans_current", "other_current_financial_assets",
+             "current_tax_assets", "other_current_assets")
+_CL_PARTS = ("cpltd", "accounts_payable", "other_current_financial_liabilities",
+             "other_current_liabilities", "provisions_current",
+             "current_tax_liabilities", "deferred_govt_grants_current")
+
+
+def _yfinance_years(store_ticker: str) -> dict:
+    """{fy: fields} from yfinance, exact row names, every statement read by
+    fiscal YEAR (not column position). Used only where no NSE filing
+    covers a year, or to fill a balance sheet an NSE year lacks."""
+    import yfinance as yf
+
+    def cols_by_year(df):
+        out = {}
+        if df is None or df.empty:
+            return out
+        for col in df.columns:
+            try:
+                y = int(col.year)
+            except Exception:
+                try:
+                    y = int(str(col)[:4])
+                except Exception:
+                    continue
+            out.setdefault(y, col)
+        return out
+
+    def yv(df, cols, fy, *names):
+        if df is None or df.empty or fy not in cols:
+            return None
+        for nm in names:
+            if nm in df.index:
+                try:
+                    v = df.loc[nm, cols[fy]]
+                    if hasattr(v, "iloc"):
+                        v = v.iloc[0]
+                    if v is None or str(v) == "nan":
+                        continue
+                    return float(v)
+                except Exception:
+                    continue
+        return None
+
+    inc = bal = cf = None
+    for attempt in range(3):
+        if attempt > 0:
+            time.sleep(6 * attempt)
+        t = yf.Ticker(store_ticker)
+        inc, bal, cf = t.financials, t.balance_sheet, t.cashflow
+        if (inc is not None and not inc.empty) or (bal is not None and not bal.empty):
+            break
+    icols, bcols, ccols = cols_by_year(inc), cols_by_year(bal), cols_by_year(cf)
+    out = {}
+    for fy in sorted(set(icols) | set(bcols), reverse=True):
+        cur = yv(bal, bcols, fy, "Current Debt")
+        lt  = yv(bal, bcols, fy, "Long Term Debt")
+        if cur is not None or lt is not None:
+            debt = (cur or 0.0) + (lt or 0.0)
+        else:
+            tot = yv(bal, bcols, fy, "Total Debt")
+            debt = None if tot is None else tot - (yv(bal, bcols, fy, "Capital Lease Obligations") or 0.0)
+        capex = yv(cf, ccols, fy, "Capital Expenditure")
+        equity = yv(bal, bcols, fy, "Stockholders Equity")
+        mi = yv(bal, bcols, fy, "Minority Interest")
+        out[fy] = {
+            "revenue":            yv(inc, icols, fy, "Total Revenue", "Operating Revenue"),
+            "total_expenses":     yv(inc, icols, fy, "Total Expenses"),
+            "pretax_income":      yv(inc, icols, fy, "Pretax Income"),
+            "tax_provision":      yv(inc, icols, fy, "Tax Provision"),
+            "net_income":         yv(inc, icols, fy, "Net Income Common Stockholders", "Net Income"),
+            "net_income_total":   yv(inc, icols, fy, "Net Income Including Noncontrolling Interests"),
+            "net_income_continuing": yv(inc, icols, fy, "Net Income Continuous Operations"),
+            "eps":                yv(inc, icols, fy, "Basic EPS", "Diluted EPS"),
+            "depreciation":       yv(inc, icols, fy, "Reconciled Depreciation")
+                                  or yv(cf, ccols, fy, "Depreciation And Amortization",
+                                        "Depreciation Amortization Depletion", "Depreciation"),
+            "interest_expense":   yv(inc, icols, fy, "Interest Expense", "Interest Expense Non Operating"),
+            "cost_of_revenue":    yv(inc, icols, fy, "Cost Of Revenue"),
+            "current_assets":     yv(bal, bcols, fy, "Current Assets"),
+            "current_liabilities": yv(bal, bcols, fy, "Current Liabilities"),
+            "cash":               yv(bal, bcols, fy, "Cash And Cash Equivalents"),
+            "current_investments": yv(bal, bcols, fy, "Other Short Term Investments"),
+            "net_ppe":            yv(bal, bcols, fy, "Net PPE"),
+            "total_equity":       equity,
+            "total_equity_incl_nci": yv(bal, bcols, fy, "Total Equity Gross Minority Interest"),
+            "minority_interest":  mi,
+            "cpltd":              cur,
+            "total_debt":         debt,
+            "long_term_investments": yv(bal, bcols, fy, "Long Term Equity Investment",
+                                        "Investments And Advances"),
+            "accounts_receivable": yv(bal, bcols, fy, "Accounts Receivable", "Receivables"),
+            "inventory":          yv(bal, bcols, fy, "Inventory"),
+            "accounts_payable":   yv(bal, bcols, fy, "Accounts Payable", "Payables"),
+            "operating_cash_flow": yv(cf, ccols, fy, "Operating Cash Flow"),
+            "capex":              abs(capex) if capex is not None else None,
+            "_facts_found":       0,
+        }
+    return out
+
+
+def balance_sheet_checks(y: dict) -> str:
+    """Plain-language checks on one year's balance sheet. Parts the filing
+    does not report count as zero and are named."""
+    msgs = []
+    for total_key, parts, label in (("current_assets", _CA_PARTS, "current assets"),
+                                    ("current_liabilities", _CL_PARTS, "current liabilities")):
+        total = y.get(total_key)
+        if not total:
+            msgs.append(f"{label}: not reported")
+            continue
+        present = [k for k in parts if y.get(k) is not None]
+        if len(present) < 3:
+            msgs.append(f"{label}: parts not reported, not checked")
+            continue
+        diff = abs(sum(y[k] for k in present) - total) / abs(total)
+        missing = [k for k in parts if y.get(k) is None]
+        tail = f" (not reported: {', '.join(missing)})" if missing else ""
+        msgs.append(f"{label} {'match' if diff <= 0.01 else 'DIFFER from'} their parts"
+                    f"{'' if diff <= 0.01 else f' by {diff:.1%}'}{tail}")
+    mi, eq = y.get("minority_interest"), y.get("total_equity_incl_nci")
+    if mi is not None and eq:
+        msgs.append("minority interest below total equity" if mi < eq
+                    else "MINORITY INTEREST NOT BELOW TOTAL EQUITY (data error)")
+    return "; ".join(msgs)
+
+
 def ingest_india_own(ticker: str) -> bool:
     from data_store import upsert_company, upsert_statements
     import pandas as pd
@@ -679,134 +949,109 @@ def ingest_india_own(ticker: str) -> bool:
     symbol = ticker.upper().replace(".NS", "")
     store_ticker = symbol + ".NS"
 
-    filings = fetch_annual_filings(symbol)
-    if not filings:
-        print(f"  ⚠ {symbol}: no NSE annual filings (new listing?) — trying yfinance only")
-        filings = {}
+    # ── 1) Filings from both NSE feeds, one reporting basis ─────────────────
+    all_filings = fetch_all_annual_filings(symbol)
+    years = sorted(all_filings.keys(), reverse=True)[:6]
+    basis, basis_note = choose_basis(all_filings, years)
+    if not years:
+        print(f"  ⚠ {symbol}: no NSE annual filings (new listing?), trying yfinance only")
+    else:
+        print(f"  basis: {basis}" + (f" ({basis_note})" if basis_note else ""))
 
-    years = sorted(filings.keys(), reverse=True)[:6]
     yearly: dict = {}
-
-    # Filings up to FY2022 use a legacy XBRL taxonomy our parser doesn't
-    # cover (confirmed: RELIANCE/TCS/INFY all yield 2 facts pre-FY2023).
-    # NSE's "format" field can't distinguish them (legacy filings are also
-    # marked "New"), so we cut over by year. Skipped years are filled from
-    # the yfinance merge below.
-    LEGACY_XBRL_CUTOFF = 2022
-
     for fy in years:
-        info_f = filings[fy]
-        if fy <= LEGACY_XBRL_CUTOFF:
-            print(f"  FY{fy}: legacy taxonomy, skipping XBRL (yfinance will fill)")
+        rec = all_filings[fy][basis]
+        if rec is None:
+            print(f"  FY{fy}: no {basis} filing, year left out")
             continue
-        period_end = _parse_date(info_f["to_date"])
+        period_end = _parse_date(rec["to_date"])
         try:
-            resp = _nse_get(info_f["xbrl"])
+            resp = _nse_get(rec["xbrl"])
             data = extract_financials_from_xbrl(resp.content, period_end)
             if data.get("revenue"):
+                data["_source"] = rec["source"]
+                data["_basis"] = basis
                 yearly[fy] = data
-                bs_flag = "BS ok" if data.get("current_assets") else "BS missing"
-                print(f"  FY{fy}: rev={data['revenue']:.3e} "
-                      f"({data['_facts_found']} facts, {bs_flag}, "
-                      f"{'cons' if info_f['consolidated'] else 'standalone'})")
+                bs_flag = "BS ok" if data.get("current_assets") else "no balance sheet in filing"
+                print(f"  FY{fy}: rev={data['revenue']:.3e} ({data['_facts_found']} facts, "
+                      f"{bs_flag}, {basis}, {rec['source']})")
             else:
-                print(f"  ⚠ FY{fy}: XBRL parsed but no revenue fact "
-                      f"({data['_facts_found']} facts)")
+                print(f"  ⚠ FY{fy}: XBRL parsed but no revenue fact ({data['_facts_found']} facts)")
         except Exception as e:
             print(f"  ⚠ FY{fy}: XBRL failed ({e})")
-        # no rate-limit courtesy needed when served from local cache
-        if _nse_cache_read(info_f["xbrl"], immutable=True) is None:
+        if _nse_cache_read(rec["xbrl"], immutable=True) is None:
             time.sleep(1.0)
 
-    # ── Fill years from yfinance (XBRL years keep priority; for new
-    #    listings with zero XBRL this becomes the sole source) ───────────────
-    if len(yearly) < 5:
+    # ── 2) yfinance: only for years no NSE filing covers, or to fill a
+    #    balance sheet an NSE year lacks. yfinance reports consolidated
+    #    figures, so it is not used for standalone-basis companies (that
+    #    would mix bases), unless NSE has nothing at all. ──────────────────
+    needs_years = len(yearly) < 5
+    needs_bs = any(not y.get("current_assets") for y in yearly.values())
+    yf_allowed = (basis == "consolidated") or not yearly
+    if yf_allowed and (needs_years or needs_bs):
         try:
-            import yfinance as yf
-
-            def _yfv(df, col_i, *keywords):
-                if df is None or df.empty:
-                    return None
-                for idx in df.index:
-                    low = idx.lower()
-                    if all(k in low for k in keywords):
-                        try:
-                            v = df.loc[idx].iloc[col_i]
-                            return None if (v is None or str(v) == "nan") else float(v)
-                        except Exception:
-                            return None
-                return None
-
-            inc = bal = cf = None
-            for attempt in range(3):
-                if attempt > 0:
-                    time.sleep(6 * attempt)   # 6s, 12s — let Yahoo cool off
-                t   = yf.Ticker(store_ticker)
-                inc, bal, cf = t.financials, t.balance_sheet, t.cashflow
-                if inc is not None and not inc.empty:
-                    break
-            if inc is None or inc.empty:
-                print(f"  yfinance merge: empty response (throttled) — "
-                      f"rerun backfill later to fill older years")
-            added = []
-            if inc is not None and not inc.empty:
-                for i, col in enumerate(inc.columns):
-                    try:
-                        fy = int(col.year)
-                    except Exception:
-                        continue
-                    if fy in yearly or len(yearly) >= 6:
-                        continue
-                    rev = _yfv(inc, i, "total revenue")
-                    if not rev:
-                        continue
-                    yearly[fy] = {
-                        "revenue":            rev,
-                        "total_expenses":     _yfv(inc, i, "total expenses"),
-                        "pretax_income":      _yfv(inc, i, "pretax"),
-                        "tax_provision":      _yfv(inc, i, "tax", "provision"),
-                        "net_income":         _yfv(inc, i, "net income"),
-                        "eps":                _yfv(inc, i, "basic eps")
-                                              or _yfv(inc, i, "diluted eps"),
-                        "depreciation":       _yfv(inc, i, "reconciled", "depreciation")
-                                              or _yfv(cf, i, "depreciation"),
-                        "interest_expense":   _yfv(inc, i, "interest", "expense"),
-                        "current_assets":     _yfv(bal, i, "current assets"),
-                        "current_liabilities": _yfv(bal, i, "current liabilities"),
-                        "cash":               _yfv(bal, i, "cash", "equivalents"),
-                        "net_ppe":            _yfv(bal, i, "net ppe"),
-                        "total_equity":       _yfv(bal, i, "stockholders equity"),
-                        "cpltd":              _yfv(bal, i, "current", "long term debt")
-                                              or _yfv(bal, i, "current debt"),
-                        "total_debt":         _yfv(bal, i, "total debt"),
-                        "minority_interest":  _yfv(bal, i, "minority interest"),
-                        "long_term_investments": _yfv(bal, i, "long term", "investment"),
-                        "accounts_receivable": _yfv(bal, i, "accounts receivable")
-                                               or _yfv(bal, i, "receivables"),
-                        "inventory":           _yfv(bal, i, "inventory"),
-                        "accounts_payable":    _yfv(bal, i, "accounts payable")
-                                               or _yfv(bal, i, "payables"),
-                        "cost_of_revenue":     _yfv(inc, i, "cost of revenue"),
-                        "operating_cash_flow": _yfv(cf, i, "operating cash flow"),
-                        "capex":              abs(_yfv(cf, i, "capital expenditure") or 0) or None,
-                        "_facts_found":       0,
-                    }
-                    added.append(fy)
+            yfy = _yfinance_years(store_ticker)
+            added, filled = [], []
+            for fy in sorted(yfy, reverse=True):
+                d = yfy[fy]
+                if fy not in yearly:
+                    if len(yearly) < 6 and d.get("revenue"):
+                        d["_source"] = "yfinance"
+                        d["_basis"] = "consolidated (yfinance)"
+                        yearly[fy] = d
+                        added.append(fy)
+                elif not yearly[fy].get("current_assets") and d.get("current_assets"):
+                    for k in _BS_FIELDS:
+                        if yearly[fy].get(k) is None and d.get(k) is not None:
+                            yearly[fy][k] = d[k]
+                    yearly[fy]["_source"] += " + yfinance balance sheet"
+                    filled.append(fy)
             if added:
-                print(f"  yfinance merge: added FY{sorted(added, reverse=True)}")
+                print(f"  yfinance: added FY{sorted(added, reverse=True)}")
+            if filled:
+                print(f"  yfinance: balance sheet filled for FY{sorted(filled, reverse=True)}")
         except Exception as e:
             print(f"  yfinance merge skipped ({e})")
+    elif not yf_allowed and (needs_years or needs_bs):
+        print(f"  yfinance not used: {basis} basis (yfinance is consolidated)")
 
     if not yearly:
-        print(f"  ❌ {symbol}: no usable years from XBRL or yfinance")
+        print(f"  ❌ {symbol}: no usable years from NSE or yfinance")
         return False
 
     got_years = sorted(yearly.keys(), reverse=True)
     cols = [str(y) for y in got_years]
+    latest = got_years[0]
+
+    # If the latest year lacks balance-sheet facts, try the PDF+Groq fallback
+    if not yearly[latest].get("current_assets"):
+        print(f"  {symbol}: latest filing lacks a balance sheet, trying PDF fallback...")
+        bs = _pdf_groq_balance_sheet(symbol)
+        if bs:
+            for k in ("current_assets", "current_liabilities", "cash", "cpltd",
+                      "net_ppe", "long_term_investments", "minority_interest",
+                      "total_debt", "depreciation", "capex", "operating_cash_flow"):
+                if yearly[latest].get(k) is None and bs.get(k) is not None:
+                    yearly[latest][k] = bs[k]
+            yearly[latest]["_source"] = yearly[latest].get("_source", "") + " + PDF balance sheet"
+            print(f"  PDF fallback merged")
+
+    # ── 3) Checks, logged and stored per year ───────────────────────────────
+    meta = {}
+    for y in got_years:
+        chk = balance_sheet_checks(yearly[y])
+        meta[y] = {"filing_basis": yearly[y].get("_basis"),
+                   "source": yearly[y].get("_source"),
+                   "data_checks": chk}
+        if "DIFFER" in chk or "data error" in chk:
+            print(f"  ⚠ FY{y} checks: {chk}")
 
     def row(field):
         return [yearly[y].get(field) for y in got_years]
 
+    # New rows go AFTER the existing ones: several endpoints find rows by
+    # the first label CONTAINING a phrase ("net income", "current assets").
     income_df = pd.DataFrame({
         "Total Revenue":           row("revenue"),
         "Total Expenses":          row("total_expenses"),
@@ -818,21 +1063,9 @@ def ingest_india_own(ticker: str) -> bool:
         "Cost Of Revenue":         row("cost_of_revenue"),
         "Operating Income":        [None] * len(got_years),
         "EBIT":                    [None] * len(got_years),
+        "Net Income Including Noncontrolling Interests": row("net_income_total"),
+        "Net Income Continuing Operations":              row("net_income_continuing"),
     }, index=cols).T
-
-    # If the latest year lacks BS facts, try the PDF+Groq fallback for it
-    latest = got_years[0]
-    if not yearly[latest].get("current_assets"):
-        print(f"  {symbol}: latest XBRL lacks BS — trying PDF fallback...")
-        bs = _pdf_groq_balance_sheet(symbol)
-        if bs:
-            for k in ("current_assets", "current_liabilities", "cash", "cpltd",
-                      "net_ppe", "long_term_investments", "minority_interest",
-                      "total_debt", "total_equity", "depreciation", "capex",
-                      "operating_cash_flow"):
-                if yearly[latest].get(k) is None and bs.get(k) is not None:
-                    yearly[latest][k] = bs[k]
-            print(f"  PDF fallback merged")
 
     balance_df = pd.DataFrame({
         "Total Current Assets":              row("current_assets"),
@@ -847,6 +1080,21 @@ def ingest_india_own(ticker: str) -> bool:
         "Accounts Receivable":               row("accounts_receivable"),
         "Inventory":                         row("inventory"),
         "Accounts Payable":                  row("accounts_payable"),
+        "Total Equity Gross Minority Interest": row("total_equity_incl_nci"),
+        "Other Bank Balances":               row("other_bank_balances"),
+        "Current Investments":               row("current_investments"),
+        "Capital Work In Progress":          row("cwip"),
+        "Current Loans":                     row("loans_current"),
+        "Other Current Financial Assets":    row("other_current_financial_assets"),
+        "Other Current Assets":              row("other_current_assets"),
+        "Current Tax Assets":                row("current_tax_assets"),
+        "Other Current Financial Liabilities": row("other_current_financial_liabilities"),
+        "Other Current Liabilities":         row("other_current_liabilities"),
+        "Current Provisions":                row("provisions_current"),
+        "Current Tax Liabilities":           row("current_tax_liabilities"),
+        "Deferred Tax Assets":               row("deferred_tax_assets"),
+        "Deferred Tax Liabilities":          row("deferred_tax_liabilities"),
+        "Non Current Trade Payables":        row("trade_payables_noncurrent"),
     }, index=cols).T
 
     cashflow_df = pd.DataFrame({
@@ -855,31 +1103,42 @@ def ingest_india_own(ticker: str) -> bool:
         "Operating Cash Flow":       row("operating_cash_flow"),
     }, index=cols).T
 
-    # ── Company info ────────────────────────────────────────────────────────
-    L = yearly[latest]
+    # ── 4) Company info ─────────────────────────────────────────────────────
+    # Balance-sheet figures come from the latest year that HAS a balance sheet
+    bs_year = next((y for y in got_years if yearly[y].get("current_assets")), latest)
+    L = yearly[bs_year]
 
-    # EPS/shares derivation: the latest year is often a yfinance-merged one
-    # whose EPS may be missing — scan newest→oldest for the first year that
-    # has BOTH eps and net_income, and derive shares from that year.
-    eps_best = None
-    shares   = None
+    # Share count: paid-up capital / face value is the filed share count.
+    # The old method (net income / EPS) divided TOTAL profit (including
+    # minority holders, and for yfinance years continuing profit only) by
+    # EPS, which misstated the share count.
+    shares, shares_basis = None, None
     for y in got_years:
-        ye = yearly[y]
-        if ye.get("eps") and ye.get("net_income"):
-            try:
-                cand = ye["net_income"] / ye["eps"]
-                if 1e5 < abs(cand) < 1e12:
-                    eps_best = ye["eps"]
-                    shares   = cand
-                    break
-            except ZeroDivisionError:
-                continue
-    if eps_best is None:
-        # keep the newest EPS even if shares couldn't be derived
+        pu, fv = yearly[y].get("paid_up_capital"), yearly[y].get("face_value")
+        if pu and fv and fv > 0 and 1e5 < pu / fv < 1e12:
+            shares, shares_basis = pu / fv, f"paid-up capital / face value, FY{y}"
+            break
+    if shares is None:
         for y in got_years:
-            if yearly[y].get("eps"):
-                eps_best = yearly[y]["eps"]
-                break
+            ni, ep = yearly[y].get("net_income"), yearly[y].get("eps_total") or yearly[y].get("eps")
+            if ni and ep:
+                cand = ni / ep
+                if 1e5 < abs(cand) < 1e12:
+                    shares, shares_basis = abs(cand), f"parent net income / basic EPS, FY{y}"
+                    break
+    # Cross-check where both are available for the same year
+    y0 = got_years[0]
+    pu, fv = yearly[y0].get("paid_up_capital"), yearly[y0].get("face_value")
+    ni, ep = yearly[y0].get("net_income"), yearly[y0].get("eps_total")
+    if pu and fv and ni and ep:
+        alt = ni / ep
+        if abs(alt - pu / fv) / (pu / fv) > 0.10:
+            print(f"  ⚠ share count check: paid-up/face {pu / fv:,.0f} vs net income/EPS {alt:,.0f}")
+
+    eps_best = next((yearly[y]["eps"] for y in got_years if yearly[y].get("eps")), None)
+
+    cash_total = sum(v for v in (L.get("cash"), L.get("other_bank_balances"),
+                                 L.get("current_investments")) if v is not None) or L.get("cash")
 
     sector, industry = fetch_nse_sector(symbol)
     info = {
@@ -889,19 +1148,16 @@ def ingest_india_own(ticker: str) -> bool:
         "sharesOutstanding": shares,
         "beta":              1.0,
         "totalDebt":         L.get("total_debt"),
-        "totalCash":         L.get("cash"),
+        "totalCash":         cash_total,
         "bookValue":         None,
         "trailingEps":       eps_best,
         "_cik":              None,
     }
     if shares:
-        eq = None
-        for y in got_years:
-            if yearly[y].get("total_equity"):
-                eq = yearly[y]["total_equity"]
-                break
+        eq = next((yearly[y]["total_equity"] for y in got_years if yearly[y].get("total_equity")), None)
         if eq:
             info["bookValue"] = eq / shares
+    print(f"  shares: {shares:,.0f} ({shares_basis})" if shares else "  shares: not found")
 
     xbrl_years = sum(1 for y in got_years if yearly[y].get("_facts_found", 0) > 0)
     if xbrl_years == len(got_years):
@@ -911,8 +1167,9 @@ def ingest_india_own(ticker: str) -> bool:
     else:
         src = "yfinance (no NSE XBRL yet)"
     upsert_company(info, store_ticker, "india", src)
-    upsert_statements(store_ticker, income_df, balance_df, cashflow_df)
-    print(f"  ✅ {symbol}: stored ({len(got_years)} yrs via NSE XBRL)")
+    upsert_statements(store_ticker, income_df, balance_df, cashflow_df, meta=meta)
+    print(f"  ✅ {symbol}: stored {len(got_years)} yrs ({basis}; "
+          f"{xbrl_years} from NSE XBRL)")
     return True
 
 
