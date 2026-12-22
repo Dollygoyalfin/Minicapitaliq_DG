@@ -112,6 +112,32 @@ def init_db():
     ALTER TABLE balance_sheets ADD COLUMN IF NOT EXISTS accounts_payable DOUBLE PRECISION;
     ALTER TABLE income_statements ADD COLUMN IF NOT EXISTS cost_of_revenue DOUBLE PRECISION;
 
+    -- Line-by-line balance sheet (Dec 2026): cash-like items for the equity
+    -- bridge, CWIP for the fixed-asset base, the other current lines so
+    -- working capital is built from its parts, and per-year provenance.
+    ALTER TABLE balance_sheets ADD COLUMN IF NOT EXISTS total_equity_incl_nci DOUBLE PRECISION;
+    ALTER TABLE balance_sheets ADD COLUMN IF NOT EXISTS other_bank_balances DOUBLE PRECISION;
+    ALTER TABLE balance_sheets ADD COLUMN IF NOT EXISTS current_investments DOUBLE PRECISION;
+    ALTER TABLE balance_sheets ADD COLUMN IF NOT EXISTS cwip DOUBLE PRECISION;
+    ALTER TABLE balance_sheets ADD COLUMN IF NOT EXISTS loans_current DOUBLE PRECISION;
+    ALTER TABLE balance_sheets ADD COLUMN IF NOT EXISTS other_current_financial_assets DOUBLE PRECISION;
+    ALTER TABLE balance_sheets ADD COLUMN IF NOT EXISTS other_current_assets DOUBLE PRECISION;
+    ALTER TABLE balance_sheets ADD COLUMN IF NOT EXISTS current_tax_assets DOUBLE PRECISION;
+    ALTER TABLE balance_sheets ADD COLUMN IF NOT EXISTS other_current_financial_liabilities DOUBLE PRECISION;
+    ALTER TABLE balance_sheets ADD COLUMN IF NOT EXISTS other_current_liabilities DOUBLE PRECISION;
+    ALTER TABLE balance_sheets ADD COLUMN IF NOT EXISTS provisions_current DOUBLE PRECISION;
+    ALTER TABLE balance_sheets ADD COLUMN IF NOT EXISTS current_tax_liabilities DOUBLE PRECISION;
+    ALTER TABLE balance_sheets ADD COLUMN IF NOT EXISTS deferred_tax_assets DOUBLE PRECISION;
+    ALTER TABLE balance_sheets ADD COLUMN IF NOT EXISTS deferred_tax_liabilities DOUBLE PRECISION;
+    ALTER TABLE balance_sheets ADD COLUMN IF NOT EXISTS trade_payables_noncurrent DOUBLE PRECISION;
+    ALTER TABLE balance_sheets ADD COLUMN IF NOT EXISTS filing_basis TEXT;
+    ALTER TABLE balance_sheets ADD COLUMN IF NOT EXISTS source TEXT;
+    ALTER TABLE balance_sheets ADD COLUMN IF NOT EXISTS data_checks TEXT;
+    ALTER TABLE income_statements ADD COLUMN IF NOT EXISTS net_income_total DOUBLE PRECISION;
+    ALTER TABLE income_statements ADD COLUMN IF NOT EXISTS net_income_continuing DOUBLE PRECISION;
+    ALTER TABLE income_statements ADD COLUMN IF NOT EXISTS filing_basis TEXT;
+    ALTER TABLE income_statements ADD COLUMN IF NOT EXISTS source TEXT;
+
     CREATE TABLE IF NOT EXISTS cash_flows (
         ticker          TEXT REFERENCES companies(ticker) ON DELETE CASCADE,
         fiscal_year     INTEGER,
@@ -151,6 +177,51 @@ def init_db():
     finally:
         conn.close()
     print("✅ Database tables created.")
+
+
+_SCHEMA_EXTENDED = False
+_NEW_COLUMN_DDL = """
+ALTER TABLE balance_sheets ADD COLUMN IF NOT EXISTS total_equity_incl_nci DOUBLE PRECISION;
+ALTER TABLE balance_sheets ADD COLUMN IF NOT EXISTS other_bank_balances DOUBLE PRECISION;
+ALTER TABLE balance_sheets ADD COLUMN IF NOT EXISTS current_investments DOUBLE PRECISION;
+ALTER TABLE balance_sheets ADD COLUMN IF NOT EXISTS cwip DOUBLE PRECISION;
+ALTER TABLE balance_sheets ADD COLUMN IF NOT EXISTS loans_current DOUBLE PRECISION;
+ALTER TABLE balance_sheets ADD COLUMN IF NOT EXISTS other_current_financial_assets DOUBLE PRECISION;
+ALTER TABLE balance_sheets ADD COLUMN IF NOT EXISTS other_current_assets DOUBLE PRECISION;
+ALTER TABLE balance_sheets ADD COLUMN IF NOT EXISTS current_tax_assets DOUBLE PRECISION;
+ALTER TABLE balance_sheets ADD COLUMN IF NOT EXISTS other_current_financial_liabilities DOUBLE PRECISION;
+ALTER TABLE balance_sheets ADD COLUMN IF NOT EXISTS other_current_liabilities DOUBLE PRECISION;
+ALTER TABLE balance_sheets ADD COLUMN IF NOT EXISTS provisions_current DOUBLE PRECISION;
+ALTER TABLE balance_sheets ADD COLUMN IF NOT EXISTS current_tax_liabilities DOUBLE PRECISION;
+ALTER TABLE balance_sheets ADD COLUMN IF NOT EXISTS deferred_tax_assets DOUBLE PRECISION;
+ALTER TABLE balance_sheets ADD COLUMN IF NOT EXISTS deferred_tax_liabilities DOUBLE PRECISION;
+ALTER TABLE balance_sheets ADD COLUMN IF NOT EXISTS trade_payables_noncurrent DOUBLE PRECISION;
+ALTER TABLE balance_sheets ADD COLUMN IF NOT EXISTS filing_basis TEXT;
+ALTER TABLE balance_sheets ADD COLUMN IF NOT EXISTS source TEXT;
+ALTER TABLE balance_sheets ADD COLUMN IF NOT EXISTS data_checks TEXT;
+ALTER TABLE income_statements ADD COLUMN IF NOT EXISTS net_income_total DOUBLE PRECISION;
+ALTER TABLE income_statements ADD COLUMN IF NOT EXISTS net_income_continuing DOUBLE PRECISION;
+ALTER TABLE income_statements ADD COLUMN IF NOT EXISTS filing_basis TEXT;
+ALTER TABLE income_statements ADD COLUMN IF NOT EXISTS source TEXT;
+"""
+
+
+def _ensure_new_columns():
+    """Add the Dec 2026 columns if init_db has not been re-run since.
+    ADD COLUMN IF NOT EXISTS is a no-op once they exist; runs once per process."""
+    global _SCHEMA_EXTENDED
+    if _SCHEMA_EXTENDED:
+        return
+    conn = _conn()
+    conn.autocommit = True
+    try:
+        with conn.cursor() as cur:
+            for stmt in _NEW_COLUMN_DDL.split(";"):
+                if stmt.strip():
+                    cur.execute(stmt.strip() + ";")
+        _SCHEMA_EXTENDED = True
+    finally:
+        conn.close()
 
 
 def _retry_db(fn, attempts: int = 3):
@@ -222,13 +293,19 @@ def _upsert_company_inner(info: dict, ticker: str, market: str, data_source: str
 
 
 def upsert_statements(ticker: str, income_df: pd.DataFrame,
-                      balance_df: pd.DataFrame, cashflow_df: pd.DataFrame):
-    """Write income, balance, cashflow rows for each fiscal year."""
-    return _retry_db(lambda: _upsert_statements_inner(ticker, income_df, balance_df, cashflow_df))
+                      balance_df: pd.DataFrame, cashflow_df: pd.DataFrame,
+                      meta: dict = None):
+    """Write income, balance, cashflow rows for each fiscal year.
+    meta (optional): {fiscal_year: {"filing_basis", "source", "data_checks"}}."""
+    return _retry_db(lambda: _upsert_statements_inner(ticker, income_df, balance_df,
+                                                      cashflow_df, meta))
 
 
 def _upsert_statements_inner(ticker: str, income_df: pd.DataFrame,
-                             balance_df: pd.DataFrame, cashflow_df: pd.DataFrame):
+                             balance_df: pd.DataFrame, cashflow_df: pd.DataFrame,
+                             meta: dict = None):
+    _ensure_new_columns()
+    meta = meta or {}
 
     def gv(df, row_name, col):
         """Fuzzy row lookup: exact first, then case-insensitive substring
@@ -250,6 +327,18 @@ def _upsert_statements_inner(ticker: str, income_df: pd.DataFrame,
                 except Exception:
                     return None
         return None
+
+    def gx(df, row_name, col):
+        """Exact row only. Used for the Dec 2026 fields so the fuzzy lookup
+        above can never pick a neighbouring line for them (for example
+        "Other Current Assets" for a missing "Current Tax Assets")."""
+        if df is None or df.empty or row_name not in df.index:
+            return None
+        try:
+            v = df.loc[row_name].iloc[col]
+            return None if (v is None or str(v) == "nan") else float(v)
+        except Exception:
+            return None
 
     years = [int(c) for c in income_df.columns if str(c).isdigit()]
 
@@ -273,8 +362,9 @@ def _upsert_statements_inner(ticker: str, income_df: pd.DataFrame,
                         (ticker, fiscal_year, revenue, total_expenses,
                          operating_income, pretax_income, tax_provision,
                          interest_expense, net_income, depreciation,
-                         cost_of_revenue)
-                    VALUES (%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s)
+                         cost_of_revenue, net_income_total, net_income_continuing,
+                         filing_basis, source)
+                    VALUES (%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s)
                     ON CONFLICT (ticker, fiscal_year) DO UPDATE SET
                         revenue = EXCLUDED.revenue,
                         total_expenses = EXCLUDED.total_expenses,
@@ -284,7 +374,11 @@ def _upsert_statements_inner(ticker: str, income_df: pd.DataFrame,
                         interest_expense = EXCLUDED.interest_expense,
                         net_income = EXCLUDED.net_income,
                         depreciation = EXCLUDED.depreciation,
-                        cost_of_revenue = EXCLUDED.cost_of_revenue;
+                        cost_of_revenue = EXCLUDED.cost_of_revenue,
+                        net_income_total = EXCLUDED.net_income_total,
+                        net_income_continuing = EXCLUDED.net_income_continuing,
+                        filing_basis = EXCLUDED.filing_basis,
+                        source = EXCLUDED.source;
                 """, (
                     ticker, fy,
                     gv(income_df, "Total Revenue", i),
@@ -296,6 +390,10 @@ def _upsert_statements_inner(ticker: str, income_df: pd.DataFrame,
                     gv(income_df, "Net Income", i),
                     gv(income_df, "Reconciled Depreciation", i),
                     gv(income_df, "Cost Of Revenue", i),
+                    gx(income_df, "Net Income Including Noncontrolling Interests", i),
+                    gx(income_df, "Net Income Continuing Operations", i),
+                    (meta.get(fy) or {}).get("filing_basis"),
+                    (meta.get(fy) or {}).get("source"),
                 ))
 
                 # Balance sheet
@@ -304,8 +402,9 @@ def _upsert_statements_inner(ticker: str, income_df: pd.DataFrame,
                         (ticker, fiscal_year, current_assets, current_liabilities,
                          cash, cpltd, net_ppe, long_term_investments,
                          minority_interest, total_debt, total_equity,
-                         accounts_receivable, inventory, accounts_payable)
-                    VALUES (%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s)
+                         accounts_receivable, inventory, accounts_payable,
+                         total_equity_incl_nci, other_bank_balances, current_investments, cwip, loans_current, other_current_financial_assets, other_current_assets, current_tax_assets, other_current_financial_liabilities, other_current_liabilities, provisions_current, current_tax_liabilities, deferred_tax_assets, deferred_tax_liabilities, trade_payables_noncurrent, filing_basis, source, data_checks)
+                    VALUES (%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s)
                     ON CONFLICT (ticker, fiscal_year) DO UPDATE SET
                         current_assets = EXCLUDED.current_assets,
                         current_liabilities = EXCLUDED.current_liabilities,
@@ -318,7 +417,25 @@ def _upsert_statements_inner(ticker: str, income_df: pd.DataFrame,
                         inventory = EXCLUDED.inventory,
                         accounts_payable = EXCLUDED.accounts_payable,
                         total_debt = EXCLUDED.total_debt,
-                        total_equity = EXCLUDED.total_equity;
+                        total_equity = EXCLUDED.total_equity,
+                        total_equity_incl_nci = EXCLUDED.total_equity_incl_nci,
+                        other_bank_balances = EXCLUDED.other_bank_balances,
+                        current_investments = EXCLUDED.current_investments,
+                        cwip = EXCLUDED.cwip,
+                        loans_current = EXCLUDED.loans_current,
+                        other_current_financial_assets = EXCLUDED.other_current_financial_assets,
+                        other_current_assets = EXCLUDED.other_current_assets,
+                        current_tax_assets = EXCLUDED.current_tax_assets,
+                        other_current_financial_liabilities = EXCLUDED.other_current_financial_liabilities,
+                        other_current_liabilities = EXCLUDED.other_current_liabilities,
+                        provisions_current = EXCLUDED.provisions_current,
+                        current_tax_liabilities = EXCLUDED.current_tax_liabilities,
+                        deferred_tax_assets = EXCLUDED.deferred_tax_assets,
+                        deferred_tax_liabilities = EXCLUDED.deferred_tax_liabilities,
+                        trade_payables_noncurrent = EXCLUDED.trade_payables_noncurrent,
+                        filing_basis = EXCLUDED.filing_basis,
+                        source = EXCLUDED.source,
+                        data_checks = EXCLUDED.data_checks;
                 """, (
                     ticker, fy,
                     gv(balance_df, "Total Current Assets", i),
@@ -333,6 +450,24 @@ def _upsert_statements_inner(ticker: str, income_df: pd.DataFrame,
                     gv(balance_df, "Accounts Receivable", i),
                     gv(balance_df, "Inventory", i),
                     gv(balance_df, "Accounts Payable", i),
+                    gx(balance_df, "Total Equity Gross Minority Interest", i),
+                    gx(balance_df, "Other Bank Balances", i),
+                    gx(balance_df, "Current Investments", i),
+                    gx(balance_df, "Capital Work In Progress", i),
+                    gx(balance_df, "Current Loans", i),
+                    gx(balance_df, "Other Current Financial Assets", i),
+                    gx(balance_df, "Other Current Assets", i),
+                    gx(balance_df, "Current Tax Assets", i),
+                    gx(balance_df, "Other Current Financial Liabilities", i),
+                    gx(balance_df, "Other Current Liabilities", i),
+                    gx(balance_df, "Current Provisions", i),
+                    gx(balance_df, "Current Tax Liabilities", i),
+                    gx(balance_df, "Deferred Tax Assets", i),
+                    gx(balance_df, "Deferred Tax Liabilities", i),
+                    gx(balance_df, "Non Current Trade Payables", i),
+                    (meta.get(fy) or {}).get("filing_basis"),
+                    (meta.get(fy) or {}).get("source"),
+                    (meta.get(fy) or {}).get("data_checks"),
                 ))
 
                 # Cash flow
@@ -405,6 +540,10 @@ def get_from_store(ticker: str, market: str = "us"):
         "Net Income":              "net_income",
         "Reconciled Depreciation": "depreciation",
         "Cost Of Revenue":         "cost_of_revenue",
+        # Added after the existing rows on purpose: several endpoints take the
+        # first row whose label CONTAINS "net income".
+        "Net Income Including Noncontrolling Interests": "net_income_total",
+        "Net Income Continuing Operations":              "net_income_continuing",
     })
 
     balance_df = build_df(balance_rows, {
@@ -420,6 +559,23 @@ def get_from_store(ticker: str, market: str = "us"):
         "Accounts Receivable":               "accounts_receivable",
         "Inventory":                         "inventory",
         "Accounts Payable":                  "accounts_payable",
+        # Dec 2026 rows, after the existing ones (endpoints match "current
+        # assets" etc. by first label containing the phrase)
+        "Total Equity Gross Minority Interest": "total_equity_incl_nci",
+        "Other Bank Balances": "other_bank_balances",
+        "Current Investments": "current_investments",
+        "Capital Work In Progress": "cwip",
+        "Current Loans": "loans_current",
+        "Other Current Financial Assets": "other_current_financial_assets",
+        "Other Current Assets": "other_current_assets",
+        "Current Tax Assets": "current_tax_assets",
+        "Other Current Financial Liabilities": "other_current_financial_liabilities",
+        "Other Current Liabilities": "other_current_liabilities",
+        "Current Provisions": "provisions_current",
+        "Current Tax Liabilities": "current_tax_liabilities",
+        "Deferred Tax Assets": "deferred_tax_assets",
+        "Deferred Tax Liabilities": "deferred_tax_liabilities",
+        "Non Current Trade Payables": "trade_payables_noncurrent",
     }) if balance_rows else pd.DataFrame()
 
     cashflow_df = build_df(cashflow_rows, {
@@ -450,6 +606,10 @@ def get_from_store(ticker: str, market: str = "us"):
         "_cik":               company["cik"],
         "_data_source":       f"store ({company['data_source']})",
         "_updated_at":        str(company["updated_at"]),
+        # Per-year provenance (None for rows written before Dec 2026)
+        "_filing_basis":      {str(r["fiscal_year"]): r.get("filing_basis") for r in balance_rows},
+        "_year_sources":      {str(r["fiscal_year"]): r.get("source") for r in balance_rows},
+        "_data_checks":       {str(r["fiscal_year"]): r.get("data_checks") for r in balance_rows},
     }
 
     return info, income_df, balance_df, cashflow_df
