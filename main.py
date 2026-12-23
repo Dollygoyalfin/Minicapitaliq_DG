@@ -1165,6 +1165,7 @@ def get_convergence(
     - Margin of safety buy zone
     """
     # Rates from the same table as /dcf and /valuation
+    _rf_in, _mr_in = risk_free_rate, market_return
     risk_free_rate, _erp_c, _ = _market_inputs(market, risk_free_rate, market_return)
     market_return = risk_free_rate + _erp_c
     try:
@@ -1259,48 +1260,60 @@ def get_convergence(
             (equity_val / total_capital) * cost_of_equity +
             (debt_val   / total_capital) * cost_of_debt * (1 - avg_tax)
         )
- 
+        _wacc_basis = "Convergence's own estimate (the DCF engine could not run)"
+        _bridge_net = total_cash - total_debt      # replaced by the engine's bridge
+        _bridge_basis = "cash - debt (the DCF engine could not run)"
+
         results = {}
- 
+
         # ─────────────────────────────────────────────────────────────────────
-        # METHOD 1 — DCF (simplified FCFF for convergence, full model in /dcf)
+        # METHOD 1: DCF, the SAME engine as the DCF tab (decided Dec 2026).
+        # It used to be a one-year Gordon model with its own WACC, so the two
+        # tabs gave different values for the same company. The engine's WACC,
+        # tax rate and equity bridge are also used by Earnings Power Value.
         # ─────────────────────────────────────────────────────────────────────
+        _eng = None
         try:
-            revenue_row = find_row(income_df, "total revenue") or find_row(income_df, "revenue")
-            opex_row    = (find_row(income_df, "total expenses")
-                           or find_row(income_df, "total operating expenses")
-                           or find_row(income_df, "operating expense"))
- 
-            revenue     = safe_float(income_df, revenue_row) or 0
-            opex        = abs(safe_float(income_df, opex_row) or 0)
-            nop         = revenue - opex
-            nop_at      = nop * (1 - avg_tax)
- 
-            capex_row   = find_row(income_df, "depreciation") or find_row(cashflow_df, "capital expenditure")
-            capex       = abs(safe_float(income_df, capex_row) or safe_float(cashflow_df, capex_row) or 0)
- 
-            fcff_base   = nop_at - capex
-            if wacc > terminal_growth_rate and fcff_base > 0:
-                # Simple Gordon Growth on FCFF
-                tv           = fcff_base * (1 + terminal_growth_rate) / (wacc - terminal_growth_rate)
-                pv_fcff      = fcff_base / (1 + wacc)
-                ev_dcf       = pv_fcff + tv / (1 + wacc)
-                equity_dcf   = ev_dcf + total_cash - total_debt
-                dcf_value    = equity_dcf / shares_outstanding
-            else:
-                dcf_value = None
- 
+            _eng = _dcf_engine(ticker=ticker, market=market, source=source,
+                               risk_free_rate=_rf_in, market_return=_mr_in,
+                               terminal_growth_rate=terminal_growth_rate,
+                               margin_of_safety=margin_of_safety)
+        except Exception as e:
+            _eng = {"error": str(e)}
+        if _eng and not _eng.get("error"):
+            wacc           = _eng["wacc"]
+            cost_of_equity = _eng["cost_of_equity"]
+            cost_of_debt   = _eng["cost_of_debt"]
+            avg_tax        = _eng["avg_tax_rate_used"]
+            beta           = _eng["beta_used"]
+            _wacc_basis    = "DCF engine (same as the DCF tab)"
+            _bridge_net    = _eng["equity_value_dcf"] - _eng["enterprise_value"]
+            _bridge_basis  = "DCF engine's equity bridge (same as the DCF tab)"
+            dcf_value      = _eng.get("intrinsic_value_per_share")
+            _eng_verdict   = _eng.get("verdict")
+            # A value the DCF tab declines to rate does not vote in the
+            # consensus; it is still shown.
+            _excluded = _eng_verdict in ("Data Error", "Not Meaningful", "Model Not Reliable")
             results["dcf"] = {
                 "method":          "DCF (FCFF)",
-                "description":     "Free Cash Flow to Firm — discounted at WACC",
-                "intrinsic_value": round(dcf_value, 2) if dcf_value else None,
+                "description":     "Free cash flow to the firm, discounted at WACC: the DCF tab's engine",
+                "intrinsic_value": round(dcf_value, 2) if dcf_value is not None else None,
                 "upside_pct":      upside(dcf_value, current_price),
-                "signal":          signal(upside(dcf_value, current_price)),
-                "confidence":      "High" if dcf_value and dcf_value > 0 else "Low",
-                "inputs":          {"wacc": round(wacc, 4), "terminal_growth": terminal_growth_rate},
+                "signal":          (_eng_verdict if _excluded
+                                    else signal(upside(dcf_value, current_price))),
+                "confidence":      ("Low" if _excluded or not dcf_value or dcf_value <= 0
+                                    else "High"),
+                "excluded_from_consensus": bool(_excluded),
+                "excluded_reason": _eng.get("reliability_warning") if _excluded else None,
+                "inputs":          {"wacc": round(wacc, 4),
+                                    "terminal_growth": _eng.get("derived_growth_rates", {}).get("terminal_growth"),
+                                    "dcf_build": _eng.get("dcf_build"),
+                                    "verdict_on_dcf_tab": _eng_verdict},
             }
-        except Exception as e:
-            results["dcf"] = {"method": "DCF (FCFF)", "intrinsic_value": None, "error": str(e)}
+        else:
+            results["dcf"] = {"method": "DCF (FCFF)", "intrinsic_value": None,
+                              "excluded_from_consensus": True,
+                              "error": (_eng or {}).get("error", "DCF engine returned nothing")}
  
         # ─────────────────────────────────────────────────────────────────────
         # METHOD 2 — EARNINGS POWER VALUE (EPV)
@@ -1314,13 +1327,25 @@ def get_convergence(
  
             # Average EBIT over available years for normalization
             ebit_values = []
-            if ebit_row:
+            _epv_ebit_basis = "income statement"
+            if _eng and not _eng.get("error"):
+                # Operating profit before interest from the DCF engine's
+                # history (Ind-AS expenses include finance costs, which the
+                # engine takes out), latest 5 years.
+                ebit_values = [r["nop"] for r in (_eng.get("historical_table") or [])[:5]
+                               if r.get("nop") is not None and r["nop"] > 0]
+                _epv_ebit_basis = "DCF engine: revenue - operating expenses, before interest"
+            if not ebit_values and ebit_row:
                 for col in range(min(len(income_df.columns), 5)):
                     v = safe_float(income_df, ebit_row, col)
                     if v and v > 0:
                         ebit_values.append(v)
  
             if not ebit_values:
+                revenue_row = find_row(income_df, "total revenue") or find_row(income_df, "revenue")
+                opex_row    = (find_row(income_df, "total expenses")
+                               or find_row(income_df, "total operating expenses")
+                               or find_row(income_df, "operating expense"))
                 # Derive EBIT from revenue - opex if no direct row
                 rev_vals  = [safe_float(income_df, revenue_row, c) for c in range(min(len(income_df.columns), 5))]
                 opex_vals = [safe_float(income_df, opex_row,    c) for c in range(min(len(income_df.columns), 5))]
@@ -1331,7 +1356,7 @@ def get_convergence(
                 norm_ebit  = sum(ebit_values) / len(ebit_values)
                 nopat      = norm_ebit * (1 - avg_tax)
                 ev_epv     = nopat / wacc
-                equity_epv = ev_epv + total_cash - total_debt
+                equity_epv = ev_epv + _bridge_net
                 epv_value  = equity_epv / shares_outstanding
             else:
                 epv_value = None
@@ -1343,7 +1368,8 @@ def get_convergence(
                 "upside_pct":      upside(epv_value, current_price),
                 "signal":          signal(upside(epv_value, current_price)),
                 "confidence":      "Medium",
-                "inputs":          {"normalized_ebit_years": len(ebit_values), "wacc": round(wacc, 4)},
+                "inputs":          {"normalized_ebit_years": len(ebit_values), "wacc": round(wacc, 4),
+                                    "ebit_basis": _epv_ebit_basis, "bridge_basis": _bridge_basis},
             }
         except Exception as e:
             results["epv"] = {"method": "Earnings Power Value", "intrinsic_value": None, "error": str(e)}
@@ -1526,9 +1552,10 @@ def get_convergence(
         # ─────────────────────────────────────────────────────────────────────
         # CONSENSUS — Trimmed mean of valid intrinsic values
         # ─────────────────────────────────────────────────────────────────────
+        _voting = {k: r for k, r in results.items() if not r.get("excluded_from_consensus")}
         valid_values = [
             r["intrinsic_value"]
-            for r in results.values()
+            for r in _voting.values()
             if r.get("intrinsic_value") is not None and r["intrinsic_value"] > 0
         ]
  
@@ -1545,11 +1572,11 @@ def get_convergence(
         # ─────────────────────────────────────────────────────────────────────
         # CONFIDENCE SCORE — % of models agreeing on direction (Buy/Sell)
         # ─────────────────────────────────────────────────────────────────────
-        buy_signals  = sum(1 for r in results.values()
+        buy_signals  = sum(1 for r in _voting.values()
                            if r.get("upside_pct") is not None and r["upside_pct"] > 10)
-        sell_signals = sum(1 for r in results.values()
+        sell_signals = sum(1 for r in _voting.values()
                            if r.get("upside_pct") is not None and r["upside_pct"] < -10)
-        total_valid  = sum(1 for r in results.values() if r.get("upside_pct") is not None)
+        total_valid  = sum(1 for r in _voting.values() if r.get("upside_pct") is not None)
  
         if total_valid > 0:
             dominant    = max(buy_signals, sell_signals)
@@ -1637,8 +1664,19 @@ def get_convergence(
                 "bull": round(bull_value, 2) if bull_value else None,
             },
  
+            "method_note": ("Five methods; the consensus is a trimmed mean of the methods "
+                            "with a positive value. The DCF is the DCF tab's engine; a DCF the "
+                            "DCF tab does not rate (Data Error, Not Meaningful, Model Not "
+                            "Reliable) is shown but does not vote."),
+            "dcf_engine": ({"dcf_build": _eng.get("dcf_build"), "verdict": _eng.get("verdict"),
+                            "sanity_checks": _eng.get("sanity_checks"),
+                            "reliability_warning": _eng.get("reliability_warning"),
+                            "data_quality_warnings": _eng.get("data_quality_warnings")}
+                           if _eng and not _eng.get("error") else None),
+
             # Model assumptions
             "assumptions": {
+                "wacc_basis":          _wacc_basis,
                 "wacc":                round(wacc, 4),
                 "cost_of_equity":      round(cost_of_equity, 4),
                 "cost_of_debt":        round(cost_of_debt, 4),
@@ -1659,7 +1697,7 @@ def get_convergence(
 # ─────────────────────────────────────────────────────────────────────────────
 
 # Requires: from fmp_data_layer import get_company_data   (add this import to main.py)
-DCF_BUILD = "2026-12-23a (levered industry beta for financial firms; line-by-line working capital; maintenance + growth capex; industry beta on detailed industry, no floor on industry betas; synthetic cost of debt; no assumed debt; no MI cap; data-error gate)"
+DCF_BUILD = "2026-12-23b (one DCF engine for /dcf, /convergence and /reverse-dcf; sanity checks; missing years annualised; levered industry beta for financial firms; line-by-line working capital; maintenance + growth capex; industry beta on detailed industry, no floor on industry betas; synthetic cost of debt; no assumed debt; no MI cap; data-error gate)"
 
  
 def _json_safe(fn):
@@ -1764,6 +1802,57 @@ def resolve_debt_and_cash(info, balance_df):
     total_cash = _finite((info or {}).get("totalCash")) or 0.0
     return total_debt, total_cash, note
 
+# ── One DCF engine ───────────────────────────────────────────────────────────
+# /dcf is the engine. /convergence and /reverse-dcf call it through
+# _dcf_engine() instead of running their own simplified DCF maths, so all
+# three tabs give the same value from the same inputs (decided Dec 2026).
+# Reverse DCF evaluates the engine many times while solving for growth; the
+# memo makes those calls share ONE data fetch, data check and beta estimate.
+import contextvars as _contextvars
+import copy as _copy
+
+_ENGINE_MEMO = _contextvars.ContextVar("_ENGINE_MEMO", default=None)
+
+
+def _engine_memo(key, fn, *args, **kwargs):
+    """Call fn once per engine session; outside a session, call it normally.
+    Results are deep-copied so one evaluation cannot change the next."""
+    memo = _ENGINE_MEMO.get()
+    if memo is None:
+        return fn(*args, **kwargs)
+    if key not in memo:
+        memo[key] = fn(*args, **kwargs)
+    return _copy.deepcopy(memo[key])
+
+
+def _dcf_engine(memo=None, **overrides):
+    """Run the /dcf engine from Python with its own defaults, plus overrides.
+    Pass the same `memo` dict to several calls to share the data fetch."""
+    import inspect
+    kwargs = {}
+    for name, p in inspect.signature(get_dcf).parameters.items():
+        d = p.default
+        kwargs[name] = getattr(d, "default", d) if d is not inspect.Parameter.empty else None
+    kwargs.update(overrides)
+    token = _ENGINE_MEMO.set(memo if memo is not None else {})
+    try:
+        return get_dcf(**kwargs)
+    finally:
+        _ENGINE_MEMO.reset(token)
+
+
+DCF_METHOD = {
+    "name": "FCFF DCF (discounted free cash flow to the firm)",
+    "stages": ("explicit years: revenue growth fades from the observed rate to terminal "
+               "growth; terminal value: Gordon growth on the year after the last "
+               "explicit year"),
+    "discount_rate": "WACC (cost of equity from CAPM; actual debt only)",
+    "equity_bridge": ("enterprise value + cash, other bank balances, current investments, "
+                      "current loans given and non-current investments - borrowings - "
+                      "non-current trade payables - minority interest"),
+}
+
+
 @app.get("/dcf")
 @_json_safe
 def get_dcf(
@@ -1810,6 +1899,10 @@ def get_dcf(
     # dividend accounts). true = leave them out of the equity bridge.
     exclude_bank_balances: bool = Query(False, description="Leave other bank balances out of the bridge"),
     capex_method: str = Query("maintenance_growth", description="maintenance_growth | pct_revenue"),
+    # Scenario inputs. Reverse DCF uses them to solve for the growth the
+    # price implies, on this same engine.
+    start_growth: Optional[float] = Query(None, description="Year 1 revenue growth (decimal); default: observed median"),
+    wacc_override: Optional[float] = Query(None, description="Use this WACC instead of the computed one"),
 ):
     """
     Cash-based FCFF DCF Valuation.
@@ -1864,14 +1957,16 @@ def get_dcf(
             raw_ticker += ".NS"
 
         try:
-            info, income_df, balance_df, cashflow_df, data_source = get_company_data(
+            info, income_df, balance_df, cashflow_df, data_source = _engine_memo(
+                ("data", ticker.upper(), market, source), get_company_data,
                 ticker=ticker, market=market, source=source
             )
 
             # ── DATA QUALITY GATE ───────────────────────────────────────────────
             # Refuse to publish a valuation built on inputs that fail accounting
             # sanity, rather than returning a confident wrong number.
-            _ok, _why, _dq_warnings = validate_financials(
+            _ok, _why, _dq_warnings = _engine_memo(
+                ("checks", ticker.upper(), market, source), validate_financials,
                 info, income_df, balance_df, cashflow_df, market)
             if not _ok:
                 return {"error": f"Data quality check failed: {_why}",
@@ -1918,10 +2013,11 @@ def get_dcf(
             return {"error": "capex_method must be maintenance_growth or pct_revenue"}
         _mc_beta = (current_price * shares_outstanding if current_price and shares_outstanding
                     else market_cap)
-        beta, _beta_info = _equity_beta(raw_ticker, info, beta_floor, beta_ceiling,
-                                        market=market,
-                                        de_ratio=(total_debt / _mc_beta if _mc_beta else 0.0),
-                                        industry_override=beta_industry)
+        _de_beta = (total_debt / _mc_beta if _mc_beta else 0.0)
+        beta, _beta_info = _engine_memo(
+            ("beta", raw_ticker, market, beta_floor, beta_ceiling, round(_de_beta, 12), beta_industry),
+            _equity_beta, raw_ticker, info, beta_floor, beta_ceiling,
+            market=market, de_ratio=_de_beta, industry_override=beta_industry)
         raw_beta      = _beta_info["raw"]
         beta_source   = _beta_info["source"]
         computed_beta = _beta_info.get("computed_beta")
@@ -1951,10 +2047,21 @@ def get_dcf(
             except Exception:
                 return None
 
-        def avg_yoy_growth(series: list) -> float:
+        _growth_gaps = {}          # (newer FY, older FY) -> years between
+
+        def _yr_int(y):
+            try:
+                return int(str(y)[:4])
+            except (TypeError, ValueError):
+                return None
+
+        def avg_yoy_growth(series: list, years: list = None) -> float:
             """
-            series = [most_recent, ..., oldest]
-            Average YoY growth from valid consecutive pairs.
+            series = [most_recent, ..., oldest]; years = their fiscal years.
+            Median of year-on-year rates. Neighbouring entries are paired BY
+            FISCAL YEAR: when a year is missing (FY2022 next to FY2020), the
+            change is annualised over the real gap, (new / old)^(1/gap) - 1,
+            instead of being counted as one year's growth (decided Dec 2026).
             Falls back to CAGR. Returns 0.0 if insufficient data.
             """
             rates = []
@@ -1964,7 +2071,18 @@ def get_dcf(
                     continue
                 if v_old < 0 or v_new < 0:
                     continue
-                rates.append((v_new - v_old) / v_old)
+                gap = 1
+                if years is not None and i + 1 < len(years):
+                    y_new, y_old = _yr_int(years[i]), _yr_int(years[i + 1])
+                    if y_new is not None and y_old is not None and y_new - y_old >= 1:
+                        gap = y_new - y_old
+                if gap > 1:
+                    _growth_gaps[(str(years[i]), str(years[i + 1]))] = gap
+                    if v_new <= 0:
+                        continue
+                    rates.append((v_new / v_old) ** (1.0 / gap) - 1)
+                else:
+                    rates.append((v_new - v_old) / v_old)
             if rates:
                 # MEDIAN, not mean. A single distorted year — a merger, a
                 # demerger, or a near-zero base — dominates an average and
@@ -1975,10 +2093,14 @@ def get_dcf(
                 n_r = len(rates)
                 return (rates[n_r // 2] if n_r % 2
                         else (rates[n_r // 2 - 1] + rates[n_r // 2]) / 2)
-            valid = [v for v in series if v is not None and v > 0]
+            valid = [(i, v) for i, v in enumerate(series) if v is not None and v > 0]
             if len(valid) >= 2:
                 n = len(valid) - 1
-                return (valid[0] / valid[-1]) ** (1 / n) - 1
+                if years is not None:
+                    y0, y1 = _yr_int(years[valid[0][0]]), _yr_int(years[valid[-1][0]])
+                    if y0 is not None and y1 is not None and y0 > y1:
+                        n = y0 - y1
+                return (valid[0][1] / valid[-1][1]) ** (1 / n) - 1
             return 0.0
 
         def _bs_value(df, keyword, idx):
@@ -2416,8 +2538,8 @@ def get_dcf(
                       for i in range(n_valid)]
 
         # ── Average growth rates ───────────────────────────────────────────────
-        revenue_growth = avg_yoy_growth(revenue_series)
-        opex_growth    = avg_yoy_growth(opex_series)
+        revenue_growth = avg_yoy_growth(revenue_series, year_labels)
+        opex_growth    = avg_yoy_growth(opex_series, year_labels)
         # Soft cap on opex: can grow faster than revenue short term but not 2x+
         # Growth discipline:
         # - clamp revenue growth to a defensible band (extreme 4-yr windows
@@ -2425,6 +2547,11 @@ def get_dcf(
         # - margin freeze: opex can never compound faster than revenue,
         #   which previously inverted margins for TSLA-type profiles
         raw_revenue_growth = revenue_growth
+        if start_growth is not None:
+            # Scenario input (Reverse DCF solves for it): the engine is
+            # otherwise unchanged, so the result is exactly what the DCF
+            # would show if this were the observed growth.
+            revenue_growth = float(start_growth)
         # opex growth is retained for the diagnostic report only — costs are
         # now derived from revenue at an explicit margin, not grown separately
         raw_opex_growth    = opex_growth
@@ -2457,12 +2584,12 @@ def get_dcf(
                              "Convergence tab's earnings-based models instead.",
                     "data_source": data_source}
 
-        ca_growth      = avg_yoy_growth(ca_series)
-        cl_growth      = avg_yoy_growth(cl_series)
-        cash_growth    = avg_yoy_growth(cash_series)
-        cpltd_growth   = avg_yoy_growth(cpltd_series)
-        net_ppe_growth = avg_yoy_growth(net_ppe_series)
-        depr_growth    = avg_yoy_growth(depr_series)
+        ca_growth      = avg_yoy_growth(ca_series, year_labels)
+        cl_growth      = avg_yoy_growth(cl_series, year_labels)
+        cash_growth    = avg_yoy_growth(cash_series, year_labels)
+        cpltd_growth   = avg_yoy_growth(cpltd_series, year_labels)
+        net_ppe_growth = avg_yoy_growth(net_ppe_series, year_labels)
+        depr_growth    = avg_yoy_growth(depr_series, year_labels)
 
         # ── Depreciation: derive the rate, never assume a constant ──────────
         # This previously assumed a flat 5% of net PPE whenever depreciation
@@ -2494,6 +2621,9 @@ def get_dcf(
         if all(d == 0.0 for d in depr_series) and any(p > 0 for p in net_ppe_series):
             own_rates = []
             for i in range(len(depr_series) - 1):
+                _yi, _yp = _yr_int(year_labels[i]), _yr_int(year_labels[i + 1])
+                if _yi is not None and _yp is not None and _yi - _yp != 1:
+                    continue        # not the year before: a gap in the store
                 d_i, p_prev = depr_series[i], net_ppe_series[i + 1]
                 if d_i and p_prev and p_prev > 0:
                     r = d_i / p_prev
@@ -2507,7 +2637,7 @@ def get_dcf(
             else:
                 try:
                     from data_store import get_sector_depreciation_rates
-                    sector_rates = get_sector_depreciation_rates()
+                    sector_rates = _engine_memo(("sector_depr",), get_sector_depreciation_rates)
                     entry = sector_rates.get(info.get("sector") or "")
                     if entry:
                         depr_rate_used = entry["median"]
@@ -2676,14 +2806,15 @@ def get_dcf(
         if total_debt > 0 and interest_expense > 0:
             # Average of the last two balances, matched BY YEAR (the old code
             # read balance-sheet columns by position).
+            # The latest year and the year BEFORE it (by fiscal year: a gap in
+            # the store used to pair the latest year with one two years back).
             _debt_by_year = []
-            for _i in range(n_years):
-                _bc_i = _bal_col_for(_i)
+            _y_latest = _yr_int(year_labels[0])
+            for _yy in ((_y_latest, _y_latest - 1) if _y_latest is not None else ()):
+                _bc_i = _bal_year_to_col.get(_yy)
                 _d = _bs_value(balance_df, "total debt", _bc_i) if _bc_i is not None else None
                 if _d and _d > 0:
                     _debt_by_year.append(_d)
-                if len(_debt_by_year) == 2:
-                    break
             _avg_debt = (sum(_debt_by_year) / 2 if len(_debt_by_year) == 2 else total_debt)
             _kd_actual = interest_expense / _avg_debt
         if _kd_actual is not None and market_cap and total_debt < 0.02 * market_cap:
@@ -2729,6 +2860,10 @@ def get_dcf(
             (equity_val / total_capital) * cost_of_equity +
             (debt_val   / total_capital) * cost_of_debt * (1 - avg_tax_rate)
         )
+
+        wacc_computed = wacc
+        if wacc_override is not None:
+            wacc = float(wacc_override)
 
         if wacc <= terminal_growth_rate:
             return {"error": f"WACC ({wacc:.2%}) must be greater than terminal growth rate ({terminal_growth_rate:.2%})."}
@@ -3296,6 +3431,52 @@ def get_dcf(
                                    "this company profile.")
         if reliability_warning:
             verdict = "Not Meaningful"
+
+        # ── Sanity checks: "Model Not Reliable" instead of a rating ─────────
+        #   1. WACC below the risk-free rate + 3 points
+        #   2. terminal value more than 85% of enterprise value
+        #   3. Year 1 change in working capital more than 50% of the Year 1
+        #      change in revenue
+        _sanity = []
+        _thr_w = risk_free_rate + 0.03
+        _sanity.append({"check": "WACC at least risk-free rate + 3 points",
+                        "value": round(wacc, 4), "threshold": round(_thr_w, 4),
+                        "passed": wacc >= _thr_w})
+        _tv_share = (pv_terminal_value / enterprise_value
+                     if enterprise_value and enterprise_value > 0 else None)
+        _sanity.append({"check": "terminal value at most 85% of enterprise value",
+                        "value": round(_tv_share, 4) if _tv_share is not None else None,
+                        "threshold": 0.85,
+                        "passed": (_tv_share <= 0.85) if _tv_share is not None else None})
+        _y1 = projection_table[0] if projection_table else None
+        _drev1 = (_y1["revenue"] - base_rev) if _y1 else None
+        _dwc1 = (-_y1["delta_nwc"]) if _y1 else None
+        _wc_share = (abs(_dwc1) / abs(_drev1)) if (_drev1 and _dwc1 is not None) else None
+        _sanity.append({"check": "Year 1 working-capital change at most 50% of the revenue change",
+                        "value": round(_wc_share, 4) if _wc_share is not None else None,
+                        "threshold": 0.50,
+                        "passed": (_wc_share <= 0.50) if _wc_share is not None else None,
+                        "detail": ({"year1_change_in_working_capital": round(_dwc1, 2),
+                                    "year1_change_in_revenue": round(_drev1, 2)}
+                                   if _wc_share is not None else
+                                   "not tested: no revenue change in Year 1")})
+        _failed = [c["check"] for c in _sanity if c["passed"] is False]
+        if _failed:
+            _why_nr = ("Model not reliable: failed " + "; ".join(_failed)
+                       + ". The value is shown for inspection, without a rating.")
+            if verdict != "Not Meaningful":
+                verdict = "Model Not Reliable"
+            reliability_warning = (f"{reliability_warning} {_why_nr}"
+                                   if reliability_warning else _why_nr)
+
+        # Missing fiscal years in the history used for growth
+        _missing_years = []
+        for (_yn, _yo), _gp in sorted(_growth_gaps.items(), reverse=True):
+            _missing_years += [str(int(_yo) + k) for k in range(1, _gp)]
+            _dq_warnings.append(
+                f"FY{', FY'.join(str(int(_yo) + k) for k in range(1, _gp))} "
+                f"{'is' if _gp == 2 else 'are'} missing from the store: growth from "
+                f"FY{_yo} to FY{_yn} is annualised over {_gp} years.")
         if _data_errors:
             verdict = "Data Error"
             reliability_warning = ("Data error: " + " ".join(_data_errors)
@@ -3322,6 +3503,17 @@ def get_dcf(
             "ticker":        raw_ticker,
             "market":        market,
             "data_source":   data_source,
+            "valuation_method": DCF_METHOD,
+            "sanity_checks": _sanity,
+            "growth_history": {
+                "fiscal_years_used": year_labels,
+                "missing_years": _missing_years,
+                "rule": ("year-on-year rates are paired by fiscal year; across a missing "
+                         "year the change is annualised over the real gap"),
+            },
+            "scenario_inputs": {"start_growth": start_growth,
+                                "wacc_override": wacc_override,
+                                "wacc_computed": round(wacc_computed, 4)},
             "reliability_warning": reliability_warning,
             "data_quality_warnings": _dq_warnings,
             "current_price": current_price,
@@ -3423,11 +3615,11 @@ def get_dcf(
                 "revenue_growth": {
                     "raw_from_data":  round(raw_revenue_growth, 4),
                     "year_one_used":  round(revenue_growth, 4),
-                    "data_error_guard_applied":
-                        abs(raw_revenue_growth - revenue_growth) > 1e-9,
-                    "note": ("No growth cap is applied. The +-60% bound is a "
-                             "data-error guard for near-zero base years and "
-                             "merger artefacts, not a view on achievable growth."),
+                    "data_error_guard_applied": False,
+                    "start_growth_given": start_growth is not None,
+                    "note": ("No growth cap or bound is applied. Growth is the median of "
+                             "year-on-year rates, paired by fiscal year; across a missing "
+                             "year the change is annualised."),
                 },
                 "opex_growth_note": (
                     "Operating expenses are no longer projected with their own "
@@ -3725,241 +3917,168 @@ def get_reverse_dcf(
     terminal_growth_rate: float = Query(0.03),
     projection_years: int = Query(5),
 ):
-    """Reverse DCF v2: the starting revenue growth the current price implies."""
+    """Reverse DCF on the SAME engine as the DCF tab (Dec 2026).
+
+    Solves for the Year 1 revenue growth at which the DCF value per share
+    equals today's price. Everything else (margin, working-capital drivers,
+    maintenance + growth capex, WACC, equity bridge, growth fade to terminal)
+    is exactly what the DCF tab uses, so the two tabs cannot disagree about
+    the model, only about the growth rate.
+
+    It used to run its own simplified model (beta 1.0 placeholder, a fixed
+    1.5% debt spread, working capital as a % of revenue, terminal ROIC
+    assumed at WACC + 3 points), so its numbers were not comparable with
+    the DCF tab's."""
     try:
-        resolved, use_fmp = resolve_ticker(ticker, market, advanced)
-        is_india = str(market).lower() == "india"
-
         _rf_t, _erp_t, _ = _market_inputs(market)
-        rf  = risk_free_rate if risk_free_rate is not None else _rf_t
-        erp = equity_risk_premium if equity_risk_premium is not None else _erp_t
-        kd_spread = 0.015
+        rf_eff = risk_free_rate if risk_free_rate is not None else _rf_t
+        mr_in = (rf_eff + equity_risk_premium) if equity_risk_premium is not None else None
+        memo = {}
+        base_kw = dict(ticker=ticker, market=market,
+                       source=("fmp" if advanced else "auto"),
+                       risk_free_rate=risk_free_rate, market_return=mr_in,
+                       terminal_growth_rate=terminal_growth_rate,
+                       projection_years=projection_years)
 
-        if use_fmp:
-            info = get_fmp_profile(resolved)
-            if not info:
-                return {"error": f"FMP returned no data for {resolved}"}
-            inc_list = get_fmp_income(resolved, 3)
-            cf_list = get_fmp_cashflow(resolved, 1)
-            if not inc_list:
-                return {"error": f"FMP income data unavailable for {resolved}"}
-            balance_df = None
-            income_df = None
-            cashflow_df = None
-            data_source = "FMP"
-        else:
-            info, income_df, balance_df, cashflow_df, data_source = get_company_data(
-                ticker=ticker, market=market, source="auto"
-            )
+        base = _dcf_engine(memo=memo, **base_kw)
+        if not isinstance(base, dict) or base.get("error"):
+            return {"error": (base or {}).get("error", "DCF engine returned nothing")}
+        price = base.get("current_price")
+        shares = base.get("shares_outstanding")
+        if not price or price <= 0 or not shares:
+            return {"error": "Current price or shares outstanding not available."}
+        wacc = base["wacc"]
+        tg_used = (base.get("derived_growth_rates") or {}).get("terminal_growth", terminal_growth_rate)
+        observed = (base.get("assumptions_applied") or {}).get("revenue_growth", {}).get("raw_from_data")
 
-        current_price      = _finite(info.get("currentPrice") or info.get("regularMarketPrice"))
-        shares_outstanding = _finite(info.get("sharesOutstanding") or info.get("impliedSharesOutstanding"))
-        market_cap         = _finite(info.get("marketCap"))
-        beta               = _finite(info.get("beta")) or 1.0
-        beta_missing       = _finite(info.get("beta")) is None
-        total_debt, total_cash, _debt_note = resolve_debt_and_cash(
-            info, balance_df if not use_fmp else None)
+        cache = {}
 
-        target_equity = market_cap or (current_price * shares_outstanding
-                                       if current_price and shares_outstanding else None)
+        def run(g, w=None):
+            k = (round(g, 10), None if w is None else round(w, 10))
+            if k not in cache:
+                cache[k] = _dcf_engine(memo=memo, start_growth=g, wacc_override=w, **base_kw)
+            return cache[k]
 
-        notes = []
-        if beta_missing:
-            notes.append("Beta not available from the data source; default 1.0 used. Check it against a published beta.")
-        assumptions = {"risk_free_rate": rf, "equity_risk_premium": erp,
-                       "beta": beta, "cost_of_debt_spread": kd_spread,
-                       "terminal_growth_rate": terminal_growth_rate}
+        def value_ps(g, w=None):
+            r = run(g, w)
+            if r.get("error"):
+                return None
+            return r["equity_value_dcf"] / shares
 
-        income_labels = []
-        if use_fmp:
-            inc0 = inc_list[0]
-            nwc_pct = 0.0
-            rev_now = _finite(inc0.get("revenue")) or 0.0
-            op_inc = _finite(inc0.get("operatingIncome"))
-            pretax = _finite(inc0.get("incomeBeforeTax")) or 0.0
-            tax_prov = _finite(inc0.get("incomeTaxExpense")) or 0.0
-            margin = (op_inc / rev_now) if (op_inc is not None and rev_now) else None
-            tax_rate = max(0.05, min(abs(tax_prov / pretax), 0.40)) if pretax else 0.25
-            cf0 = cf_list[0] if cf_list else {}
-            capex_now = abs(_finite(cf0.get("capitalExpenditure")) or 0.0)
-            dep_now = abs(_finite(cf0.get("depreciationAndAmortization")) or 0.0)
-            base_revenue = rev_now
-            capex_pct = capex_now / rev_now if rev_now else 0.0
-            dep_pct = dep_now / rev_now if rev_now else 0.0
-            nwc_pct = 0.0
-            notes.append("FMP: capex and margin from the latest year only (3-year averages need the full history).")
-            notes.append("FMP: working capital not modelled (no balance sheet loaded on this path).")
-        else:
-            rev_row = _rows_by_year(income_df, "total revenue") or _rows_by_year(income_df, "revenue")
-            # Store and yfinance use different labels for operating profit.
-            # Each year takes its value from the first candidate row that has one,
-            # so a row that is blank for recent years does not block the others.
-            op_rows = [r for r in (_rows_by_year(income_df, "operating income"),
-                                   _rows_by_year(income_df, "operating profit"),
-                                   _rows_by_year(income_df, "ebit"),
-                                   _rows_by_year(income_df, "operating income loss")) if r]
-            exp_rows = [r for r in (_rows_by_year(income_df, "total operating expenses"),
-                                    _rows_by_year(income_df, "operating expenses"),
-                                    _rows_by_year(income_df, "total expenses")) if r]
-            income_labels = [str(i) for i in income_df.index][:60] if income_df is not None else []
-            pretax_row = _rows_by_year(income_df, "pretax")
-            tax_row = _rows_by_year(income_df, "tax", "provision")
-            capex_row = _rows_by_year(cashflow_df, "capital expenditure")
-            dep_row = _rows_by_year(cashflow_df, "depreciation")
+        LO, HI = -0.50, 1.50
 
-            if not rev_row:
-                return {"error": "Revenue not found in the income statement for this company."}
-            years = [c for c in income_df.columns if _finite(rev_row.get(c))]
-            years = years[:3]
-            if not years:
-                return {"error": "No usable revenue years for this company."}
-            base_revenue = _finite(rev_row[years[0]])
-
-            margins, taxes, capexes, deps = [], [], [], []
-            for c in years:
-                rv = _finite(rev_row.get(c))
-                if not rv:
-                    continue
-                op_val = next((_finite(r.get(c)) for r in op_rows
-                               if _finite(r.get(c)) is not None), None)
-                if op_val is not None:
-                    margins.append(op_val / rv)
+        def solve(w=None):
+            """Growth g with value_ps(g) = price, by bisection on [LO, HI].
+            Returns (g or None, note)."""
+            f_lo, f_hi = value_ps(LO, w), value_ps(HI, w)
+            if f_lo is None or f_hi is None:
+                return None, "the engine could not value the company at the growth bounds"
+            f_lo -= price
+            f_hi -= price
+            if f_lo == 0:
+                return LO, None
+            if f_lo * f_hi > 0:
+                side = "above" if f_lo > 0 and f_hi > 0 else "below"
+                return None, (f"the DCF value is {side} today's price for every Year 1 growth "
+                              f"rate from {LO:.0%} to {HI:.0%}, so no growth rate in that range "
+                              f"explains the price")
+            a, b, fa = LO, HI, f_lo
+            for _ in range(60):
+                m = (a + b) / 2
+                fm = value_ps(m, w) - price
+                if abs(fm) <= price * 0.0005 or (b - a) < 1e-5:
+                    return m, None
+                if (fm < 0) == (fa < 0):
+                    a, fa = m, fm
                 else:
-                    ex_val = next((_finite(r.get(c)) for r in exp_rows
-                                   if _finite(r.get(c)) is not None), None)
-                    if ex_val is not None:
-                        margins.append((rv - abs(ex_val)) / rv)
-                if pretax_row and tax_row:
-                    p = _finite(pretax_row.get(c)); t = _finite(tax_row.get(c))
-                    if p and t is not None:
-                        taxes.append(max(0.05, min(abs(t / p), 0.40)))
-                if capex_row and c in capex_row and _finite(capex_row.get(c)) is not None:
-                    capexes.append(abs(_finite(capex_row[c])) / rv)
-                if dep_row and c in dep_row and _finite(dep_row.get(c)) is not None:
-                    deps.append(abs(_finite(dep_row[c])) / rv)
+                    b = m
+            return (a + b) / 2, None
 
-            if margins:
-                margin = sum(margins) / len(margins)
-                notes.append(f"Operating margin: average of {len(margins)} year(s) of operating income.")
-            else:
-                margin = None
-                notes.append("Operating income not found; margin cannot be computed.")
-            tax_rate = sum(taxes) / len(taxes) if taxes else 0.25
-            if capexes:
-                capex_pct = sum(capexes) / len(capexes)
-                dep_pct = (sum(deps) / len(deps)) if deps else 0.0
-                notes.append(f"Capex: average of {len(capexes)} year(s) from the cash flow statement.")
-            else:
-                dep_pct = (sum(deps) / len(deps)) if deps else 0.0
-                capex_pct = dep_pct
-                notes.append("WARNING: capex not found in the cash flow statement; using depreciation as a stand-in, which overstates free cash flow for capex-heavy companies.")
+        implied, why_none = solve()
+        notes = [
+            "Same engine as the DCF tab: margin, working-capital drivers, maintenance + "
+            "growth capex, WACC and equity bridge are the DCF tab's. Only Year 1 revenue "
+            "growth is solved for; it fades to terminal growth as on the DCF tab.",
+        ]
+        if base.get("reliability_warning"):
+            notes.append(f"DCF tab warning for this company: {base['reliability_warning']}")
+        for w_ in base.get("data_quality_warnings") or []:
+            notes.append(w_)
 
-            # Working capital: operating current assets less operating current liabilities,
-            # as a share of latest revenue. Cash and current debt are excluded.
-            nwc_pct = 0.0
-            ca_row = _rows_by_year(balance_df, "current assets")
-            cl_row = _rows_by_year(balance_df, "current liabilities")
-            cash_row_b = _rows_by_year(balance_df, "cash")
-            cdebt_row = _rows_by_year(balance_df, "current debt")
-            bcol = years[0] if (balance_df is not None and years[0] in balance_df.columns) else (
-                balance_df.columns[0] if balance_df is not None and len(balance_df.columns) else None)
-            ca = _finite(ca_row.get(bcol)) if (ca_row and bcol is not None) else None
-            cl = _finite(cl_row.get(bcol)) if (cl_row and bcol is not None) else None
-            cash_b = _finite(cash_row_b.get(bcol)) if (cash_row_b and bcol is not None) else 0.0
-            cdebt = _finite(cdebt_row.get(bcol)) if (cdebt_row and bcol is not None) else 0.0
-            if ca is not None and cl is not None and base_revenue:
-                nwc_pct = max(-0.5, min(0.5, ((ca - (cash_b or 0.0)) - (cl - (cdebt or 0.0))) / base_revenue))
-                notes.append(f"Working capital: {round(nwc_pct * 100, 2)}% of revenue, held as a constant share of revenue growth.")
-            else:
-                notes.append("WARNING: current assets or liabilities not found; working capital set to zero.")
+        scenarios, grid, path = [], [], []
+        if implied is not None:
+            for label, g in [("Bear (-5%)", implied - 0.05), ("Bear (-2%)", implied - 0.02),
+                             ("Base (Implied)", implied),
+                             ("Bull (+2%)", implied + 0.02), ("Bull (+5%)", implied + 0.05)]:
+                v = value_ps(g)
+                scenarios.append({
+                    "scenario": label,
+                    "growth_rate": round(g * 100, 2),
+                    "implied_equity_value": round(v * shares, 0) if v is not None else None,
+                    "intrinsic_per_share": round(v, 2) if v is not None else None,
+                    "vs_current_price": (round((v - price) / price * 100, 1)
+                                         if v is not None else None),
+                })
+            path = [round(x * 100, 2) for x in
+                    ((run(implied).get("assumptions_applied") or {})
+                     .get("growth_fade", {}).get("year_by_year") or [])]
+            for dw in (-0.01, 0.0, 0.01):
+                w = wacc + dw
+                if w <= tg_used:
+                    continue
+                g_w = implied if dw == 0 else solve(w)[0]
+                grid.append({"wacc": round(w * 100, 2),
+                             "implied_growth_rate": (round(g_w * 100, 2)
+                                                     if g_w is not None else None)})
 
-        missing = [name for name, val in [("current price", current_price),
-                                          ("shares outstanding", shares_outstanding),
-                                          ("base revenue", base_revenue),
-                                          ("operating margin", margin)] if not val]
-        if missing:
-            msg = f"Insufficient data for Reverse DCF. Missing: {', '.join(missing)}."
-            if "operating margin" in missing and not use_fmp:
-                msg += " Income statement rows found: " + "; ".join(income_labels)
-            return {"error": msg}
-        if not target_equity or target_equity <= 0:
-            return {"error": "Cannot determine market cap for this ticker."}
-
-        tax_rate = _finite(tax_rate) or 0.25
-        net_capex_pct = capex_pct - dep_pct
-        assumptions.update({"operating_margin": round(margin * 100, 2),
-                            "tax_rate": round(tax_rate * 100, 2),
-                            "capex_pct_revenue": round(capex_pct * 100, 2),
-                            "depreciation_pct_revenue": round(dep_pct * 100, 2),
-                            "net_investment_pct_revenue": round(net_capex_pct * 100, 2)})
-
-        wacc = _wacc(target_equity, total_debt, beta, rf, erp, kd_spread, tax_rate)
-        if wacc <= terminal_growth_rate:
-            return {"error": "WACC must be greater than terminal growth rate."}
-
-        terminal_roic = wacc + 0.03
-        assumptions.update({"working_capital_pct_revenue": round(nwc_pct * 100, 2),
-                            "terminal_roic": round(terminal_roic * 100, 2)})
-        notes.append("Terminal reinvestment = growth / ROIC, with terminal ROIC set at WACC + 3 points (assumption).")
-
-        implied, equity_at, growth_path = _reverse_dcf_core(
-            base_revenue, margin, net_capex_pct, tax_rate, total_cash or 0.0,
-            total_debt or 0.0, target_equity, wacc, terminal_growth_rate, projection_years,
-            nwc_pct=nwc_pct, terminal_roic=terminal_roic)
-
-        def per_share(g):
-            return equity_at(g) / shares_outstanding
-
-        scenarios = []
-        for label, g in [("Bear (-5%)", implied - 0.05), ("Bear (-2%)", implied - 0.02),
-                         ("Base (Implied)", implied),
-                         ("Bull (+2%)", implied + 0.02), ("Bull (+5%)", implied + 0.05)]:
-            ivps = per_share(g)
-            scenarios.append({
-                "scenario": label,
-                "growth_rate": round(g * 100, 2),
-                "implied_equity_value": round(equity_at(g), 0),
-                "intrinsic_per_share": round(ivps, 2),
-                "vs_current_price": round((ivps - current_price) / current_price * 100, 1),
-            })
-
-        grid = []
-        for dw in (-0.01, 0.0, 0.01):
-            w = wacc + dw
-            if w <= terminal_growth_rate:
-                continue
-            g_w, _, _ = _reverse_dcf_core(base_revenue, margin, net_capex_pct, tax_rate,
-                                          total_cash or 0.0, total_debt or 0.0, target_equity,
-                                          w, terminal_growth_rate, projection_years,
-                                          nwc_pct=nwc_pct, terminal_roic=w + 0.03)
-            grid.append({"wacc": round(w * 100, 2), "implied_growth_rate": round(g_w * 100, 2)})
-
-        path = [round(x * 100, 2) for x in growth_path(implied)]
-
-        if implied > 0.15:
+        if implied is None:
+            interpretation = f"No implied growth: {why_none}."
+        elif implied > 0.15:
             interpretation = ("The market is pricing in HIGH growth expectations, so the stock may be "
                               "expensive unless growth materializes.")
         elif implied > 0.05:
             interpretation = "The market expects MODERATE growth, fairly valued if historical growth continues."
         else:
             interpretation = "The market expects LOW or NO growth, potential value opportunity if business improves."
+        if implied is not None and observed is not None:
+            interpretation += (f" For comparison, the company's own median revenue growth is "
+                               f"{observed * 100:.1f}% a year.")
 
         return {
-            "ticker": resolved,
+            "ticker": base.get("ticker"),
             "market": market,
-            "data_source": data_source,
-            "debt_note": _debt_note,
-            "current_price": current_price,
-            "implied_growth_rate": round(implied * 100, 2),
+            "data_source": base.get("data_source"),
+            "method": ("Reverse DCF on the DCF tab's FCFF engine: the Year 1 revenue growth "
+                       "at which the DCF value per share equals today's price"),
+            "dcf_build": base.get("dcf_build"),
+            "current_price": price,
+            "implied_growth_rate": round(implied * 100, 2) if implied is not None else None,
+            "observed_growth_rate": round(observed * 100, 2) if observed is not None else None,
+            "dcf_value_at_observed_growth": base.get("intrinsic_value_per_share"),
+            "dcf_verdict_at_observed_growth": base.get("verdict"),
             "wacc_used": round(wacc * 100, 2),
-            "terminal_growth_rate": round(terminal_growth_rate * 100, 2),
+            "terminal_growth_rate": round(tg_used * 100, 2),
             "projection_years": projection_years,
             "growth_path": path,
             "interpretation": interpretation,
             "scenarios": scenarios,
             "grid": grid,
-            "assumptions": assumptions,
+            "assumptions": {
+                "risk_free_rate": (base.get("wacc_components") or {}).get("risk_free_rate"),
+                "equity_risk_premium": (base.get("wacc_components") or {}).get("equity_risk_premium"),
+                "beta": base.get("beta_used"),
+                "cost_of_equity": base.get("cost_of_equity"),
+                "cost_of_debt": base.get("cost_of_debt"),
+                "tax_rate": base.get("avg_tax_rate_used"),
+                "operating_margin": ((base.get("assumptions_applied") or {})
+                                     .get("operating_margin", {}).get("used")),
+                "capex_method": ((base.get("assumptions_applied") or {})
+                                 .get("capex", {}).get("method")),
+                "growth_search_range": f"{LO:.0%} to {HI:.0%}",
+            },
+            "sanity_checks_at_observed_growth": base.get("sanity_checks"),
             "notes": notes,
+            "engine_evaluations": len(cache) + 1,
         }
 
     except Exception as e:
