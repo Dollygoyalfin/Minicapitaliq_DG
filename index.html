@@ -2261,7 +2261,8 @@
             const ok = c.passed, val = c.value == null ? "-" : (c.value * 100).toFixed(1) + "%";
             const mark = ok === true ? "&#10003;" : ok === false ? "&#10007;" : "&ndash;";
             const col = ok === false ? "var(--red)" : ok === true ? "var(--green)" : "var(--muted)";
-            return `<span style="display:inline-block;margin-right:18px"><b style="color:${col}">${mark}</b> ${c.check}: ${val} (limit ${(c.threshold * 100).toFixed(1)}%)</span>`;
+            const extra = typeof c.detail === "string" ? ` - ${c.detail}` : c.limit_basis ? ` - ${c.limit_basis}` : "";
+            return `<span style="display:inline-block;margin-right:18px"><b style="color:${col}">${mark}</b> ${c.check}: ${val} (limit ${(c.threshold * 100).toFixed(1)}%)${extra}</span>`;
           }).join("")}</div>` : ""}
         <div class="verdict-strip ${cls}">
 
