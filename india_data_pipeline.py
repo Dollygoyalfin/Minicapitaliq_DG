@@ -19,7 +19,7 @@ Requirements: httpx, pdfplumber (fallback only)
 Env: GROQ_API_KEY (fallback only)
 """
 
-INDIA_PIPELINE_BUILD = "2026-12-23a (NSE quote 403 stops after first; integrated filing FY2025+, exact XBRL tags, line-by-line balance sheet, one reporting basis, detailed industry)"
+INDIA_PIPELINE_BUILD = "2026-12-23b (year-end month confirmed from the filing; earlier filing used when the latest is missing or empty; parts check only when every part is reported; NSE quote 403 stops after first; integrated filing FY2025+, exact XBRL tags, line-by-line balance sheet, one reporting basis, detailed industry)"
 
 import os
 import io
@@ -205,9 +205,24 @@ def _basis_of(v) -> str:
 
 
 def _keep_latest(out: dict, fy: int, basis: str, rec: dict):
+    """The newest filing of a year and basis is used; the others are kept,
+    newest first, in rec["alternatives"]. A latest revision is sometimes a
+    dead link (L&T FY2025: HTTP 404) or an empty file (CG Power FY2025: no
+    facts); the ingest then tries the earlier filing instead of dropping
+    the year."""
     slot = out.setdefault(fy, {"consolidated": None, "standalone": None})
-    if slot[basis] is None or rec["filed"] > slot[basis]["filed"]:
-        slot[basis] = rec
+    pool = [rec]
+    if slot[basis] is not None:
+        pool += [slot[basis]] + list(slot[basis].get("alternatives") or [])
+    seen, uniq = set(), []
+    for r in sorted(pool, key=lambda r: r["filed"], reverse=True):
+        if r["xbrl"] in seen:
+            continue
+        seen.add(r["xbrl"])
+        uniq.append({k: v for k, v in r.items() if k != "alternatives"})
+    best = uniq[0]
+    best["alternatives"] = uniq[1:]
+    slot[basis] = best
 
 
 def fetch_annual_filings_all(symbol: str) -> dict:
@@ -238,29 +253,114 @@ def fetch_annual_filings_all(symbol: str) -> dict:
     return out
 
 
+def xbrl_duration_days(xml_bytes: bytes):
+    """Length in days of a filing's cumulative (year-to-date) period: the
+    context named FourD when it has dates, otherwise the dated duration
+    context with the most numeric facts. None when the file carries no
+    usable dates (older files give every duration the quarter's dates)."""
+    from collections import Counter
+    try:
+        root = ET.fromstring(xml_bytes)
+    except Exception:
+        return None
+    ctx = {}
+    for el in root.iter():
+        if _local(el.tag) != "context":
+            continue
+        st = en = None
+        for ch in el.iter():
+            lc = _local(ch.tag)
+            if lc == "startdate":
+                st = _parse_date(ch.text)
+            elif lc == "enddate":
+                en = _parse_date(ch.text)
+        if st and en:
+            ctx[el.get("id")] = (st, en)
+    if not ctx:
+        return None
+    if "FourD" in ctx:
+        st, en = ctx["FourD"]
+    else:
+        counts = Counter(el.get("contextRef") for el in root.iter()
+                         if el.get("contextRef") in ctx)
+        if not counts:
+            return None
+        st, en = ctx[counts.most_common(1)[0][0]]
+    return (en - st).days + 1
+
+
+_MONTH_NAME = {3: "March", 6: "June", 9: "September", 12: "December"}
+
+
+def _detect_fy_end_month(rows: list, hint: int):
+    """The month whose filing covers a full year. Tried in order: the month
+    the older feed suggests, then March, December, June, September. The
+    hint alone was wrong for companies that changed their year end (ACC
+    and Ambuja: December to March), whose December QUARTER was stored as a
+    year. Returns (month, note)."""
+    present = {r["qe"].month for r in rows}
+    order = []
+    for m in (hint, 3, 12, 6, 9):
+        if m in present and m not in order:
+            order.append(m)
+    undetermined = False
+    for m in order:
+        cands = sorted((r for r in rows if r["qe"].month == m),
+                       key=lambda r: (r["qe"], r["filed"]), reverse=True)
+        for r in cands[:3]:
+            try:
+                days = xbrl_duration_days(_nse_get(r["xbrl"]).content)
+            except Exception:
+                continue
+            if days is None:
+                undetermined = True
+                continue
+            if days >= 350:
+                note = None if m == hint else (
+                    f"year end {_MONTH_NAME.get(m, m)}: the {r['qe']:%d-%b-%Y} filing covers "
+                    f"{days} days (the older results feed suggested {_MONTH_NAME.get(hint, hint)})")
+                return m, note
+            break                         # this month's filing is a quarter
+    return hint, ("year end could not be confirmed from the filings; "
+                  f"{_MONTH_NAME.get(hint, hint)} assumed" if (undetermined or order) else None)
+
+
 def fetch_integrated_annual_filings(symbol: str, fy_end_month: int = 3) -> dict:
     """Annual results from FY2025 on. NSE moved results filed for the
     quarter ended March 2025 and later to "Integrated Filing - Financials";
     the old feed stops at FY2024. The fiscal-year-end quarter's filing holds
-    the full-year figures (context FourD spans the whole year). Same shape
-    as fetch_annual_filings_all."""
+    the full-year figures (context FourD spans the whole year). The year-end
+    month is confirmed from the filings (fy_end_month is only the first
+    guess). Same shape as fetch_annual_filings_all."""
     from urllib.parse import urlencode
     params = {"index": "equities", "type": "Integrated Filing- Financials",
               "page": 1, "size": 100, "symbol": symbol}
     url = "https://www.nseindia.com/api/integrated-filing-results?" + urlencode(params)
     data = _nse_get_json(url)
-    rows = data if isinstance(data, list) else (data.get("data") or [])
-    out: dict = {}
-    for r in rows:
+    rows_raw = data if isinstance(data, list) else (data.get("data") or [])
+    rows = []
+    for r in rows_raw:
         if not _is_xbrl_url(r.get("xbrl")):
             continue
         d = _parse_date(str(r.get("qe_Date", "")))
-        if not d or d.month != fy_end_month:
+        if not d:
+            continue
+        rows.append({"qe": d, "basis": _basis_of(r.get("consolidated")),
+                     "xbrl": r["xbrl"].strip(),
+                     "filed": _row_ts(r.get("broadcast_Date") or r.get("creation_Date")
+                                      or r.get("revised_Date"))})
+    if not rows:
+        return {}
+    month, note = _detect_fy_end_month(rows, fy_end_month)
+    if note:
+        print(f"  {note}")
+    out: dict = {}
+    for r in rows:
+        if r["qe"].month != month:
             continue                      # only the fiscal-year-end quarter
-        _keep_latest(out, d.year, _basis_of(r.get("consolidated")), {
-            "xbrl": r["xbrl"].strip(), "to_date": d.strftime("%d-%b-%Y"),
-            "filed": _row_ts(r.get("broadcast_Date") or r.get("creation_Date")),
-            "source": "nse_integrated"})
+        _keep_latest(out, r["qe"].year, r["basis"], {
+            "xbrl": r["xbrl"], "to_date": r["qe"].strftime("%d-%b-%Y"),
+            "filed": r["filed"], "source": "nse_integrated"})
     return out
 
 
@@ -962,8 +1062,12 @@ def _yfinance_years(store_ticker: str) -> dict:
 
 
 def balance_sheet_checks(y: dict) -> str:
-    """Plain-language checks on one year's balance sheet. Parts the filing
-    does not report count as zero and are named."""
+    """Plain-language checks on one year's balance sheet. A total DIFFERS
+    from its parts only when that is proven: every part is reported and
+    they do not add up, or the reported parts alone already exceed the
+    total. With parts missing (every balance sheet filled from Yahoo, which
+    does not report these lines) the check is "not checked". Missing parts
+    used to count as zero, which called those years data errors."""
     msgs = []
     for total_key, parts, label in (("current_assets", _CA_PARTS, "current assets"),
                                     ("current_liabilities", _CL_PARTS, "current liabilities")):
@@ -975,11 +1079,18 @@ def balance_sheet_checks(y: dict) -> str:
         if len(present) < 3:
             msgs.append(f"{label}: parts not reported, not checked")
             continue
-        diff = abs(sum(y[k] for k in present) - total) / abs(total)
+        ssum = sum(y[k] for k in present)
+        diff = abs(ssum - total) / abs(total)
         missing = [k for k in parts if y.get(k) is None]
         tail = f" (not reported: {', '.join(missing)})" if missing else ""
-        msgs.append(f"{label} {'match' if diff <= 0.01 else 'DIFFER from'} their parts"
-                    f"{'' if diff <= 0.01 else f' by {diff:.1%}'}{tail}")
+        if not missing:
+            msgs.append(f"{label} {'match' if diff <= 0.01 else 'DIFFER from'} their parts"
+                        f"{'' if diff <= 0.01 else f' by {diff:.1%}'}")
+        elif ssum > abs(total) * 1.01:
+            msgs.append(f"{label} DIFFER from their parts: the reported parts alone exceed "
+                        f"the total by {diff:.1%}{tail}")
+        else:
+            msgs.append(f"{label}: parts not all reported, not checked{tail}")
     mi, eq = y.get("minority_interest"), y.get("total_equity_incl_nci")
     if mi is not None and eq:
         msgs.append("minority interest below total equity" if mi < eq
@@ -1009,23 +1120,34 @@ def ingest_india_own(ticker: str) -> bool:
         if rec is None:
             print(f"  FY{fy}: no {basis} filing, year left out")
             continue
-        period_end = _parse_date(rec["to_date"])
-        try:
-            resp = _nse_get(rec["xbrl"])
-            data = extract_financials_from_xbrl(resp.content, period_end)
-            if data.get("revenue"):
-                data["_source"] = rec["source"]
-                data["_basis"] = basis
-                yearly[fy] = data
-                bs_flag = "BS ok" if data.get("current_assets") else "no balance sheet in filing"
-                print(f"  FY{fy}: rev={data['revenue']:.3e} ({data['_facts_found']} facts, "
-                      f"{bs_flag}, {basis}, {rec['source']})")
-            else:
-                print(f"  ⚠ FY{fy}: XBRL parsed but no revenue fact ({data['_facts_found']} facts)")
-        except Exception as e:
-            print(f"  ⚠ FY{fy}: XBRL failed ({e})")
-        if _nse_cache_read(rec["xbrl"], immutable=True) is None:
-            time.sleep(1.0)
+        tried = []
+        for k, cand in enumerate([rec] + list(rec.get("alternatives") or [])):
+            period_end = _parse_date(cand["to_date"])
+            try:
+                resp = _nse_get(cand["xbrl"])
+                if cand["source"] == "nse_integrated":
+                    days = xbrl_duration_days(resp.content)
+                    if days is not None and days < 330:
+                        tried.append(f"filing covers {days} days, not a full year")
+                        continue
+                data = extract_financials_from_xbrl(resp.content, period_end)
+                if data.get("revenue"):
+                    data["_source"] = cand["source"]
+                    data["_basis"] = basis
+                    yearly[fy] = data
+                    bs_flag = "BS ok" if data.get("current_assets") else "no balance sheet in filing"
+                    print(f"  FY{fy}: rev={data['revenue']:.3e} ({data['_facts_found']} facts, "
+                          f"{bs_flag}, {basis}, {cand['source']})"
+                          + (f" [earlier filing used: {'; '.join(tried)}]" if k else ""))
+                    break
+                tried.append(f"no revenue fact ({data['_facts_found']} facts)")
+            except Exception as e:
+                tried.append(f"XBRL failed ({e})")
+            finally:
+                if _nse_cache_read(cand["xbrl"], immutable=True) is None:
+                    time.sleep(1.0)
+        if fy not in yearly:
+            print(f"  ⚠ FY{fy}: no usable filing ({'; '.join(tried)})")
 
     # ── 2) yfinance: only for years no NSE filing covers, or to fill a
     #    balance sheet an NSE year lacks. yfinance reports consolidated
