@@ -627,8 +627,9 @@
         </div>
       </details>
       <div style="font-size:0.72rem;color:var(--muted);margin-bottom:16px;padding:10px 14px;background:var(--cream);border-radius:2px;border:1px solid var(--line)">
-        💡 <strong>India (NSE)</strong> defaults: Risk-Free Rate <strong>0.04</strong>, Market Return <strong>0.10</strong> &nbsp;·&nbsp;
-        <strong>US</strong> defaults: Risk-Free Rate <strong>0.04</strong>, Market Return <strong>0.10</strong> &nbsp;·&nbsp;
+        💡 Leave Risk-Free Rate and Market Return on <strong>auto</strong> to use the server's rates table
+        (10-year government bond yield minus the default spread, plus Damodaran's equity risk premium); the rates used
+        are listed under WACC components after each run &nbsp;·&nbsp;
         Parameters auto-update when you switch market above.
       </div>
       <button class="btn-primary" onclick="runDCF()">Run DCF Model</button>
@@ -1384,14 +1385,25 @@
     } catch (e) { setError("ideas-results", e.message); }
   }
 
+  // The DCF tab's inputs, sent by the DCF, Convergence and Reverse DCF tabs
+  // alike, so all three run the same model on the same assumptions.
+  function dcfQuery() {
+    const v = id => (document.getElementById(id) || {}).value;
+    const rf = v("dcf-rf"), mr = v("dcf-mr");
+    return `&projection_years=${v("dcf-years") || 5}` +
+           `&terminal_growth_rate=${v("dcf-terminal") || 0.03}` +
+           (rf ? `&risk_free_rate=${rf}` : "") + (mr ? `&market_return=${mr}` : "") +
+           `&beta_floor=${v("dcf-betamin") || 0.50}&beta_ceiling=${v("dcf-betamax") || 2.50}` +
+           `&margin_basis=${v("dcf-marginbasis") || "current"}`;
+  }
+
   async function runReverseDCF() {
     const ticker = getTicker(), market = getMarket();
     if (!ticker) { setError("reversedcf-results", "Enter a ticker first."); return; }
     setLoading("reversedcf-results", `Solving implied growth for ${ticker.toUpperCase()}...`);
     try {
       const d = await safeFetch(
-        `${BASE}/reverse-dcf?ticker=${ticker}&market=${market}` +
-        `&terminal_growth_rate=0.03&projection_years=5`);
+        `${BASE}/reverse-dcf?ticker=${ticker}&market=${market}${dcfQuery()}`);
       if (d.error) { setError("reversedcf-results", d.error); return; }
 
       const g   = d.implied_growth_rate;
@@ -1406,7 +1418,7 @@
       const scen = (d.scenarios || []).map(s => `
         <tr><td class="mono">${s.growth_rate ?? s.growth ?? "-"}%</td>
             <td class="mono">${cur}${(s.intrinsic_per_share ?? s.implied_value ?? 0).toLocaleString()}</td>
-            <td style="font-size:0.78rem;opacity:0.7">${s.verdict ?? s.label ?? ""}</td></tr>`).join("");
+            <td style="font-size:0.78rem;opacity:0.7">${s.scenario ?? s.verdict ?? s.label ?? ""}</td></tr>`).join("");
 
       document.getElementById("reversedcf-results").innerHTML = `
         <div class="result-card">
@@ -1414,12 +1426,19 @@
             <div class="mono" style="font-size:2.4rem;font-weight:800;color:${col}">
               ${g == null ? "-" : g + "%"}</div>
             <div style="font-size:0.82rem;opacity:0.75">
-              implied annual revenue growth<br>
+              implied Year 1 revenue growth, fading to terminal growth<br>
               <span style="opacity:0.6">needed to justify today's price of
               ${d.current_price ? cur + d.current_price.toLocaleString() : "-"}</span>
             </div>
           </div>
           <div style="margin-top:10px;font-size:0.82rem">${read}</div>
+          <div style="margin-top:8px;font-size:0.8rem">
+            Company's own median revenue growth: <b>${d.observed_growth_rate != null ? d.observed_growth_rate + "%" : "-"}</b>
+            &nbsp;·&nbsp; DCF value at that growth (same as the DCF tab):
+            <b>${d.dcf_value_at_observed_growth != null ? cur + Number(d.dcf_value_at_observed_growth).toLocaleString() : "-"}</b>
+            ${d.dcf_verdict_at_observed_growth ? `(${d.dcf_verdict_at_observed_growth})` : ""}
+          </div>
+          ${d.method ? `<div style="margin-top:6px;font-size:0.72rem;opacity:0.6">Method: ${d.method}</div>` : ""}
           <div style="margin-top:8px;font-size:0.75rem;opacity:0.6">
             WACC ${d.wacc_used}% · terminal growth ${d.terminal_growth_rate}% ·
             ${d.projection_years}-year model · source: ${d.data_source}
@@ -2145,7 +2164,8 @@
           items.push(`Terminal growth reduced to the risk-free rate (<strong>${(A.terminal_growth.used*100).toFixed(1)}%</strong>) - no company outgrows the economy in perpetuity`);
         if (A.beta) {
           const src = A.beta.source && A.beta.source.startsWith("computed")
-            ? `computed from this stock's own 2-year price history` : `from an external source`;
+            ? `computed from this stock's own 2-year price history`
+            : A.beta.source ? `(${A.beta.source})` : `from an external source`;
           const r2  = A.beta.regression_r2 != null
             ? ` (R² ${A.beta.regression_r2} - how much of its movement the market explains)` : "";
           items.push(`Beta <strong>${A.beta.used}</strong> ${src}${r2}`);
@@ -2237,11 +2257,17 @@
       document.getElementById("dcf-results").innerHTML = `
         ${window._dcfClampHtml || ""}
         ${(d.reliability_warning || (d.data_quality_warnings || []).length) ? `<div style="background:var(--red-light);border-left:4px solid var(--red);padding:10px 14px;margin-bottom:12px;font-size:0.8rem;line-height:1.5">${d.reliability_warning ? `<div><b>Warning:</b> ${d.reliability_warning}</div>` : ""}${(d.data_quality_warnings || []).map(w => `<div>&bull; ${w}</div>`).join("")}</div>` : ""}
+        ${(d.sanity_checks || []).length ? `<div style="font-size:0.75rem;margin-bottom:12px;line-height:1.6">${d.sanity_checks.map(c => {
+            const ok = c.passed, val = c.value == null ? "-" : (c.value * 100).toFixed(1) + "%";
+            const mark = ok === true ? "&#10003;" : ok === false ? "&#10007;" : "&ndash;";
+            const col = ok === false ? "var(--red)" : ok === true ? "var(--green)" : "var(--muted)";
+            return `<span style="display:inline-block;margin-right:18px"><b style="color:${col}">${mark}</b> ${c.check}: ${val} (limit ${(c.threshold * 100).toFixed(1)}%)</span>`;
+          }).join("")}</div>` : ""}
         <div class="verdict-strip ${cls}">
 
           <div>
             <div class="verdict-main">${d.verdict ?? "-"}</div>
-            <div class="verdict-sub">${d.ticker} &nbsp;·&nbsp; Cash-Based FCFF &nbsp;·&nbsp; ${d.historical_years_used}-yr data &nbsp;·&nbsp; WACC ${d.wacc ? fmtPct(d.wacc*100) : "-"}</div>
+            <div class="verdict-sub">${d.ticker} &nbsp;·&nbsp; ${(d.valuation_method && d.valuation_method.name) || "Cash-Based FCFF"} &nbsp;·&nbsp; ${d.historical_years_used}-yr data &nbsp;·&nbsp; WACC ${d.wacc ? fmtPct(d.wacc*100) : "-"}</div>
           </div>
           <div style="text-align:right">
             <div class="verdict-pct">${d.upside_downside_pct != null ? pctFmt(d.upside_downside_pct) : "-"}</div>
@@ -2347,8 +2373,7 @@
 
     try {
       const d = await safeFetch(
-        `${BASE}/convergence?ticker=${ticker}&market=${market}` +
-        `${rf ? `&risk_free_rate=${rf}` : ""}${mr ? `&market_return=${mr}` : ""}&terminal_growth_rate=${tg}&margin_of_safety=${mos}`
+        `${BASE}/convergence?ticker=${ticker}&market=${market}${dcfQuery()}&margin_of_safety=${mos}`
       );
       if (d.error) { setError("convergence-results", d.error); return; }
 
@@ -2381,7 +2406,7 @@
         const sig = m.signal || 'N/A';
         const err = m.error;
         return `<div class="model-row">
-          <div class="mr-cell name">${m.method || key}</div>
+          <div class="mr-cell name">${m.method || key}${m.excluded_from_consensus && iv != null ? ' <span style="font-size:0.68rem;color:var(--muted)">(not in consensus)</span>' : ''}</div>
           <div class="mr-cell mono">${iv != null ? (getMarket() === "india" ? '₹' : '$') + iv.toLocaleString() : err ? '⚠ Error' : '-'}</div>
           <div class="mr-cell mono ${up != null ? (up > 0 ? 'nu' : 'nd') : ''}">${up != null ? (up > 0 ? '+' : '') + up.toFixed(1) + '%' : '-'}</div>
           <div class="mr-cell"><span class="signal-pill ${sigClass(sig)}">${sig}</span></div>
@@ -2414,6 +2439,7 @@
           </div>
         </div>
 
+        ${d.method_note ? `<div style="font-size:0.75rem;color:var(--muted);margin:-8px 0 16px">${d.method_note}${(models.dcf || {}).excluded_reason ? `<br><b>DCF not in consensus:</b> ${models.dcf.excluded_reason}` : ""}</div>` : ""}
         <!-- Confidence bar -->
         <div class="card" style="padding:22px 26px;margin-bottom:20px">
           <div class="card-head">Model Agreement - Confidence Score</div>
