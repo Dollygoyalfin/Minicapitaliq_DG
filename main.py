@@ -1705,7 +1705,7 @@ def get_convergence(
 # ─────────────────────────────────────────────────────────────────────────────
 
 # Requires: from fmp_data_layer import get_company_data   (add this import to main.py)
-DCF_BUILD = "2026-12-23c (all three tabs take the DCF tab's inputs; one DCF engine for /dcf, /convergence and /reverse-dcf; sanity checks; missing years annualised; levered industry beta for financial firms; line-by-line working capital; maintenance + growth capex; industry beta on detailed industry, no floor on industry betas; synthetic cost of debt; no assumed debt; no MI cap; data-error gate)"
+DCF_BUILD = "2026-12-23d (working-capital check by industry; all three tabs take the DCF tab's inputs; one DCF engine for /dcf, /convergence and /reverse-dcf; sanity checks; missing years annualised; levered industry beta for financial firms; line-by-line working capital; maintenance + growth capex; industry beta on detailed industry, no floor on industry betas; synthetic cost of debt; no assumed debt; no MI cap; data-error gate)"
 
  
 def _json_safe(fn):
@@ -1847,6 +1847,16 @@ def _dcf_engine(memo=None, **overrides):
         return get_dcf(**kwargs)
     finally:
         _ENGINE_MEMO.reset(token)
+
+
+# Industries whose working capital legitimately grows with sales by more
+# than half of each extra rupee of revenue (long production or project
+# cycles, heavy inventory, long receivables): the sanity check allows 100%.
+WC_LONG_CYCLE_INDUSTRIES = {
+    "Engineering/Construction", "Machinery", "Electrical Equipment",
+    "Aerospace/Defense", "Shipbuilding & Marine", "Real Estate (Development)",
+    "Homebuilding", "Steel", "Metals & Mining", "Computers/Peripherals",
+}
 
 
 DCF_METHOD = {
@@ -3443,8 +3453,13 @@ def get_dcf(
         # ── Sanity checks: "Model Not Reliable" instead of a rating ─────────
         #   1. WACC below the risk-free rate + 3 points
         #   2. terminal value more than 85% of enterprise value
-        #   3. Year 1 change in working capital more than 50% of the Year 1
-        #      change in revenue
+        #   3. Year 1 change in working capital more than the limit for the
+        #      company's industry, as a share of the Year 1 change in revenue:
+        #      100% for capital-intensive and long-cycle industries, 50% for
+        #      the rest. Not tested when Year 1 revenue moves by under 1%
+        #      (the ratio explodes on a tiny denominator) or when Year 0
+        #      working capital is negative (growth releases cash there).
+        #      (Decided with Yllod, 23 Dec 2026.)
         _sanity = []
         _thr_w = risk_free_rate + 0.03
         _sanity.append({"check": "WACC at least risk-free rate + 3 points",
@@ -3459,15 +3474,34 @@ def get_dcf(
         _y1 = projection_table[0] if projection_table else None
         _drev1 = (_y1["revenue"] - base_rev) if _y1 else None
         _dwc1 = (-_y1["delta_nwc"]) if _y1 else None
-        _wc_share = (abs(_dwc1) / abs(_drev1)) if (_drev1 and _dwc1 is not None) else None
-        _sanity.append({"check": "Year 1 working-capital change at most 50% of the revenue change",
+        try:
+            _wc_ind = _damodaran_industry(info, beta_industry)[0]
+        except Exception:
+            _wc_ind = None
+        _wc_long_cycle = _wc_ind in WC_LONG_CYCLE_INDUSTRIES
+        _wc_limit = 1.00 if _wc_long_cycle else 0.50
+        _wc_share, _wc_why = None, None
+        if _drev1 is None or _dwc1 is None:
+            _wc_why = "not tested: no Year 1 projection"
+        elif not base_rev or abs(_drev1) < 0.01 * abs(base_rev):
+            _wc_why = "not tested: Year 1 revenue changes by less than 1%"
+        elif opening_wc_used < 0:
+            _wc_why = ("not tested: working capital is negative in Year 0, so growth "
+                       "releases cash")
+        else:
+            _wc_share = abs(_dwc1) / abs(_drev1)
+        _sanity.append({"check": (f"Year 1 working-capital change at most {_wc_limit:.0%} "
+                                  f"of the revenue change"),
                         "value": round(_wc_share, 4) if _wc_share is not None else None,
-                        "threshold": 0.50,
-                        "passed": (_wc_share <= 0.50) if _wc_share is not None else None,
+                        "threshold": _wc_limit,
+                        "passed": (_wc_share <= _wc_limit) if _wc_share is not None else None,
+                        "limit_basis": (f"{_wc_ind}: capital-intensive / long-cycle industry, 100%"
+                                        if _wc_long_cycle else
+                                        f"{_wc_ind or 'industry not matched'}: 50%"),
                         "detail": ({"year1_change_in_working_capital": round(_dwc1, 2),
-                                    "year1_change_in_revenue": round(_drev1, 2)}
-                                   if _wc_share is not None else
-                                   "not tested: no revenue change in Year 1")})
+                                    "year1_change_in_revenue": round(_drev1, 2),
+                                    "year0_working_capital": round(opening_wc_used, 2)}
+                                   if _wc_share is not None else _wc_why)})
         _failed = [c["check"] for c in _sanity if c["passed"] is False]
         if _failed:
             _why_nr = ("Model not reliable: failed " + "; ".join(_failed)
