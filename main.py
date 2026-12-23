@@ -1145,6 +1145,11 @@ def get_convergence(
     market_return: Optional[float] = Query(None),
     terminal_growth_rate: float = Query(0.03),
     margin_of_safety: float = Query(0.25),
+    # The DCF tab's other inputs, so Convergence's DCF is the DCF tab's value
+    projection_years: int = Query(5),
+    beta_floor: float = Query(0.50),
+    beta_ceiling: float = Query(2.50),
+    margin_basis: str = Query("current"),
 ):
     """
     Convergence Engine — 5 valuation methods aggregated into one consensus signal.
@@ -1277,7 +1282,10 @@ def get_convergence(
             _eng = _dcf_engine(ticker=ticker, market=market, source=source,
                                risk_free_rate=_rf_in, market_return=_mr_in,
                                terminal_growth_rate=terminal_growth_rate,
-                               margin_of_safety=margin_of_safety)
+                               margin_of_safety=margin_of_safety,
+                               projection_years=projection_years,
+                               beta_floor=beta_floor, beta_ceiling=beta_ceiling,
+                               margin_basis=margin_basis)
         except Exception as e:
             _eng = {"error": str(e)}
         if _eng and not _eng.get("error"):
@@ -1697,7 +1705,7 @@ def get_convergence(
 # ─────────────────────────────────────────────────────────────────────────────
 
 # Requires: from fmp_data_layer import get_company_data   (add this import to main.py)
-DCF_BUILD = "2026-12-23b (one DCF engine for /dcf, /convergence and /reverse-dcf; sanity checks; missing years annualised; levered industry beta for financial firms; line-by-line working capital; maintenance + growth capex; industry beta on detailed industry, no floor on industry betas; synthetic cost of debt; no assumed debt; no MI cap; data-error gate)"
+DCF_BUILD = "2026-12-23c (all three tabs take the DCF tab's inputs; one DCF engine for /dcf, /convergence and /reverse-dcf; sanity checks; missing years annualised; levered industry beta for financial firms; line-by-line working capital; maintenance + growth capex; industry beta on detailed industry, no floor on industry betas; synthetic cost of debt; no assumed debt; no MI cap; data-error gate)"
 
  
 def _json_safe(fn):
@@ -3916,6 +3924,11 @@ def get_reverse_dcf(
     equity_risk_premium: Optional[float] = Query(None, description="Default: MARKET_INPUTS table"),
     terminal_growth_rate: float = Query(0.03),
     projection_years: int = Query(5),
+    # The DCF tab's other inputs (market_return wins over equity_risk_premium)
+    market_return: Optional[float] = Query(None),
+    beta_floor: float = Query(0.50),
+    beta_ceiling: float = Query(2.50),
+    margin_basis: str = Query("current"),
 ):
     """Reverse DCF on the SAME engine as the DCF tab (Dec 2026).
 
@@ -3932,13 +3945,16 @@ def get_reverse_dcf(
     try:
         _rf_t, _erp_t, _ = _market_inputs(market)
         rf_eff = risk_free_rate if risk_free_rate is not None else _rf_t
-        mr_in = (rf_eff + equity_risk_premium) if equity_risk_premium is not None else None
+        mr_in = (market_return if market_return is not None
+                 else (rf_eff + equity_risk_premium) if equity_risk_premium is not None else None)
         memo = {}
         base_kw = dict(ticker=ticker, market=market,
                        source=("fmp" if advanced else "auto"),
                        risk_free_rate=risk_free_rate, market_return=mr_in,
                        terminal_growth_rate=terminal_growth_rate,
-                       projection_years=projection_years)
+                       projection_years=projection_years,
+                       beta_floor=beta_floor, beta_ceiling=beta_ceiling,
+                       margin_basis=margin_basis)
 
         base = _dcf_engine(memo=memo, **base_kw)
         if not isinstance(base, dict) or base.get("error"):
