@@ -326,6 +326,17 @@ MARKET_INPUTS = {
 }
 
 
+def _default_terminal_growth(market, given=None):
+    """Terminal growth when the caller gives none: the rates table's stable
+    growth for the market (India 5%, US 3%). The API used to default to 3%
+    for every market while the page sent 5% for India, so the snapshot and
+    any direct API call valued Indian companies on different terms from
+    the app (found 25 Dec 2026)."""
+    if given is not None:
+        return float(given)
+    return float((MARKET_INPUTS.get(str(market).lower()) or {}).get("stable_growth", 0.03))
+
+
 def _market_inputs(market, risk_free_rate=None, market_return=None):
     """Return (risk_free, equity_risk_premium, inputs_dict) for a market.
     A risk_free_rate or market_return passed in the URL overrides the table."""
@@ -1143,7 +1154,7 @@ def get_convergence(
     source: str = Query("auto", description="auto / yfinance / fmp"),
     risk_free_rate: Optional[float] = Query(None),
     market_return: Optional[float] = Query(None),
-    terminal_growth_rate: float = Query(0.03),
+    terminal_growth_rate: Optional[float] = Query(None, description="Default: rates table stable growth (India 5%, US 3%)"),
     margin_of_safety: float = Query(0.25),
     # The DCF tab's other inputs, so Convergence's DCF is the DCF tab's value
     projection_years: int = Query(5),
@@ -1692,7 +1703,7 @@ def get_convergence(
                 "beta":                beta,
                 "risk_free_rate":      risk_free_rate,
                 "market_return":       market_return,
-                "terminal_growth":     terminal_growth_rate,
+                "terminal_growth":     _default_terminal_growth(market, terminal_growth_rate),
             },
         }
  
@@ -1705,7 +1716,7 @@ def get_convergence(
 # ─────────────────────────────────────────────────────────────────────────────
 
 # Requires: from fmp_data_layer import get_company_data   (add this import to main.py)
-DCF_BUILD = "2026-12-23d (working-capital check by industry; all three tabs take the DCF tab's inputs; one DCF engine for /dcf, /convergence and /reverse-dcf; sanity checks; missing years annualised; levered industry beta for financial firms; line-by-line working capital; maintenance + growth capex; industry beta on detailed industry, no floor on industry betas; synthetic cost of debt; no assumed debt; no MI cap; data-error gate)"
+DCF_BUILD = "2026-12-25a (terminal growth defaults to the rates table: India 5%, US 3%; working-capital check by industry; all three tabs take the DCF tab's inputs; one DCF engine for /dcf, /convergence and /reverse-dcf; sanity checks; missing years annualised; levered industry beta for financial firms; line-by-line working capital; maintenance + growth capex; industry beta on detailed industry, no floor on industry betas; synthetic cost of debt; no assumed debt; no MI cap; data-error gate)"
 
  
 def _json_safe(fn):
@@ -1880,7 +1891,7 @@ def get_dcf(
     projection_years: int = Query(5, description="Number of years to project FCFF"),
     risk_free_rate: Optional[float] = Query(None, description="Override; default from MARKET_INPUTS"),
     market_return: Optional[float] = Query(None, description="Override; default risk-free + ERP from MARKET_INPUTS"),
-    terminal_growth_rate: float = Query(0.03, description="Terminal growth rate for perpetuity (decimal)"),
+    terminal_growth_rate: Optional[float] = Query(None, description="Terminal growth rate for perpetuity (decimal); default: rates table stable growth (India 5%, US 3%)"),
     margin_of_safety: float = Query(0.25, description="Margin of safety (decimal, e.g. 0.25 = 25%)"),
     # ── Modelling guardrails, exposed rather than hidden ──────────────────
     # These were added to stop specific broken outputs (XOM's compounding
@@ -1953,6 +1964,7 @@ def get_dcf(
     EV    = Σ PV(FCFF) + PV(TV)
     Equity = EV + Cash + Investments - Debt - Minority Interest
     """
+    terminal_growth_rate = _default_terminal_growth(market, terminal_growth_rate)
     try:
         # ── Rates: one table for every valuation endpoint ───────────────────
         _rf_given, _mr_given = risk_free_rate, market_return
@@ -3956,7 +3968,7 @@ def get_reverse_dcf(
     advanced: bool = Query(False),
     risk_free_rate: Optional[float] = Query(None, description="Default: MARKET_INPUTS table"),
     equity_risk_premium: Optional[float] = Query(None, description="Default: MARKET_INPUTS table"),
-    terminal_growth_rate: float = Query(0.03),
+    terminal_growth_rate: Optional[float] = Query(None, description="Default: rates table stable growth (India 5%, US 3%)"),
     projection_years: int = Query(5),
     # The DCF tab's other inputs (market_return wins over equity_risk_premium)
     market_return: Optional[float] = Query(None),
