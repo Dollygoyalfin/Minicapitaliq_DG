@@ -1,0 +1,15 @@
+symbol,fiscal_year,type,revenue_cr,eps,basis,source,report_date,note
+HINDUNILVR,2026,actual,64468.0,43.9,consolidated,ICICI Securities,2026-10-29,base year from the same report (EPS adjusted)
+HINDUNILVR,2027,estimate,72135.3,47.9,consolidated,ICICI Securities,2026-10-29,Q2FY27 result update
+HINDUNILVR,2028,estimate,78992.8,53.9,consolidated,ICICI Securities,2026-10-29,Q2FY27 result update
+BAJAJ-AUTO,2027,estimate,94840,,consolidated,derived: Anand Rathi standalone + non-standalone run rate,2026-10-28,"standalone 75,706 + KTM and other subsidiaries 19,134 (H1 FY27 consolidated minus standalone x2, held flat); revenue only, no consolidated EPS"
+BAJAJ-AUTO,2028,estimate,104438,,consolidated,derived: Anand Rathi standalone + non-standalone run rate,2026-10-28,"standalone 85,304 + KTM and other subsidiaries 19,134 (H1 FY27 consolidated minus standalone x2, held flat); revenue only, no consolidated EPS"
+BAJAJ-AUTO,2026,reference_actual,58733,351.8,standalone,Anand Rathi,2026-10-28,"standalone, kept for reference; not used by the DCF (store is consolidated)"
+BAJAJ-AUTO,2027,reference,75706,464.9,standalone,Anand Rathi,2026-10-28,"standalone, kept for reference; not used by the DCF (store is consolidated)"
+BAJAJ-AUTO,2028,reference,85304,525.3,standalone,Anand Rathi,2026-10-28,"standalone, kept for reference; not used by the DCF (store is consolidated)"
+GRASIM,2026,reference_actual,41040,5.1,standalone,ICICI Securities,2026-11-16,"standalone, kept for reference; not used by the DCF (store is consolidated); Grasim stays on historical growth (decided 25 Dec)"
+GRASIM,2027,reference,51609,35.9,standalone,ICICI Securities,2026-11-16,"standalone, kept for reference; not used by the DCF (store is consolidated); Grasim stays on historical growth (decided 25 Dec)"
+GRASIM,2028,reference,56418,46.7,standalone,ICICI Securities,2026-11-16,"standalone, kept for reference; not used by the DCF (store is consolidated); Grasim stays on historical growth (decided 25 Dec)"
+NETWEB,2026,actual,2183.6,36.3,standalone,company filing,2026-05-01,FY26 actual from the results
+NETWEB,2027,estimate,4015.2,65.3,standalone,Equirus,2026-08-02,Q1FY27 update (pre Q2); management targets 4000 cr for FY27
+NETWEB,2028,estimate,4871.4,80.0,standalone,Equirus,2026-08-02,Q1FY27 update (pre Q2)
