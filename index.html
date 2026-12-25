@@ -1434,7 +1434,7 @@
           <div style="margin-top:10px;font-size:0.82rem">${read}</div>
           <div style="margin-top:8px;font-size:0.8rem">
             Company's own median revenue growth: <b>${d.observed_growth_rate != null ? d.observed_growth_rate + "%" : "-"}</b>
-            &nbsp;·&nbsp; DCF value at that growth (same as the DCF tab):
+            &nbsp;·&nbsp; DCF tab value:
             <b>${d.dcf_value_at_observed_growth != null ? cur + Number(d.dcf_value_at_observed_growth).toLocaleString() : "-"}</b>
             ${d.dcf_verdict_at_observed_growth ? `(${d.dcf_verdict_at_observed_growth})` : ""}
           </div>
@@ -2229,7 +2229,9 @@
           <td>${fmt(r.nop)}</td>
           <td>${fmtPct((r.tax_rate||0)*100)}</td>
           <td>${fmt(r.nop_after_tax)}</td>
+          <td>${fmt(r.depreciation_addback)}</td>
           <td class="${r.delta_nwc < 0 ? 'nd' : ''}">${fmt(r.delta_nwc)}</td>
+          <td class="${(r.net_current_tax_change || 0) < 0 ? 'nd' : ''}">${r.net_current_tax_change == null ? '-' : fmt(r.net_current_tax_change)}</td>
           <td class="nd">${fmt(r.capex)}</td>
           <td class="${r.fcff >= 0 ? 'nu' : 'nd'}">${fmt(r.fcff)}</td>
           <td>${r.pv_fcff !== undefined ? fmt(r.pv_fcff) : (isTerminal ? fmt(d.pv_terminal_value) : '-')}</td>
@@ -2299,6 +2301,11 @@
           </div>
         </div>
 
+        ${d.growth_source ? `<div style="font-size:0.8rem;margin:0 0 10px">
+          <b>Revenue growth source:</b> ${d.growth_source.used
+            ? `broker forecast (${d.growth_source.broker}, ${d.growth_source.report_date}) for ${d.growth_source.years.join(" and ")}: ${d.growth_source.implied_growth.map(g => (g * 100).toFixed(1) + "%").join(", ")}, then fading to terminal growth. The company's own history gives ${(d.growth_source.history_growth * 100).toFixed(1)}%.`
+            : `the company's own history${d.growth_source.why_not_used ? ` (broker forecast not used: ${d.growth_source.why_not_used})` : ""}.`}
+        </div>` : ""}
         <div class="section-label">Data-Derived Growth Rates</div>
         <div class="metrics-grid">${grHtml}</div>
 
@@ -2312,7 +2319,9 @@
               <th>NOP</th>
               <th>Tax Rate</th>
               <th>NOP After Tax</th>
+              <th>+ D&amp;A</th>
               <th>ΔNWC</th>
+              <th>Δ Tax payable</th>
               <th>CapEx</th>
               <th>FCFF</th>
               <th>PV of FCFF</th>
@@ -2749,7 +2758,9 @@
         <td>${fmt(r.nop)}</td>
         <td>${fmtPct((r.tax_rate||0)*100)}</td>
         <td>${fmt(r.nop_after_tax)}</td>
+        <td>${fmt(r.depreciation_addback)}</td>
         <td class="${r.delta_nwc < 0 ? 'nd' : ''}">${fmt(r.delta_nwc)}</td>
+        <td class="${(r.net_current_tax_change || 0) < 0 ? 'nd' : ''}">${r.net_current_tax_change == null ? '-' : fmt(r.net_current_tax_change)}</td>
         <td class="nd">${fmt(r.capex)}</td>
         <td class="${r.fcff >= 0 ? 'nu' : 'nd'}">${fmt(r.fcff)}</td>
         <td>${r.pv_fcff !== undefined ? fmt(r.pv_fcff) : (isTerminal ? fmt(dcf.pv_terminal_value) : '-')}</td>
@@ -2760,7 +2771,7 @@
       <table class="data-table" style="min-width:900px">
         <thead><tr>
           <th>Year</th><th>Revenue</th><th>Op. Expenses</th><th>NOP</th>
-          <th>Tax Rate</th><th>NOP After Tax</th><th>ΔNWC</th>
+          <th>Tax Rate</th><th>NOP After Tax</th><th>+ D&amp;A</th><th>ΔNWC</th><th>Δ Tax payable</th>
           <th>CapEx</th><th>FCFF</th><th>PV of FCFF</th>
         </tr></thead>
         <tbody>${rows}</tbody>
