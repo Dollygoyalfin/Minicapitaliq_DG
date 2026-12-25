@@ -33,7 +33,15 @@ import pandas as pd
 import numpy as np
 from data_store import _conn
 
-JOURNAL_BUILD = "2026-09-27 (DCF snapshot; equal-weight benchmark fixed)"
+JOURNAL_BUILD = "2026-12-25 (DCF verdicts the model refuses to rate are recorded as Not Rated; UTF-8 output on Windows)"
+
+# Windows consoles and redirected files default to cp1252, which cannot
+# print the status symbols; the 25 Dec run crashed on its final summary.
+if hasattr(sys.stdout, "reconfigure"):
+    try:
+        sys.stdout.reconfigure(encoding="utf-8", errors="replace")
+    except Exception:
+        pass
 
 
 def _connect_with_retry(attempts: int = 3):
@@ -236,7 +244,7 @@ def snapshot_dcf_signals(limit: int = None, market: str = None,
           "shows — expect roughly "
           f"{len(universe) * (pause + 2) / 60:.0f} minutes)\n")
 
-    recorded = skipped = failed = 0
+    recorded = skipped = failed = not_rated = 0
     reasons = {}                      # why each company was not recorded
     with httpx.Client(timeout=90.0) as client:
         for i, (tkr, mkt, score) in enumerate(universe, 1):
@@ -264,7 +272,15 @@ def snapshot_dcf_signals(limit: int = None, market: str = None,
                     continue
 
                 upside = d.get("upside_downside_pct")
-                sig = _dcf_signal(upside)
+                verdict = d.get("verdict")
+                # The DCF tab shows no rating for these verdicts, so the
+                # journal must not record a Buy or Sell for them either. They
+                # are recorded as "Not Rated" (scored as their own group), so
+                # the record stays complete without counting them as calls.
+                unrated = verdict in ("Data Error", "Not Meaningful", "Model Not Reliable")
+                sig = "Not Rated" if unrated else _dcf_signal(upside)
+                if unrated:
+                    reasons.setdefault(f"recorded as Not Rated: {verdict}", []).append(short)
                 if sig is None:
                     skipped += 1
                     reasons.setdefault("no upside figure returned", []).append(short)
@@ -277,8 +293,12 @@ def snapshot_dcf_signals(limit: int = None, market: str = None,
                             "intrinsic":   d.get("intrinsic_value_per_share"),
                             "wacc":        d.get("wacc"),
                             "dcf_build":   d.get("dcf_build"),
+                            "verdict":     verdict,
+                            "reliability_warning": d.get("reliability_warning"),
                             "quality":     score})
                 recorded += 1
+                if unrated:
+                    not_rated += 1
             except Exception as e:
                 failed += 1
                 reasons.setdefault(f"request error: {str(e)[:60]}", []).append(short)
@@ -288,8 +308,8 @@ def snapshot_dcf_signals(limit: int = None, market: str = None,
                       f"({recorded} recorded, {skipped} not applicable, "
                       f"{failed} failed)")
 
-    print(f"\n✅ DCF snapshot: {recorded} recorded, {skipped} not recorded, "
-          f"{failed} failed.")
+    print(f"\n✅ DCF snapshot: {recorded} recorded ({recorded - not_rated} rated, "
+          f"{not_rated} Not Rated), {skipped} not recorded, {failed} failed.")
     for why, names in sorted(reasons.items(), key=lambda kv: -len(kv[1])):
         print(f"   {len(names):>3} × {why}")
         print(f"         {', '.join(names[:12])}{' …' if len(names) > 12 else ''}")
@@ -403,7 +423,8 @@ def score_journal(min_age_days: int = 30, source: str = None):
     # Extreme DCF upsides get their own row. Averaged in with ordinary Strong
     # Buys, the question "are +150% DCFs right or broken?" could never be
     # answered — which is the whole reason they are being kept.
-    extreme = (sdf["source"] == "dcf") & (sdf["upside"] > 100)
+    extreme = ((sdf["source"] == "dcf") & (sdf["upside"] > 100)
+               & sdf["signal"].isin(["Buy", "Strong Buy"]))
     sdf.loc[extreme, "signal"] = "Strong Buy >100%"
     sdf["signal_date"] = pd.to_datetime(sdf["signal_date"])
 
