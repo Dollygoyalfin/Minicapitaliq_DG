@@ -1716,7 +1716,7 @@ def get_convergence(
 # ─────────────────────────────────────────────────────────────────────────────
 
 # Requires: from fmp_data_layer import get_company_data   (add this import to main.py)
-DCF_BUILD = "2026-12-25a (terminal growth defaults to the rates table: India 5%, US 3%; working-capital check by industry; all three tabs take the DCF tab's inputs; one DCF engine for /dcf, /convergence and /reverse-dcf; sanity checks; missing years annualised; levered industry beta for financial firms; line-by-line working capital; maintenance + growth capex; industry beta on detailed industry, no floor on industry betas; synthetic cost of debt; no assumed debt; no MI cap; data-error gate)"
+DCF_BUILD = "2026-12-26a (broker forecast for Years 1-2 from forecasts.csv; cost of equity vs cost of debt and WACC-growth spread checks; terminal-value check against the steady-state share; terminal growth defaults to the rates table: India 5%, US 3%; working-capital check by industry; all three tabs take the DCF tab's inputs; one DCF engine for /dcf, /convergence and /reverse-dcf; sanity checks; missing years annualised; levered industry beta for financial firms; line-by-line working capital; maintenance + growth capex; industry beta on detailed industry, no floor on industry betas; synthetic cost of debt; no assumed debt; no MI cap; data-error gate)"
 
  
 def _json_safe(fn):
@@ -1870,6 +1870,46 @@ WC_LONG_CYCLE_INDUSTRIES = {
 }
 
 
+# ── Broker forecasts (forecasts.csv next to main.py) ────────────────────────
+# Rows of type "estimate" give FY revenue in Rs crore on a stated basis. The
+# DCF uses them for Years 1 and 2 when the basis matches the store's, then
+# fades growth to terminal as usual. Other row types are reference only.
+_FORECAST_CACHE = {"mtime": None, "rows": {}}
+
+
+def _load_forecasts():
+    import csv as _csv
+    path = os.environ.get("FORECASTS_CSV") or os.path.join(
+        os.path.dirname(os.path.abspath(__file__)), "forecasts.csv")
+    try:
+        mt = os.path.getmtime(path)
+    except OSError:
+        return {}
+    if _FORECAST_CACHE["mtime"] == mt:
+        return _FORECAST_CACHE["rows"]
+    rows = {}
+    try:
+        with open(path, newline="", encoding="utf-8-sig") as fh:
+            for r in _csv.DictReader(fh):
+                sym = (r.get("symbol") or "").strip().upper()
+                try:
+                    fy = int(str(r.get("fiscal_year") or "").strip())
+                except ValueError:
+                    continue
+                rows.setdefault(sym, []).append({
+                    "fy": fy, "type": (r.get("type") or "estimate").strip().lower(),
+                    "revenue_cr": float(r["revenue_cr"]) if (r.get("revenue_cr") or "").strip() else None,
+                    "eps": float(r["eps"]) if (r.get("eps") or "").strip() else None,
+                    "basis": (r.get("basis") or "").strip().lower(),
+                    "source": (r.get("source") or "").strip(),
+                    "report_date": (r.get("report_date") or "").strip(),
+                    "note": (r.get("note") or "").strip()})
+    except Exception:
+        return {}
+    _FORECAST_CACHE.update(mtime=mt, rows=rows)
+    return rows
+
+
 DCF_METHOD = {
     "name": "FCFF DCF (discounted free cash flow to the firm)",
     "stages": ("explicit years: revenue growth fades from the observed rate to terminal "
@@ -1932,6 +1972,7 @@ def get_dcf(
     # price implies, on this same engine.
     start_growth: Optional[float] = Query(None, description="Year 1 revenue growth (decimal); default: observed median"),
     wacc_override: Optional[float] = Query(None, description="Use this WACC instead of the computed one"),
+    growth_source: str = Query("auto", description="auto: broker forecast for Years 1-2 when available; history: always the company's own history"),
 ):
     """
     Cash-based FCFF DCF Valuation.
@@ -2939,6 +2980,78 @@ def get_dcf(
                                * (i / projection_years), 4)
                           for i in range(projection_years)]
 
+        # ── Broker forecast for Years 1 and 2 (decided with Yllod, 25 Dec) ───
+        # Used only when: growth_source is auto, no start_growth was given
+        # (Reverse DCF solves for growth itself), the estimates are on the
+        # same basis as the store, and they cover the years right after the
+        # latest actual year. Years 3+ fade from the Year 2 growth to
+        # terminal growth.
+        _fc_info = {"used": False, "source": "history"}
+        try:
+            _base_fy = int(str(year_labels[0])[:4])
+        except (TypeError, ValueError):
+            _base_fy = None
+        _fc_rows = (_load_forecasts().get(raw_ticker.upper().replace(".NS", "")) or []) \
+            if growth_source == "auto" else []
+        _store_basis = ((info.get("_filing_basis") or {}).get(str(year_labels[0])) or "").lower()
+        if _fc_rows and start_growth is None and _base_fy is not None and projection_years >= 2:
+            _est = {r["fy"]: r for r in _fc_rows
+                    if r["type"] == "estimate" and r["revenue_cr"]}
+            _bases = {r["basis"] for r in _est.values()}
+            _y1r, _y2r = _est.get(_base_fy + 1), _est.get(_base_fy + 2)
+            if not _store_basis:
+                _fc_info["why_not_used"] = "the store does not record this company's reporting basis"
+            elif _y1r is None:
+                _fc_info["why_not_used"] = (f"no estimate for FY{_base_fy + 1} (the year after the "
+                                            f"latest actual, FY{_base_fy})")
+            elif _y1r["basis"] != _store_basis:
+                _fc_info["why_not_used"] = (f"forecast basis {_y1r['basis']} does not match the "
+                                            f"store's {_store_basis}")
+            else:
+                _r1 = _y1r["revenue_cr"] * 1e7
+                _g1 = _r1 / base_rev - 1 if base_rev else None
+                _two = _y2r is not None and _y2r["basis"] == _store_basis
+                _g2 = (_y2r["revenue_cr"] * 1e7 / _r1 - 1) if _two else None
+                if _g1 is not None:
+                    _rev_path, _gp = [_r1], [_g1]
+                    _g_from, _k0 = _g1, 1
+                    if _two:
+                        _rev_path.append(_y2r["revenue_cr"] * 1e7)
+                        _gp.append(_g2)
+                        _g_from, _k0 = _g2, 2
+                    _rem = projection_years - _k0
+                    _v = _rev_path[-1]
+                    for _j in range(1, _rem + 1):
+                        _g = _g_from + (terminal_growth_rate - _g_from) * (_j / (_rem + 1))
+                        _v *= (1 + _g)
+                        _rev_path.append(_v)
+                        _gp.append(_g)
+                    proj_rev_list = _rev_path[:projection_years]
+                    growth_path = [round(x, 4) for x in _gp[:projection_years]]
+                    _fc_info = {"used": True, "source": "broker forecast",
+                                "years": [f"FY{_base_fy + 1}"] + ([f"FY{_base_fy + 2}"] if _two else []),
+                                "broker": _y1r["source"], "report_date": _y1r["report_date"],
+                                "basis": _y1r["basis"],
+                                "revenue_cr": [_y1r["revenue_cr"]] + ([_y2r["revenue_cr"]] if _two else []),
+                                "implied_growth": [round(_g1, 4)] + ([round(_g2, 4)] if _two else []),
+                                "history_growth": round(raw_revenue_growth, 4),
+                                "note": _y1r["note"] or None}
+                    _act = next((r for r in _fc_rows if r["type"] == "actual"
+                                 and r["fy"] == _base_fy and r["basis"] == _store_basis
+                                 and r["revenue_cr"]), None)
+                    if _act and base_rev:
+                        _gap = _act["revenue_cr"] * 1e7 / base_rev - 1
+                        _fc_info["broker_base_vs_filing"] = round(_gap, 4)
+                        if abs(_gap) > 0.05:
+                            _dq_warnings.append(
+                                f"The broker's FY{_base_fy} revenue differs from the filing by "
+                                f"{_gap:+.1%}; its forecast may be on a different scope.")
+                    if _y1r["source"].lower().startswith("derived"):
+                        _dq_warnings.append(
+                            f"Year 1-2 revenue is derived, not a broker figure: {_y1r['note']}. "
+                            f"The operating margin is held at FY{_base_fy}'s, which may not "
+                            f"reflect the new business mix.")
+
         # ── Operating margin: forecast the MARGIN, derive the cost line ──────
         # Historical margins, newest first
         hist_margins = []
@@ -3472,17 +3585,70 @@ def get_dcf(
         #      (the ratio explodes on a tiny denominator) or when Year 0
         #      working capital is negative (growth releases cash there).
         #      (Decided with Yllod, 23 Dec 2026.)
+        # Decided with Yllod, 26 Dec 2026, after the 25 Dec snapshot: the old
+        # "WACC >= risk-free + 3" rejected genuinely low-beta companies (any
+        # US beta under 0.67), and the fixed 85% terminal-value cap failed
+        # steady Indian companies on arithmetic alone (5% growth, 5 years).
         _sanity = []
-        _thr_w = risk_free_rate + 0.03
-        _sanity.append({"check": "WACC at least risk-free rate + 3 points",
-                        "value": round(wacc, 4), "threshold": round(_thr_w, 4),
-                        "passed": wacc >= _thr_w})
+        # 1a. Equity must cost more than the company's own debt
+        _thr_ke = cost_of_debt + 0.015
+        _sanity.append({"check": "cost of equity at least pre-tax cost of debt + 1.5 points",
+                        "value": round(cost_of_equity, 4), "threshold": round(_thr_ke, 4),
+                        "passed": cost_of_equity >= _thr_ke,
+                        "limit_basis": f"pre-tax cost of debt {cost_of_debt:.2%}"})
+        # 1b. WACC must stay clear of terminal growth
+        _spread = wacc - terminal_growth_rate
+        _sanity.append({"check": "WACC at least terminal growth + 3 points",
+                        "value": round(_spread, 4), "threshold": 0.03,
+                        "passed": _spread >= 0.03,
+                        "limit_basis": f"WACC {wacc:.2%} - terminal growth {terminal_growth_rate:.2%}"})
+        # 2. Terminal value share against a steady company with the same WACC
         _tv_share = (pv_terminal_value / enterprise_value
                      if enterprise_value and enterprise_value > 0 else None)
-        _sanity.append({"check": "terminal value at most 85% of enterprise value",
+        _steady = ((1 + terminal_growth_rate) / (1 + wacc)) ** projection_years
+        _tv_limit = min(_steady + 0.10, 1.0)
+        _nopat_sum = sum(r["nop_after_tax"] for r in projection_table)
+        _reinv_sum = sum((-r["capex"]) - r["depreciation_addback"] - r["delta_nwc"]
+                         for r in projection_table)
+        _reinv_rate = (_reinv_sum / _nopat_sum) if _nopat_sum and _nopat_sum > 0 else None
+        _capex_heavy = _reinv_rate is not None and _reinv_rate > 0.5
+        _last = projection_table[-1] if projection_table else {}
+        _ic_T = (_last.get("bs_net_ppe") or 0) + (_last.get("bs_wc") or 0)
+        _roic_T = (term_nop_at / _ic_T) if _ic_T > 0 else None
+        _hist_roic = sorted(r["nop_after_tax"] / ((r.get("bs_net_ppe") or 0) + r["bs_wc"])
+                            for r in historical_table
+                            if r.get("bs_wc") is not None and r.get("bs_net_ppe") is not None
+                            and r.get("nop_after_tax") is not None
+                            and (r["bs_net_ppe"] + r["bs_wc"]) > 0)
+        _roic_med = (_hist_roic[len(_hist_roic) // 2] if len(_hist_roic) % 2
+                     else (_hist_roic[len(_hist_roic) // 2 - 1] + _hist_roic[len(_hist_roic) // 2]) / 2) \
+            if len(_hist_roic) >= 2 else None
+        _tv_pass = (_tv_share <= _tv_limit) if _tv_share is not None else None
+        _tv_note = None
+        if _tv_pass is False and _capex_heavy:
+            if _roic_T is not None and _roic_med is not None and _roic_T <= _roic_med:
+                _tv_pass = True
+                _tv_note = (f"above the limit, but passed as capex-heavy: reinvestment is "
+                            f"{_reinv_rate:.0%} of after-tax operating profit in the explicit "
+                            f"years, and terminal ROIC {_roic_T:.1%} is no higher than the "
+                            f"company's historical median {_roic_med:.1%}")
+            else:
+                _tv_note = (f"capex-heavy (reinvestment {_reinv_rate:.0%} of after-tax operating "
+                            f"profit), but terminal ROIC "
+                            f"{'n/a' if _roic_T is None else f'{_roic_T:.1%}'} is above the "
+                            f"historical median "
+                            f"{'n/a' if _roic_med is None else f'{_roic_med:.1%}'}")
+        _sanity.append({"check": "terminal value share at most the steady-state share + 10 points",
                         "value": round(_tv_share, 4) if _tv_share is not None else None,
-                        "threshold": 0.85,
-                        "passed": (_tv_share <= 0.85) if _tv_share is not None else None})
+                        "threshold": round(_tv_limit, 4),
+                        "passed": _tv_pass,
+                        "limit_basis": (f"steady-state share ((1+g)/(1+WACC))^{projection_years} = "
+                                        f"{_steady:.1%}, + 10 points"),
+                        "detail": _tv_note,
+                        "capex_heavy": _capex_heavy,
+                        "reinvestment_rate": round(_reinv_rate, 4) if _reinv_rate is not None else None,
+                        "terminal_roic": round(_roic_T, 4) if _roic_T is not None else None,
+                        "historical_median_roic": round(_roic_med, 4) if _roic_med is not None else None})
         _y1 = projection_table[0] if projection_table else None
         _drev1 = (_y1["revenue"] - base_rev) if _y1 else None
         _dwc1 = (-_y1["delta_nwc"]) if _y1 else None
@@ -3559,6 +3725,7 @@ def get_dcf(
             "data_source":   data_source,
             "valuation_method": DCF_METHOD,
             "sanity_checks": _sanity,
+            "growth_source": _fc_info,
             "growth_history": {
                 "fiscal_years_used": year_labels,
                 "missing_years": _missing_years,
