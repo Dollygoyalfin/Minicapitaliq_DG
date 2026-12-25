@@ -19,7 +19,7 @@ Requirements: httpx, pdfplumber (fallback only)
 Env: GROQ_API_KEY (fallback only)
 """
 
-INDIA_PIPELINE_BUILD = "2026-12-23b (year-end month confirmed from the filing; earlier filing used when the latest is missing or empty; parts check only when every part is reported; NSE quote 403 stops after first; integrated filing FY2025+, exact XBRL tags, line-by-line balance sheet, one reporting basis, detailed industry)"
+INDIA_PIPELINE_BUILD = "2026-12-26a (known year-end changes: ACC and Ambuja from FY2024; no Yahoo fill for a year left out as a short period; year-end month confirmed from the filing; earlier filing used when the latest is missing or empty; parts check only when every part is reported; NSE quote 403 stops after first; integrated filing FY2025+, exact XBRL tags, line-by-line balance sheet, one reporting basis, detailed industry)"
 
 import os
 import io
@@ -1098,6 +1098,18 @@ def balance_sheet_checks(y: dict) -> str:
     return "; ".join(msgs)
 
 
+# Companies whose year end changed inside the OLD results feed, where the
+# filings carry quarter dates and the changeover period cannot be detected.
+# Years before the first full year on the current year end are left out.
+# Decided with Yllod, 25 Dec 2026: Ambuja Cements and ACC reported
+# Jan 2022 - Mar 2023 as one 15-month "FY2023" after moving from a December
+# to a March year end; use FY2024 onward.
+KNOWN_YEAR_END_CHANGES = {
+    "AMBUJACEM": 2024,
+    "ACC":       2024,
+}
+
+
 def ingest_india_own(ticker: str) -> bool:
     from data_store import upsert_company, upsert_statements
     import pandas as pd
@@ -1107,6 +1119,12 @@ def ingest_india_own(ticker: str) -> bool:
 
     # ── 1) Filings from both NSE feeds, one reporting basis ─────────────────
     all_filings = fetch_all_annual_filings(symbol)
+    first_fy = KNOWN_YEAR_END_CHANGES.get(symbol)
+    if first_fy:
+        _dropped = sorted((y for y in all_filings if y < first_fy), reverse=True)
+        all_filings = {y: v for y, v in all_filings.items() if y >= first_fy}
+        if _dropped:
+            print(f"  year end changed: FY{first_fy} onward only; left out FY{_dropped}")
     years = sorted(all_filings.keys(), reverse=True)[:6]
     basis, basis_note = choose_basis(all_filings, years)
     if not years:
@@ -1115,6 +1133,7 @@ def ingest_india_own(ticker: str) -> bool:
         print(f"  basis: {basis}" + (f" ({basis_note})" if basis_note else ""))
 
     yearly: dict = {}
+    short_years = set()       # years whose filing is not a full year
     for fy in years:
         rec = all_filings[fy][basis]
         if rec is None:
@@ -1147,6 +1166,8 @@ def ingest_india_own(ticker: str) -> bool:
                 if _nse_cache_read(cand["xbrl"], immutable=True) is None:
                     time.sleep(1.0)
         if fy not in yearly:
+            if any("not a full year" in t for t in tried):
+                short_years.add(fy)
             print(f"  ⚠ FY{fy}: no usable filing ({'; '.join(tried)})")
 
     # ── 2) yfinance: only for years no NSE filing covers, or to fill a
@@ -1159,9 +1180,15 @@ def ingest_india_own(ticker: str) -> bool:
     if yf_allowed and (needs_years or needs_bs):
         try:
             yfy = _yfinance_years(store_ticker)
-            added, filled = [], []
+            added, filled, refused = [], [], []
             for fy in sorted(yfy, reverse=True):
                 d = yfy[fy]
+                if fy in short_years or (first_fy and fy < first_fy):
+                    # The filing showed this year is a changeover period (or
+                    # it is before a known year-end change): Yahoo's figure
+                    # for it would not be a comparable 12-month year.
+                    refused.append(fy)
+                    continue
                 if fy not in yearly:
                     if len(yearly) < 6 and d.get("revenue"):
                         d["_source"] = "yfinance"
@@ -1176,6 +1203,9 @@ def ingest_india_own(ticker: str) -> bool:
                     filled.append(fy)
             if added:
                 print(f"  yfinance: added FY{sorted(added, reverse=True)}")
+            if refused:
+                print(f"  yfinance: not used for FY{sorted(refused, reverse=True)} "
+                      f"(short or pre-change year)")
             if filled:
                 print(f"  yfinance: balance sheet filled for FY{sorted(filled, reverse=True)}")
         except Exception as e:
