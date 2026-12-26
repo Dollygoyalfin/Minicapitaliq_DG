@@ -1716,7 +1716,7 @@ def get_convergence(
 # ─────────────────────────────────────────────────────────────────────────────
 
 # Requires: from fmp_data_layer import get_company_data   (add this import to main.py)
-DCF_BUILD = "2026-12-26a (broker forecast for Years 1-2 from forecasts.csv; cost of equity vs cost of debt and WACC-growth spread checks; terminal-value check against the steady-state share; terminal growth defaults to the rates table: India 5%, US 3%; working-capital check by industry; all three tabs take the DCF tab's inputs; one DCF engine for /dcf, /convergence and /reverse-dcf; sanity checks; missing years annualised; levered industry beta for financial firms; line-by-line working capital; maintenance + growth capex; industry beta on detailed industry, no floor on industry betas; synthetic cost of debt; no assumed debt; no MI cap; data-error gate)"
+DCF_BUILD = "2026-12-26b (capex on producing assets: CWIP commissioned over 2 years, asset turnover fades to the historical median; terminal reinvestment = g / return on new capital, = WACC unless the ROIC moat test passes (then a 10-year fade to WACC); terminal sensitivity grid; broker forecast for Years 1-2 from forecasts.csv; cost of equity vs cost of debt and WACC-growth spread checks; terminal-value check against the steady-state share; terminal growth defaults to the rates table: India 5%, US 3%; working-capital check by industry; all three tabs take the DCF tab's inputs; one DCF engine for /dcf, /convergence and /reverse-dcf; sanity checks; missing years annualised; levered industry beta for financial firms; line-by-line working capital; maintenance + growth capex; industry beta on detailed industry, no floor on industry betas; synthetic cost of debt; no assumed debt; no MI cap; data-error gate)"
 
  
 def _json_safe(fn):
@@ -2366,6 +2366,7 @@ def get_dcf(
         # Prior-year balance sheet for each year (None when not available)
         wc_prior_series  = []
         ppe_prior_series = []
+        ppe_prior_prod_series = []
         prior_year_labels = []
         cashlike_series  = []   # other bank balances + current investments
         cwip_series      = []
@@ -2477,9 +2478,12 @@ def get_dcf(
                     ppe_prior += _bv(cwip_row, pcol)
                 if safe_float(balance_df, net_ppe_row, bcol) is None:
                     ppe_prior = None
+                # Producing assets only: accounting does not depreciate CWIP
+                ppe_prior_prod = (ppe_prior - _bv(cwip_row, pcol)) if ppe_prior is not None else None
                 prior_lbl = str(_col_year(balance_df.columns[pcol]) or "")
             else:
                 wc_prior = ppe_prior = nct_prior = None
+                ppe_prior_prod = None
                 p_lines, p_extra = (False, False, False), (0.0, 0.0, 0.0)
                 prior_lbl = None
             depr    = abs(safe_float(income_df,   depr_row_inc, col) or
@@ -2504,6 +2508,7 @@ def get_dcf(
             depr_series.append(depr)
             wc_prior_series.append(wc_prior)
             ppe_prior_series.append(ppe_prior)
+            ppe_prior_prod_series.append(ppe_prior_prod)
             prior_year_labels.append(prior_lbl)
             cashlike_series.append(cashlike)
             cwip_series.append(cwip)
@@ -2684,6 +2689,18 @@ def get_dcf(
                     _dr.append(_r)
         _dr.sort()
         _depr_rate_on_ppe = _dr[len(_dr) // 2] if _dr else None
+        # Same rate measured on PRODUCING assets (net PP&E without CWIP), the
+        # base the projection depreciates (decided 26 Dec 2026). Identical to
+        # the rate above for a company with no CWIP.
+        _drp = []
+        for _i in range(len(depr_series)):
+            _d, _p = depr_series[_i], ppe_prior_prod_series[_i]
+            if _d and _p and _p > 0:
+                _r = _d / _p
+                if 0.005 <= _r <= 0.60:
+                    _drp.append(_r)
+        _drp.sort()
+        _depr_rate_prod = _drp[len(_drp) // 2] if _drp else None
 
         depr_basis = "reported"
         depr_rate_used = None
@@ -3279,6 +3296,46 @@ def get_dcf(
             growth = (rev_t - rev_prev) / _turnover0 if _turnover0 else 0.0
             return depr_t, growth
 
+        # ── Capex on PRODUCING assets (decided with Yllod, 26 Dec 2026) ─────
+        # A. CWIP is spent money on plant not yet producing. It is moved into
+        #    producing assets in equal parts over Years 1 and 2 (filings give
+        #    no commissioning dates), and new growth capex is charged only for
+        #    revenue that needs more producing assets than exist plus the CWIP
+        #    being commissioned: spare capacity is used first. (CWIP is cost
+        #    to date, not the full project cost.)
+        # B. Asset turnover (revenue / producing assets) fades from Year 0 to
+        #    the company's own historical median over the explicit years, so a
+        #    build-out or acquisition year does not set capital intensity for
+        #    ever. Depreciation is charged on producing assets.
+        # With no CWIP and turnover equal to its history, capex is exactly the
+        # old maintenance + change in revenue / Year 0 turnover.
+        _cwip0 = (cwip_series[0] or 0.0) if cwip_series else 0.0
+        _P0 = (base_net_ppe or 0.0) - _cwip0
+        _use_prod = bool(base_rev and base_rev > 0 and _P0 > 0)
+        _T0p = _Th = None
+        _turn_path, _commission, _prod_list = [], [], []
+        _cwip_rem = _cwip0
+        _turn_hist = []
+        if _use_prod:
+            _T0p = base_rev / _P0
+            for _i in range(min(len(net_ppe_series), len(revenue_series), len(cwip_series))):
+                _p = (net_ppe_series[_i] or 0.0) - (cwip_series[_i] or 0.0)
+                _r = revenue_series[_i]
+                if _p > 0 and _r and _r > 0 and 0.1 <= _r / _p <= 100:
+                    _turn_hist.append(_r / _p)
+            _th = sorted(_turn_hist)
+            if len(_th) >= 2:
+                _m = len(_th) // 2
+                _Th = _th[_m] if len(_th) % 2 else (_th[_m - 1] + _th[_m]) / 2
+            else:
+                _Th = _T0p
+            _n = projection_years
+            _turn_path = [_T0p + (_Th - _T0p) * (k + 1) / _n for k in range(_n)]
+            if _cwip0 > 0:
+                _commission = ([_cwip0 / 2, _cwip0 / 2] + [0.0] * (_n - 2)) if _n >= 2 else [_cwip0]
+            else:
+                _commission = [0.0] * _n
+
         # ── Net current tax: payable minus receivable, a separate FCFF line ──
         # Held at the Year 0 ratio to operating tax, so it grows with tax.
         _nct0 = ctl_series[0] - cta_series[0]
@@ -3305,7 +3362,10 @@ def get_dcf(
             # Projecting it with its own independent growth rate let it drift
             # away from the PP&E it is supposed to be depreciating.
             _begin_ppe = proj_net_ppe_list[idx - 1] if idx > 0 else base_net_ppe
-            if _depr_rate_on_ppe and _begin_ppe:
+            _begin_prod = (_prod_list[idx - 1] if idx > 0 else _P0) if _use_prod else None
+            if _use_prod and _depr_rate_prod and _begin_prod and _begin_prod > 0:
+                proj_depr = _depr_rate_prod * _begin_prod
+            elif _depr_rate_on_ppe and _begin_ppe:
                 proj_depr = _depr_rate_on_ppe * _begin_ppe
             else:
                 proj_depr = proj_depr_list[idx]
@@ -3340,11 +3400,32 @@ def get_dcf(
             # not a comfortable number.
             prior_net_ppe = proj_net_ppe_list[idx - 1] if idx > 0 else base_net_ppe
             prior_rev     = proj_rev_list[idx - 1] if idx > 0 else base_rev
-            _cx_maint, _cx_growth = _capex_parts(proj_rev, prior_rev, proj_depr)
-            # Capex cannot be negative: a shrinking business spends less than
-            # depreciation and its asset base runs down.
-            proj_capex   = max(_cx_maint + _cx_growth, 0.0)
-            proj_net_ppe = prior_net_ppe + proj_capex - proj_depr
+            _C_t = _T_t = _target_t = None
+            if _use_prod:
+                _C_t = _commission[idx]
+                _T_t = _turn_path[idx]
+                _P_prev = _prod_list[idx - 1] if idx > 0 else _P0
+                if capex_method == "pct_revenue":
+                    _cx_maint, _cx_growth = _capex_parts(proj_rev, prior_rev, proj_depr)
+                else:
+                    _target_t = proj_rev / _T_t
+                    # Growth capex only for producing assets the revenue needs
+                    # beyond today's plus the CWIP commissioned this year. When
+                    # revenue FALLS the asset base still runs down as before.
+                    _need = _target_t - _P_prev - _C_t
+                    _floor = min(0.0, (proj_rev - prior_rev) / _T_t)
+                    _cx_maint, _cx_growth = proj_depr, max(_need, _floor)
+                proj_capex = max(_cx_maint + _cx_growth, 0.0)
+                _P_t = _P_prev + _C_t + proj_capex - proj_depr
+                _prod_list.append(_P_t)
+                _cwip_rem = max(_cwip_rem - _C_t, 0.0)
+                proj_net_ppe = _P_t + _cwip_rem
+            else:
+                _cx_maint, _cx_growth = _capex_parts(proj_rev, prior_rev, proj_depr)
+                # Capex cannot be negative: a shrinking business spends less than
+                # depreciation and its asset base runs down.
+                proj_capex   = max(_cx_maint + _cx_growth, 0.0)
+                proj_net_ppe = prior_net_ppe + proj_capex - proj_depr
             proj_net_ppe_list[idx] = proj_net_ppe
 
             proj_nop    = proj_rev - proj_opex
@@ -3392,6 +3473,15 @@ def get_dcf(
                 "bs_wc":              round(proj_wc,           2),
             })
 
+            if _use_prod:
+                projection_table[-1].update({
+                    "bs_cwip": round(_cwip_rem, 2),
+                    "bs_producing_assets": round(_prod_list[-1], 2),
+                    "cwip_commissioned": round(_C_t, 2),
+                    "asset_turnover_used": round(_T_t, 4),
+                    "producing_assets_needed": (round(_target_t, 2)
+                                                if _target_t is not None else None),
+                })
             pv_fcffs.append(round(pv, 2))
 
         total_pv_fcff = sum(pv_fcffs)
@@ -3417,18 +3507,59 @@ def get_dcf(
         # every projected year. It used to be a rolling average of a
         # separately compounded depreciation series.
         _term_open_ppe = proj_net_ppe_list[-1]
-        if _depr_rate_on_ppe and _term_open_ppe:
+        _term_open_prod = (_prod_list[-1] if (_use_prod and _prod_list) else None)
+        if _use_prod and _depr_rate_prod and _term_open_prod and _term_open_prod > 0:
+            term_depr = _depr_rate_prod * _term_open_prod
+        elif _depr_rate_on_ppe and _term_open_ppe:
             term_depr = _depr_rate_on_ppe * _term_open_ppe
         else:
             term_depr = (proj_depr_used[-1] if proj_depr_used else 0.0) * (1 + terminal_growth_rate)
-        # Terminal capex = depreciation + terminal growth x opening fixed
-        # assets, so the asset base grows exactly with the business for ever.
-        term_capex   = term_depr + terminal_growth_rate * _term_open_ppe
-        term_net_ppe = _term_open_ppe + term_capex - term_depr
 
         term_nop    = term_rev - term_opex
         term_nop_at = term_nop * (1 - avg_tax_rate)
         _term_d_nct = _nct_ratio * term_nop * avg_tax_rate - _prev_nct
+
+        # ── Terminal reinvestment = g / return on new capital (26 Dec 2026) ──
+        # Replaces "depreciation + g x opening fixed assets", which carried a
+        # build-out year's capital intensity into perpetuity.
+        # Return on NEW capital = WACC (growth adds no value) unless the ROIC
+        # moat test passes: ROIC above WACC in every historical year (at least
+        # 3 years) and a median at least WACC + 5 points. Then it fades
+        # linearly from the historical median to WACC over 10 years, after
+        # which the perpetuity runs at ROIC = WACC (value = NOPAT / WACC).
+        # ROIC = NOPAT / (fixed assets incl. CWIP + working capital); brands
+        # and goodwill are not in it.
+        _MOAT_FADE_YEARS = 10
+        _roic_rows = []
+        for _r in historical_table:
+            _nop_h, _ppe_h, _wc_h = (_r.get("nop_after_tax"), _r.get("bs_net_ppe"), _r.get("bs_wc"))
+            if _nop_h is None or _ppe_h is None or _wc_h is None:
+                continue
+            _ic_h = _ppe_h + _wc_h
+            _roic_rows.append({"year": _r.get("year"),
+                               "roic": (_nop_h / _ic_h) if _ic_h > 0 else None,
+                               "nopat": _nop_h, "invested_capital": _ic_h,
+                               "above_wacc": (_nop_h / _ic_h > wacc) if _ic_h > 0 else (_nop_h > 0)})
+        _rv = sorted(x["roic"] for x in _roic_rows if x["roic"] is not None)
+        if _rv:
+            _m = len(_rv) // 2
+            _roic_hist_med = _rv[_m] if len(_rv) % 2 else (_rv[_m - 1] + _rv[_m]) / 2
+        else:
+            _roic_hist_med = None
+        _moat = (len(_roic_rows) >= 3 and all(x["above_wacc"] for x in _roic_rows)
+                 and _roic_hist_med is not None and _roic_hist_med >= wacc + 0.05)
+
+        def _ronic_k(k):
+            """Return on new capital in post-forecast year k (1 = terminal year)."""
+            if not _moat:
+                return wacc
+            return _roic_hist_med + (wacc - _roic_hist_med) * min(k, _MOAT_FADE_YEARS) / _MOAT_FADE_YEARS
+
+        _ronic_1 = _ronic_k(1)
+        term_reinvestment = (terminal_growth_rate / _ronic_1) * max(term_nop_at, 0.0)
+        # Net reinvestment = (capex - depreciation) + change in working capital
+        term_capex   = max(term_depr + term_reinvestment - term_delta_nwc, 0.0)
+        term_net_ppe = _term_open_ppe + term_capex - term_depr
         # Non-cash depreciation added back; change in net current tax added
         term_fcff   = term_nop_at + term_depr - term_delta_nwc - term_capex + _term_d_nct
 
@@ -3463,8 +3594,28 @@ def get_dcf(
         # Gordon growth is only valid for positive terminal cash flow —
         # a negative TV would dominate EV with economically meaningless numbers
         reliability_warning = None
+        _fade_path = []
         if term_fcff > 0:
-            terminal_value    = term_fcff / (wacc - terminal_growth_rate)
+            if _moat:
+                _g = terminal_growth_rate
+                terminal_value = 0.0
+                for _k in range(1, _MOAT_FADE_YEARS + 1):
+                    if _k == 1:
+                        _f = term_fcff
+                    else:
+                        _nop_k = term_nop_at * (1 + _g) ** (_k - 1)
+                        _f = (_nop_k * (1 - _g / _ronic_k(_k))
+                              + _term_d_nct * (1 + _g) ** (_k - 1))
+                    _fade_path.append({"year": projection_years + _k,
+                                       "return_on_new_capital": round(_ronic_k(_k), 4),
+                                       "fcff": round(_f, 2)})
+                    terminal_value += _f / ((1 + wacc) ** _k)
+                _nop_after = term_nop_at * (1 + _g) ** _MOAT_FADE_YEARS
+                _f_after = (_nop_after * (1 - _g / wacc)
+                            + _term_d_nct * (1 + _g) ** _MOAT_FADE_YEARS)
+                terminal_value += (_f_after / (wacc - _g)) / ((1 + wacc) ** _MOAT_FADE_YEARS)
+            else:
+                terminal_value    = term_fcff / (wacc - terminal_growth_rate)
             pv_terminal_value = terminal_value / ((1 + wacc) ** projection_years)
         else:
             terminal_value    = 0.0
@@ -3543,6 +3694,36 @@ def get_dcf(
 
         # ── Intrinsic Value ───────────────────────────────────────────────────
         intrinsic_value_per_share = equity_value_dcf / shares_outstanding
+
+        # ── Terminal sensitivity: terminal growth x return on new capital ────
+        # Explicit years held as computed; each cell re-solves the terminal
+        # value with one stage (no fade): FCFF = NOPAT x (1 - g / RONIC).
+        _bridge_net = equity_value_dcf - enterprise_value
+        _g0 = terminal_growth_rate
+        _cols = [("WACC", wacc), ("WACC + 2.5 pts", wacc + 0.025),
+                 ("WACC + 5 pts", wacc + 0.05), ("WACC + 10 pts", wacc + 0.10)]
+        _grid_rows = []
+        for _dg in (-0.01, -0.005, 0.0, 0.005, 0.01):
+            _gg = _g0 + _dg
+            _cells = {}
+            for _lbl, _ron in _cols:
+                if _gg >= wacc - 0.01 or _ron <= 0:
+                    _cells[_lbl] = None
+                    continue
+                _nop_g = term_nop_at * (1 + _gg) / (1 + _g0)
+                _dn_g = _term_d_nct * (1 + _gg) / (1 + _g0)
+                _f_g = _nop_g * (1 - _gg / _ron) + _dn_g
+                _tv_g = _f_g / (wacc - _gg) if _f_g > 0 else 0.0
+                _ev_g = total_pv_fcff + _tv_g / ((1 + wacc) ** projection_years)
+                _cells[_lbl] = round((_ev_g + _bridge_net) / shares_outstanding, 2)
+            _grid_rows.append({"terminal_growth": round(_gg, 4), "value_per_share": _cells})
+        terminal_sensitivity = {
+            "rows": _grid_rows,
+            "columns": [c[0] for c in _cols],
+            "note": ("value per share; explicit years held as computed; one-stage terminal "
+                     "value FCFF = NOPAT x (1 - g / return on new capital) / (WACC - g); "
+                     "blank where g is within 1 point of WACC"),
+        }
         intrinsic_value_with_mos  = intrinsic_value_per_share * (1 - margin_of_safety)
 
         upside_pct = None
@@ -3802,6 +3983,7 @@ def get_dcf(
             "equity_value_dcf":                     round(equity_value_dcf,          2),
             "intrinsic_value_per_share":             round(intrinsic_value_per_share, 2),
             "intrinsic_value_with_margin_of_safety": round(intrinsic_value_with_mos,  2),
+            "terminal_sensitivity":                  terminal_sensitivity,
             "margin_of_safety_used":                 margin_of_safety,
             "wacc_components": {
                 "cost_of_equity":    round(cost_of_equity, 4),
@@ -3876,6 +4058,26 @@ def get_dcf(
                              "a single cyclical window is not projected as a "
                              "permanent trend."),
                 },
+                "terminal_reinvestment": {
+                    "rule": ("return on new capital = WACC (growth adds no value) unless the ROIC "
+                             "moat test passes; then it fades from the historical median ROIC to "
+                             f"WACC over {_MOAT_FADE_YEARS} years, then ROIC = WACC for ever"),
+                    "moat_test": ("ROIC above WACC in every historical year (at least 3 years) "
+                                  "and median ROIC at least WACC + 5 points"),
+                    "moat": _moat,
+                    "historical_roic": [{"year": x["year"],
+                                         "roic": round(x["roic"], 4) if x["roic"] is not None else None,
+                                         "above_wacc": x["above_wacc"]} for x in _roic_rows],
+                    "historical_median_roic": (round(_roic_hist_med, 4)
+                                               if _roic_hist_med is not None else None),
+                    "wacc": round(wacc, 4),
+                    "return_on_new_capital_terminal_year": round(_ronic_1, 4),
+                    "reinvestment_rate_terminal_year": (round(terminal_growth_rate / _ronic_1, 4)
+                                                        if _ronic_1 else None),
+                    "fade_path": _fade_path,
+                    "roic_definition": ("after-tax operating profit / (fixed assets incl. CWIP + "
+                                        "working capital); brands and goodwill are not included"),
+                },
                 "terminal_growth": {
                     "used":    round(terminal_growth_rate, 4),
                     "capped_at_risk_free": terminal_growth_capped,
@@ -3885,10 +4087,26 @@ def get_dcf(
                 "capex": {
                     "method": capex_method,
                     "method_note": _capex_method_note,
-                    "maintenance": "depreciation (rate x opening fixed assets)",
-                    "growth": ("change in revenue / Year 0 asset turnover"
+                    "maintenance": ("depreciation (rate x opening producing assets; CWIP is not depreciated)"
+                                    if _use_prod else "depreciation (rate x opening fixed assets)"),
+                    "growth": (("producing assets needed (revenue / asset turnover) minus producing "
+                                "assets already there and CWIP commissioned that year; spare capacity "
+                                "is used first")
+                               if (capex_method == "maintenance_growth" and _use_prod)
+                               else "change in revenue / Year 0 asset turnover"
                                if capex_method == "maintenance_growth"
                                else "historical capex % of revenue minus depreciation"),
+                    "producing_assets_year0": round(_P0, 2) if _use_prod else None,
+                    "cwip_year0": round(_cwip0, 2),
+                    "cwip_commissioning": ("equal parts in Years 1 and 2 (filings give no dates; "
+                                           "CWIP is cost to date, not the full project cost)"
+                                           if _use_prod and _cwip0 > 0 else None),
+                    "asset_turnover_producing_year0": round(_T0p, 3) if _T0p else None,
+                    "asset_turnover_historical_median": round(_Th, 3) if _Th else None,
+                    "asset_turnover_history": [round(x, 3) for x in _turn_hist],
+                    "asset_turnover_path": [round(x, 3) for x in _turn_path],
+                    "depreciation_rate_producing": (round(_depr_rate_prod, 4)
+                                                    if _depr_rate_prod else None),
                     "asset_turnover_year0": round(_turnover0, 3) if _turnover0 else None,
                     "fixed_asset_base": ("net PP&E + capital work in progress"
                                          if any(cwip_series) else "net PP&E (no CWIP line)"),
@@ -3897,7 +4115,9 @@ def get_dcf(
                     "cross_check": ("each projected year shows capex at the historical "
                                     "average % of revenue (capex_cross_check_pct_revenue) "
                                     "for comparison"),
-                    "terminal": "depreciation + terminal growth x opening fixed assets",
+                    "terminal": ("net reinvestment = terminal growth / return on new capital x "
+                                 "after-tax operating profit; capex = depreciation + that "
+                                 "reinvestment - change in working capital"),
                     "historical_capex_basis": capex_basis_series[:display_years],
                     "median_net_ppe_to_revenue": (round(asset_intensity, 3)
                                                   if asset_intensity else None),
