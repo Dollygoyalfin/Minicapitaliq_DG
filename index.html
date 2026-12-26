@@ -2306,6 +2306,20 @@
             ? `broker forecast (${d.growth_source.broker}, ${d.growth_source.report_date}) for ${d.growth_source.years.join(" and ")}: ${d.growth_source.implied_growth.map(g => (g * 100).toFixed(1) + "%").join(", ")}, then fading to terminal growth. The company's own history gives ${(d.growth_source.history_growth * 100).toFixed(1)}%.`
             : `the company's own history${d.growth_source.why_not_used ? ` (broker forecast not used: ${d.growth_source.why_not_used})` : ""}.`}
         </div>` : ""}
+        ${(() => {
+          const tr = (d.assumptions_applied || {}).terminal_reinvestment, ts = d.terminal_sensitivity, cx = (d.assumptions_applied || {}).capex || {};
+          if (!tr) return "";
+          const p = x => x == null ? "-" : (x * 100).toFixed(1) + "%";
+          const capexLine = cx.producing_assets_year0 != null
+            ? `<div><b>Capex:</b> asset turnover on producing assets ${cx.asset_turnover_producing_year0} in Year 0, fading to the historical median ${cx.asset_turnover_historical_median}${cx.cwip_year0 > 0 ? `; work in progress ${fmt(cx.cwip_year0)} commissioned in Years 1 and 2` : ""}. Growth capex only when revenue needs more producing assets than exist.</div>` : "";
+          const grid = ts && ts.rows ? `<table class="data-table" style="margin-top:6px;font-size:0.75rem"><thead><tr><th>Terminal growth (rows) vs return on new capital</th>${ts.columns.map(c => `<th>${c}</th>`).join("")}</tr></thead><tbody>${ts.rows.map(r => `<tr><td>${p(r.terminal_growth)}</td>${ts.columns.map(c => `<td>${r.value_per_share[c] == null ? "-" : fmt(r.value_per_share[c])}</td>`).join("")}</tr>`).join("")}</tbody></table><div style="font-size:0.7rem;color:var(--muted)">${ts.note}</div>` : "";
+          return `<div style="font-size:0.8rem;margin:0 0 10px;line-height:1.5">${capexLine}
+            <div><b>Terminal value:</b> ${tr.moat
+              ? `moat test passed (ROIC above WACC every year, median ${p(tr.historical_median_roic)}): return on new capital fades from ${p(tr.historical_median_roic)} to WACC ${p(tr.wacc)} over ${(tr.fade_path || []).length || 10} years, then ROIC = WACC.`
+              : `return on new capital = WACC ${p(tr.wacc)} (moat test not passed${tr.historical_median_roic != null ? `; historical median ROIC ${p(tr.historical_median_roic)}` : ""}), so growth adds no value after the forecast.`}
+              Terminal-year reinvestment ${p(tr.reinvestment_rate_terminal_year)} of after-tax operating profit.</div>
+            ${grid}</div>`;
+        })()}
         <div class="section-label">Data-Derived Growth Rates</div>
         <div class="metrics-grid">${grHtml}</div>
 
