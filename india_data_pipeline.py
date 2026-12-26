@@ -19,7 +19,7 @@ Requirements: httpx, pdfplumber (fallback only)
 Env: GROQ_API_KEY (fallback only)
 """
 
-INDIA_PIPELINE_BUILD = "2026-12-26a (known year-end changes: ACC and Ambuja from FY2024; no Yahoo fill for a year left out as a short period; year-end month confirmed from the filing; earlier filing used when the latest is missing or empty; parts check only when every part is reported; NSE quote 403 stops after first; integrated filing FY2025+, exact XBRL tags, line-by-line balance sheet, one reporting basis, detailed industry)"
+INDIA_PIPELINE_BUILD = "2026-12-26b (rejected years deleted from the store; UTF-8 output; known year-end changes: ACC and Ambuja from FY2024; no Yahoo fill for a year left out as a short period; year-end month confirmed from the filing; earlier filing used when the latest is missing or empty; parts check only when every part is reported; NSE quote 403 stops after first; integrated filing FY2025+, exact XBRL tags, line-by-line balance sheet, one reporting basis, detailed industry)"
 
 import os
 import io
@@ -29,6 +29,15 @@ import time
 import httpx
 import xml.etree.ElementTree as ET
 from datetime import datetime, date
+import sys
+
+# Windows consoles and redirected output default to cp1252, which cannot
+# print the status symbols used below; write UTF-8 instead (as signal_journal.py).
+for _stream in (sys.stdout, sys.stderr):
+    try:
+        _stream.reconfigure(encoding="utf-8", errors="replace")
+    except Exception:
+        pass
 
 # ── NSE session handling (unchanged — proven working) ──────────────────────────
 
@@ -1111,7 +1120,7 @@ KNOWN_YEAR_END_CHANGES = {
 
 
 def ingest_india_own(ticker: str) -> bool:
-    from data_store import upsert_company, upsert_statements
+    from data_store import upsert_company, upsert_statements, delete_statement_years
     import pandas as pd
 
     symbol = ticker.upper().replace(".NS", "")
@@ -1385,6 +1394,20 @@ def ingest_india_own(ticker: str) -> bool:
         src = "yfinance (no NSE XBRL yet)"
     upsert_company(info, store_ticker, "india", src)
     upsert_statements(store_ticker, income_df, balance_df, cashflow_df, meta=meta)
+    # Years this run deliberately rejected (short changeover years, years
+    # before a known year-end change) are removed from the store: upserts
+    # never delete, so they would otherwise stay from earlier runs. A year
+    # that is only missing from this run is never deleted.
+    _reject = sorted(y for y in short_years if y not in yearly)
+    if _reject or first_fy:
+        try:
+            n_del = delete_statement_years(store_ticker, years=_reject, before=first_fy)
+            if n_del:
+                print(f"  store: removed {n_del} rejected year(s)"
+                      + (f" before FY{first_fy}" if first_fy else "")
+                      + (f"; short FY{_reject}" if _reject else ""))
+        except Exception as e:
+            print(f"  store: could not remove rejected years ({e})")
     print(f"  ✅ {symbol}: stored {len(got_years)} yrs ({basis}; "
           f"{xbrl_years} from NSE XBRL)")
     return True
