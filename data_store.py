@@ -318,6 +318,39 @@ def upsert_statements(ticker: str, income_df: pd.DataFrame,
                                                       cashflow_df, meta))
 
 
+def delete_statement_years(ticker: str, years=None, before: int = None) -> int:
+    """Delete stored statement years for one company, from the income,
+    balance sheet and cash flow tables, in one transaction.
+
+    years:  fiscal years to delete (e.g. a short changeover year).
+    before: delete every year earlier than this (e.g. years before a known
+            year-end change).
+
+    Called by the India pipeline ONLY for years it deliberately rejected,
+    never for a year that is merely missing from one run, so an NSE outage
+    cannot wipe good history. Upserts never remove a year, so without this
+    a rejected year would stay in the store from earlier runs.
+    Returns the number of income-statement rows deleted."""
+    years = sorted({int(y) for y in (years or [])})
+    if not years and before is None:
+        return 0
+
+    def _run():
+        deleted = 0
+        with _conn() as conn:
+            with conn.cursor() as cur:
+                for table in ("income_statements", "balance_sheets", "cash_flows"):
+                    cur.execute(
+                        f"DELETE FROM {table} WHERE ticker = %s AND "
+                        f"(fiscal_year = ANY(%s) OR (%s::int IS NOT NULL AND fiscal_year < %s::int))",
+                        (ticker, years, before, before))
+                    if table == "income_statements":
+                        deleted = cur.rowcount
+            conn.commit()
+        return deleted
+    return _retry_db(_run)
+
+
 def _upsert_statements_inner(ticker: str, income_df: pd.DataFrame,
                              balance_df: pd.DataFrame, cashflow_df: pd.DataFrame,
                              meta: dict = None):
