@@ -41,7 +41,15 @@ def _conn():
     db_url = os.environ.get("DATABASE_URL", "")
     if not db_url:
         raise RuntimeError("DATABASE_URL environment variable not set.")
-    conn = psycopg2.connect(db_url)
+    # connect_timeout: without it a stalled connection attempt (pooler full,
+    # network drop, laptop waking from sleep) waits for ever; the 26 Dec
+    # snapshot hung for an hour inside psycopg2.connect. With it the attempt
+    # fails after 15 s and the caller's retry runs. Keepalives let a dead
+    # connection be noticed instead of hanging mid-query.
+    conn = psycopg2.connect(
+        db_url,
+        connect_timeout=int(os.environ.get("DB_CONNECT_TIMEOUT", "15")),
+        keepalives=1, keepalives_idle=30, keepalives_interval=10, keepalives_count=3)
     try:
         with conn.cursor() as cur:
             cur.execute("SET statement_timeout = '60s'")
