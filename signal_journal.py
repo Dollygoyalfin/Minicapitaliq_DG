@@ -33,13 +33,16 @@ import pandas as pd
 import numpy as np
 from data_store import _conn
 
-JOURNAL_BUILD = "2026-12-25 (DCF verdicts the model refuses to rate are recorded as Not Rated; UTF-8 output on Windows)"
+JOURNAL_BUILD = "2026-12-27 (progress written to the file as it happens; database connection time limit with retry; DCF verdicts the model refuses to rate are recorded as Not Rated; UTF-8 output on Windows)"
 
 # Windows consoles and redirected files default to cp1252, which cannot
 # print the status symbols; the 25 Dec run crashed on its final summary.
 if hasattr(sys.stdout, "reconfigure"):
     try:
-        sys.stdout.reconfigure(encoding="utf-8", errors="replace")
+        # line_buffering: when output is redirected to a file, Python would
+        # otherwise hold it in memory, so snapshot.txt stayed empty for the
+        # whole run and progress could not be seen.
+        sys.stdout.reconfigure(encoding="utf-8", errors="replace", line_buffering=True)
     except Exception:
         pass
 
@@ -246,6 +249,8 @@ def snapshot_dcf_signals(limit: int = None, market: str = None,
 
     recorded = skipped = failed = not_rated = 0
     reasons = {}                      # why each company was not recorded
+    db_fail_streak = 0                # consecutive failures to SAVE a row
+    stopped_at = None
     with httpx.Client(timeout=90.0) as client:
         for i, (tkr, mkt, score) in enumerate(universe, 1):
             short = tkr.replace(".NS", "")
@@ -286,7 +291,8 @@ def snapshot_dcf_signals(limit: int = None, market: str = None,
                     reasons.setdefault("no upside figure returned", []).append(short)
                     continue
 
-                record_signal(
+                try:
+                    record_signal(
                     tkr, mkt, "dcf", sig,
                     price=d.get("current_price"),
                     detail={"upside_pct":  round(float(upside), 2),
@@ -296,6 +302,21 @@ def snapshot_dcf_signals(limit: int = None, market: str = None,
                             "verdict":     verdict,
                             "reliability_warning": d.get("reliability_warning"),
                             "quality":     score})
+                    db_fail_streak = 0
+                except Exception as e:
+                    # The DCF ran but the row could not be saved: the
+                    # database is the problem, not this company.
+                    db_fail_streak += 1
+                    failed += 1
+                    reasons.setdefault(f"could not save to database: {str(e)[:60]}", []).append(short)
+                    if db_fail_streak >= 3:
+                        stopped_at = i
+                        print(f"\n  Stopped at {i}/{len(universe)}: the database could not be "
+                              f"reached for 3 companies in a row ({str(e)[:80]}).\n"
+                              f"  Rows saved so far are kept. Rerun the same command later; "
+                              f"a rerun on the same day overwrites today's rows, so nothing doubles.")
+                        break
+                    continue
                 recorded += 1
                 if unrated:
                     not_rated += 1
@@ -303,7 +324,7 @@ def snapshot_dcf_signals(limit: int = None, market: str = None,
                 failed += 1
                 reasons.setdefault(f"request error: {str(e)[:60]}", []).append(short)
             time.sleep(pause)
-            if i % 25 == 0:
+            if i % 10 == 0:
                 print(f"  {i}/{len(universe)}  "
                       f"({recorded} recorded, {skipped} not applicable, "
                       f"{failed} failed)")
