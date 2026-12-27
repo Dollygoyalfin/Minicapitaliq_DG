@@ -305,6 +305,12 @@ MARKET_INPUTS = {
         "gov_bond_source": "India 10-year G-sec benchmark yield after the RBI policy decision of 4 Dec 2026",
         "default_spread":  0.0187,
         "erp":             0.0708,
+        # Split of the total ERP (decided 27 Dec 2026): beta applies to the
+        # mature-market premium only; the country premium is added in full
+        # (x lambda). Debt already carries the full country default spread.
+        "mature_erp":      0.0446,
+        "country_risk_premium": 0.0262,
+        "crp_source":      "Damodaran, January 2026: India total ERP 7.08% = mature-market ERP 4.46% + country risk premium 2.62%",
         "erp_as_of":       "2026-01-05",
         "erp_source":      "Damodaran, country equity risk premiums, January 2026 (India, Baa3: default spread 1.87%, total ERP 7.08%)",
         "stable_growth":   0.05,
@@ -317,6 +323,9 @@ MARKET_INPUTS = {
         "gov_bond_source": "US 10-year Treasury yield, close of 11 Dec 2026",
         "default_spread":  0.0023,
         "erp":             0.0446,
+        "mature_erp":      0.0446,
+        "country_risk_premium": 0.0,
+        "crp_source":      "United States is the mature market: no country risk premium",
         "erp_as_of":       "2026-01-05",
         "erp_source":      "Damodaran, country equity risk premiums, January 2026 (United States, Aa1: default spread 0.23%, total ERP 4.46%)",
         "stable_growth":   0.03,
@@ -335,6 +344,112 @@ def _default_terminal_growth(market, given=None):
     if given is not None:
         return float(given)
     return float((MARKET_INPUTS.get(str(market).lower()) or {}).get("stable_growth", 0.03))
+
+
+# ── Country risk exposure (lambda) overrides ─────────────────────────────────
+# Opt-in and audited (decided with Yllod, 27 Dec 2026). lambda_overrides.csv
+# next to main.py (or env LAMBDA_OVERRIDES_CSV), kept in the repo so every
+# change is versioned. Columns: symbol, domestic_revenue_share, source,
+# report_date (YYYY-MM-DD), reviewed_on, note.
+# lambda = the documented domestic revenue share (0-1 or a percentage), never
+# below LAMBDA_FLOOR; there is deliberately no free "lambda" column, so it
+# cannot be used as a valuation lever. A row without a source or report date,
+# or whose report is older than LAMBDA_REVIEW_MONTHS, is ignored (lambda = 1)
+# and the reason is shown.
+LAMBDA_FLOOR = 0.50
+LAMBDA_REVIEW_MONTHS = 15
+_LAMBDA_CACHE = {"mtime": None, "rows": {}}
+
+
+def _load_lambda_overrides():
+    import csv as _csv
+    path = os.environ.get("LAMBDA_OVERRIDES_CSV") or os.path.join(
+        os.path.dirname(os.path.abspath(__file__)), "lambda_overrides.csv")
+    try:
+        mt = os.path.getmtime(path)
+    except OSError:
+        return {}
+    if _LAMBDA_CACHE["mtime"] == mt:
+        return _LAMBDA_CACHE["rows"]
+    rows = {}
+    try:
+        with open(path, newline="", encoding="utf-8-sig") as fh:
+            for r in _csv.DictReader(fh):
+                sym = (r.get("symbol") or "").strip().upper().replace(".NS", "")
+                if sym:
+                    rows[sym] = {k: (v or "").strip() for k, v in r.items() if k}
+    except Exception:
+        return {}
+    _LAMBDA_CACHE.update(mtime=mt, rows=rows)
+    return rows
+
+
+def _country_lambda(symbol):
+    """(lambda, detail) for the country risk premium. 1.0 unless a valid,
+    documented, in-date override exists."""
+    from datetime import datetime
+    sym = (symbol or "").upper().replace(".NS", "")
+    row = _load_lambda_overrides().get(sym)
+    if not row:
+        return 1.0, {"lambda": 1.0, "basis": "default: full country risk"}
+    detail = {"domestic_revenue_share_given": row.get("domestic_revenue_share"),
+              "source": row.get("source"), "report_date": row.get("report_date"),
+              "reviewed_on": row.get("reviewed_on"), "note": row.get("note")}
+    why = None
+    try:
+        share = float(str(row.get("domestic_revenue_share") or "").rstrip("%"))
+        if share > 1.0:
+            share /= 100.0
+        if not 0.0 <= share <= 1.0:
+            why = "domestic revenue share must be between 0 and 1 (or 0% and 100%)"
+    except ValueError:
+        share, why = None, "domestic revenue share missing or not a number"
+    if why is None and not row.get("source"):
+        why = "no source given"
+    rd = None
+    if why is None:
+        try:
+            rd = datetime.strptime(row.get("report_date") or "", "%Y-%m-%d").date()
+        except ValueError:
+            why = "report_date missing or not YYYY-MM-DD"
+    if why is None:
+        age_m = (datetime.utcnow().date() - rd).days / 30.44
+        if age_m > LAMBDA_REVIEW_MONTHS:
+            why = (f"report is {age_m:.0f} months old; overrides must be refreshed within "
+                   f"{LAMBDA_REVIEW_MONTHS} months")
+    if why is not None:
+        detail["ignored_reason"] = why
+        return 1.0, dict(detail, **{"lambda": 1.0,
+                                    "basis": f"override in lambda_overrides.csv ignored: {why}"})
+    lam = min(max(share, LAMBDA_FLOOR), 1.0)
+    return lam, dict(detail, **{"lambda": round(lam, 4),
+                                "basis": (f"documented domestic revenue share {share:.0%}"
+                                          + (f", raised to the floor {LAMBDA_FLOOR:.2f}"
+                                             if share < LAMBDA_FLOOR else ""))})
+
+
+def _cost_of_equity(rf, beta, total_erp, market, symbol=None):
+    """Cost of equity, one rule for every endpoint (27 Dec 2026):
+        Ke = risk-free + beta x mature-market ERP + lambda x country risk premium
+    Beta applies only to the mature-market premium; the country premium is
+    added in full (lambda = 1) unless a documented override exists. At beta 1
+    and lambda 1 this equals risk-free + total ERP, as before; low-beta firms
+    no longer carry only a fraction of the country's risk (beta 0.5 used to
+    give India 9.05%, below an AAA company's 7.78% cost of debt + 1.5).
+    total_erp = market return - risk-free (table value or the user's input)."""
+    m = MARKET_INPUTS.get((market or "us").lower(), MARKET_INPUTS["us"])
+    crp = float(m.get("country_risk_premium") or 0.0)
+    lam, lam_detail = (_country_lambda(symbol) if crp > 0 else (1.0, None))
+    mature = total_erp - crp
+    ke = rf + beta * mature + lam * crp
+    return ke, {
+        "formula": ("risk-free + beta x mature-market premium + lambda x country risk premium"
+                    if crp > 0 else "risk-free + beta x equity risk premium"),
+        "risk_free": round(rf, 4), "beta": round(beta, 4),
+        "mature_market_erp": round(mature, 4), "country_risk_premium": round(crp, 4),
+        "lambda": round(lam, 4), "lambda_detail": lam_detail,
+        "source": m.get("crp_source"),
+    }
 
 
 def _market_inputs(market, risk_free_rate=None, market_return=None):
@@ -514,6 +629,10 @@ _IND_EXACT = {
     "electrical equipment": "Electrical Equipment", "cables - electricals": "Electrical Equipment",
     "plastic products - industrial": "Packaging & Container",
     "petrochemicals": "Chemical (Basic)", "commodity chemicals": "Chemical (Basic)",
+    # 27 Dec 2026: RSG and WM were falling to the coarse "utilities" label
+    # (Utility (General), beta 0.33).
+    "waste management": "Environmental & Waste Services",
+    "pollution & treatment controls": "Environmental & Waste Services",
 }
 _IND_COARSE = {
     # NSE top-level industries (Nifty 500 list) and sectors
@@ -819,7 +938,7 @@ def get_valuation(
         beta, beta_info = _equity_beta(raw_ticker, info, market=market,
                                        de_ratio=(_td_v / market_cap if market_cap else 0.0),
                                        industry_override=beta_industry)
-        ke = rf + beta * erp
+        ke, _ke_info = _cost_of_equity(rf, beta, erp, market, ticker)
 
         g_s = stable_growth if stable_growth is not None else mkt["stable_growth"]
         g_s_capped = g_s > rf
@@ -1251,7 +1370,8 @@ def get_convergence(
             return "Strong Sell"
  
         # ── WACC ──────────────────────────────────────────────────────────────
-        cost_of_equity = risk_free_rate + beta * (market_return - risk_free_rate)
+        cost_of_equity, _ke_info = _cost_of_equity(
+            risk_free_rate, beta, market_return - risk_free_rate, market, ticker)
         interest_row   = find_row(income_df, "interest", "expense")
         interest_exp   = abs(safe_float(income_df, interest_row) or 0.0)
         cost_of_debt   = max(0.03, min(interest_exp / total_debt, 0.15)) if total_debt > 0 and interest_exp > 0 else 0.06
@@ -1716,7 +1836,7 @@ def get_convergence(
 # ─────────────────────────────────────────────────────────────────────────────
 
 # Requires: from fmp_data_layer import get_company_data   (add this import to main.py)
-DCF_BUILD = "2026-12-26c (terminal value bands: capex-heavy exception only up to 100% of EV and with positive final-year FCFF; 100-115% forecast window too short; above 115% model breakdown; capex on producing assets: CWIP commissioned over 2 years, asset turnover fades to the historical median; terminal reinvestment = g / return on new capital, = WACC unless the ROIC moat test passes (then a 10-year fade to WACC); terminal sensitivity grid; broker forecast for Years 1-2 from forecasts.csv; cost of equity vs cost of debt and WACC-growth spread checks; terminal-value check against the steady-state share; terminal growth defaults to the rates table: India 5%, US 3%; working-capital check by industry; all three tabs take the DCF tab's inputs; one DCF engine for /dcf, /convergence and /reverse-dcf; sanity checks; missing years annualised; levered industry beta for financial firms; line-by-line working capital; maintenance + growth capex; industry beta on detailed industry, no floor on industry betas; synthetic cost of debt; no assumed debt; no MI cap; data-error gate)"
+DCF_BUILD = "2026-12-27a (cost of equity = risk-free + beta x mature-market premium + lambda x country risk premium, lambda 1 unless a documented override; actual cost of debt only up to the synthetic rate + 2 points and not below the risk-free rate; waste companies on Environmental & Waste Services; missing interest flagged; terminal value bands: capex-heavy exception only up to 100% of EV and with positive final-year FCFF; 100-115% forecast window too short; above 115% model breakdown; capex on producing assets: CWIP commissioned over 2 years, asset turnover fades to the historical median; terminal reinvestment = g / return on new capital, = WACC unless the ROIC moat test passes (then a 10-year fade to WACC); terminal sensitivity grid; broker forecast for Years 1-2 from forecasts.csv; cost of equity vs cost of debt and WACC-growth spread checks; terminal-value check against the steady-state share; terminal growth defaults to the rates table: India 5%, US 3%; working-capital check by industry; all three tabs take the DCF tab's inputs; one DCF engine for /dcf, /convergence and /reverse-dcf; sanity checks; missing years annualised; levered industry beta for financial firms; line-by-line working capital; maintenance + growth capex; industry beta on detailed industry, no floor on industry betas; synthetic cost of debt; no assumed debt; no MI cap; data-error gate)"
 
  
 def _json_safe(fn):
@@ -2865,7 +2985,8 @@ def get_dcf(
             _data_errors.append(f"Ingest check for FY{year_labels[0]}: {_store_chk}.")
 
         # ── WACC ──────────────────────────────────────────────────────────────
-        cost_of_equity = risk_free_rate + beta * (market_return - risk_free_rate)
+        cost_of_equity, _ke_info = _cost_of_equity(
+            risk_free_rate, beta, market_return - risk_free_rate, market, ticker)
 
         interest_expense = abs(safe_float(income_df, interest_row, 0) or 0.0)
 
@@ -2910,19 +3031,40 @@ def get_dcf(
             kd_basis = (f"synthetic rating {_syn_rating}: borrowings are under 2% of market "
                         f"value, so interest / borrowings is not a reliable rate (finance "
                         f"costs also include lease and other interest)")
-        elif _kd_actual is not None and not (_gov - 0.01 <= _kd_actual <= _gov + 0.19):
+        # Decided with Yllod, 27 Dec 2026: the actual rate is used only when
+        # it is plausible against the company's own synthetic rate. Finance
+        # costs include lease interest and other charges while borrowings
+        # exclude lease liabilities (results filings do not tag them), which
+        # gave rates of 14-24% for MPHASIS, WAAREEENER, CEMPRO and others.
+        elif _kd_actual is not None and _kd_actual > _kd_synthetic + 0.02:
             cost_of_debt = _kd_synthetic
-            kd_basis = (f"synthetic rating {_syn_rating}: interest / average borrowings "
-                        f"gave {_kd_actual:.2%}, outside the plausible range "
-                        f"{_gov - 0.01:.2%} to {_gov + 0.19:.2%}")
+            kd_basis = (f"synthetic rating {_syn_rating}: interest / average borrowings gave "
+                        f"{_kd_actual:.2%}, more than 2 points above the synthetic rate "
+                        f"{_kd_synthetic:.2%} (finance costs include lease and other interest "
+                        f"that borrowings do not)")
+        elif _kd_actual is not None and _kd_actual < risk_free_rate:
+            cost_of_debt = _kd_synthetic
+            kd_basis = (f"synthetic rating {_syn_rating}: interest / average borrowings gave "
+                        f"{_kd_actual:.2%}, below the risk-free rate {risk_free_rate:.2%} "
+                        f"(capitalised interest or debt raised late in the year)")
         elif _kd_actual is not None:
             cost_of_debt = _kd_actual
-            kd_basis = "interest / average borrowings (last two years)"
+            kd_basis = (f"interest / average borrowings (last two years), within 2 points of "
+                        f"the synthetic rate {_kd_synthetic:.2%}")
         else:
             cost_of_debt = _kd_synthetic
-            kd_basis = (f"synthetic rating {_syn_rating}"
-                        + ("; no borrowings, so debt has no weight in WACC"
-                           if total_debt <= 0 else "; no finance cost reported"))
+            if total_debt > 0 and interest_expense <= 0:
+                kd_basis = (f"synthetic rating {_syn_rating}: NO finance cost reported although "
+                            f"borrowings are {total_debt:,.0f}; the AAA spread is assumed and "
+                            f"may understate the cost of debt")
+                _w_int = ("Interest cost is missing from the filing although the company has "
+                          "borrowings: cost of debt assumes an AAA spread and may be understated.")
+                if _w_int not in _dq_warnings:
+                    _dq_warnings.append(_w_int)
+            else:
+                kd_basis = (f"synthetic rating {_syn_rating}"
+                            + ("; no borrowings, so debt has no weight in WACC"
+                               if total_debt <= 0 else ""))
 
         # ── Capital weights: actual debt only ─────────────────────────────────
         # Zero debt means WACC = cost of equity. A missing debt figure used to
@@ -4012,6 +4154,7 @@ def get_dcf(
             "margin_of_safety_used":                 margin_of_safety,
             "wacc_components": {
                 "cost_of_equity":    round(cost_of_equity, 4),
+                "cost_of_equity_build": _ke_info,
                 "cost_of_debt":      round(cost_of_debt, 4),
                 "after_tax_cost_of_debt": round(cost_of_debt * (1 - avg_tax_rate), 4),
                 "equity_value_used": round(equity_val, 2),
@@ -7080,7 +7223,8 @@ def get_residual_income(
         except Exception:
             pass
         beta = max(0.5, min(float(beta or 1.0), 2.5))
-        coe  = risk_free_rate + beta * (market_return - risk_free_rate)
+        coe, _ke_info = _cost_of_equity(
+            risk_free_rate, beta, market_return - risk_free_rate, market, ticker)
 
         # ── Payout ratio, to grow book value by retained earnings ────────────
         payout = None
