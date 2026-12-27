@@ -1716,7 +1716,7 @@ def get_convergence(
 # ─────────────────────────────────────────────────────────────────────────────
 
 # Requires: from fmp_data_layer import get_company_data   (add this import to main.py)
-DCF_BUILD = "2026-12-26b (capex on producing assets: CWIP commissioned over 2 years, asset turnover fades to the historical median; terminal reinvestment = g / return on new capital, = WACC unless the ROIC moat test passes (then a 10-year fade to WACC); terminal sensitivity grid; broker forecast for Years 1-2 from forecasts.csv; cost of equity vs cost of debt and WACC-growth spread checks; terminal-value check against the steady-state share; terminal growth defaults to the rates table: India 5%, US 3%; working-capital check by industry; all three tabs take the DCF tab's inputs; one DCF engine for /dcf, /convergence and /reverse-dcf; sanity checks; missing years annualised; levered industry beta for financial firms; line-by-line working capital; maintenance + growth capex; industry beta on detailed industry, no floor on industry betas; synthetic cost of debt; no assumed debt; no MI cap; data-error gate)"
+DCF_BUILD = "2026-12-26c (terminal value bands: capex-heavy exception only up to 100% of EV and with positive final-year FCFF; 100-115% forecast window too short; above 115% model breakdown; capex on producing assets: CWIP commissioned over 2 years, asset turnover fades to the historical median; terminal reinvestment = g / return on new capital, = WACC unless the ROIC moat test passes (then a 10-year fade to WACC); terminal sensitivity grid; broker forecast for Years 1-2 from forecasts.csv; cost of equity vs cost of debt and WACC-growth spread checks; terminal-value check against the steady-state share; terminal growth defaults to the rates table: India 5%, US 3%; working-capital check by industry; all three tabs take the DCF tab's inputs; one DCF engine for /dcf, /convergence and /reverse-dcf; sanity checks; missing years annualised; levered industry beta for financial firms; line-by-line working capital; maintenance + growth capex; industry beta on detailed industry, no floor on industry betas; synthetic cost of debt; no assumed debt; no MI cap; data-error gate)"
 
  
 def _json_safe(fn):
@@ -3806,7 +3806,30 @@ def get_dcf(
             if len(_hist_roic) >= 2 else None
         _tv_pass = (_tv_share <= _tv_limit) if _tv_share is not None else None
         _tv_note = None
-        if _tv_pass is False and _capex_heavy:
+        # Bands decided with Yllod, 26 Dec 2026 (DCF 26c). Above 100% of EV
+        # the explicit years have negative value in total: the exception
+        # never applies there. The forecast is NOT extended automatically
+        # (the three tabs must show the same value for the same inputs).
+        _fcff_last = projection_table[-1]["fcff"] if projection_table else None
+        _tv_band = None
+        if _tv_share is not None:
+            _tv_band = ("within limit" if _tv_share <= _tv_limit else
+                        "above limit, up to 100%" if _tv_share <= 1.0 else
+                        "100% to 115%" if _tv_share <= 1.15 else "above 115%")
+        if _tv_pass is False and _tv_share is not None and _tv_share > 1.15:
+            _tv_note = (f"model breakdown: terminal value is {_tv_share:.0%} of enterprise value, "
+                        f"so it does all the work while the explicit years burn cash "
+                        f"(present value of Years 1-{projection_years}: {total_pv_fcff:,.0f})")
+        elif _tv_pass is False and _tv_share is not None and _tv_share > 1.0:
+            _tv_note = (f"forecast window too short: terminal value is {_tv_share:.0%} of enterprise "
+                        f"value and the explicit years have negative value in total "
+                        f"({total_pv_fcff:,.0f}); rerun with 7 to 10 projection years")
+        elif _tv_pass is False and _capex_heavy and not (_fcff_last is not None and _fcff_last > 0):
+            _tv_note = (f"capex-heavy (reinvestment {_reinv_rate:.0%} of after-tax operating profit), "
+                        f"but free cash flow in the final explicit year is not positive "
+                        f"({_fcff_last if _fcff_last is None else f'{_fcff_last:,.0f}'}), so the "
+                        f"exception does not apply")
+        elif _tv_pass is False and _capex_heavy:
             if _roic_T is not None and _roic_med is not None and _roic_T <= _roic_med:
                 _tv_pass = True
                 _tv_note = (f"above the limit, but passed as capex-heavy: reinvestment is "
@@ -3827,6 +3850,8 @@ def get_dcf(
                                         f"{_steady:.1%}, + 10 points"),
                         "detail": _tv_note,
                         "capex_heavy": _capex_heavy,
+                        "band": _tv_band,
+                        "final_year_fcff": round(_fcff_last, 2) if _fcff_last is not None else None,
                         "reinvestment_rate": round(_reinv_rate, 4) if _reinv_rate is not None else None,
                         "terminal_roic": round(_roic_T, 4) if _roic_T is not None else None,
                         "historical_median_roic": round(_roic_med, 4) if _roic_med is not None else None})
