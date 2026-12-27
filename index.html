@@ -2313,7 +2313,10 @@
           const capexLine = cx.producing_assets_year0 != null
             ? `<div><b>Capex:</b> asset turnover on producing assets ${cx.asset_turnover_producing_year0} in Year 0, fading to the historical median ${cx.asset_turnover_historical_median}${cx.cwip_year0 > 0 ? `; work in progress ${fmt(cx.cwip_year0)} commissioned in Years 1 and 2` : ""}. Growth capex only when revenue needs more producing assets than exist.</div>` : "";
           const grid = ts && ts.rows ? `<table class="data-table" style="margin-top:6px;font-size:0.75rem"><thead><tr><th>Terminal growth (rows) vs return on new capital</th>${ts.columns.map(c => `<th>${c}</th>`).join("")}</tr></thead><tbody>${ts.rows.map(r => `<tr><td>${p(r.terminal_growth)}</td>${ts.columns.map(c => `<td>${r.value_per_share[c] == null ? "-" : fmt(r.value_per_share[c])}</td>`).join("")}</tr>`).join("")}</tbody></table><div style="font-size:0.7rem;color:var(--muted)">${ts.note}</div>` : "";
-          return `<div style="font-size:0.8rem;margin:0 0 10px;line-height:1.5">${capexLine}
+          const wc = d.wacc_components || {}, kb = wc.cost_of_equity_build;
+          const p2 = x => x == null ? "-" : (x * 100).toFixed(2) + "%";
+          const rateLine = kb ? `<div><b>Discount rate:</b> cost of equity ${p2(wc.cost_of_equity)} = risk-free ${p2(kb.risk_free)} + beta ${kb.beta} x ${p2(kb.mature_market_erp)}${kb.country_risk_premium ? ` + ${kb.lambda} x country risk ${p2(kb.country_risk_premium)}${kb.lambda_detail && kb.lambda_detail.basis ? ` (${kb.lambda_detail.basis})` : ""}` : ""}. Cost of debt ${p2(wc.cost_of_debt)}: ${wc.cost_of_debt_basis || "-"}. WACC ${p2(d.wacc)}.</div>` : "";
+          return `<div style="font-size:0.8rem;margin:0 0 10px;line-height:1.5">${rateLine}${capexLine}
             <div><b>Terminal value:</b> ${tr.moat
               ? `moat test passed (ROIC above WACC every year, median ${p(tr.historical_median_roic)}): return on new capital fades from ${p(tr.historical_median_roic)} to WACC ${p(tr.wacc)} over ${(tr.fade_path || []).length || 10} years, then ROIC = WACC.`
               : `return on new capital = WACC ${p(tr.wacc)} (moat test not passed${tr.historical_median_roic != null ? `; historical median ROIC ${p(tr.historical_median_roic)}` : ""}), so growth adds no value after the forecast.`}
