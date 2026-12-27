@@ -19,7 +19,7 @@ Requirements: httpx, pdfplumber (fallback only)
 Env: GROQ_API_KEY (fallback only)
 """
 
-INDIA_PIPELINE_BUILD = "2026-12-26b (rejected years deleted from the store; UTF-8 output; known year-end changes: ACC and Ambuja from FY2024; no Yahoo fill for a year left out as a short period; year-end month confirmed from the filing; earlier filing used when the latest is missing or empty; parts check only when every part is reported; NSE quote 403 stops after first; integrated filing FY2025+, exact XBRL tags, line-by-line balance sheet, one reporting basis, detailed industry)"
+INDIA_PIPELINE_BUILD = "2026-12-27a (lease payments stored from the cash flow statement; rejected years deleted from the store; UTF-8 output; known year-end changes: ACC and Ambuja from FY2024; no Yahoo fill for a year left out as a short period; year-end month confirmed from the filing; earlier filing used when the latest is missing or empty; parts check only when every part is reported; NSE quote 403 stops after first; integrated filing FY2025+, exact XBRL tags, line-by-line balance sheet, one reporting basis, detailed industry)"
 
 import os
 import io
@@ -824,6 +824,15 @@ def extract_financials_from_xbrl(xml_bytes: bytes, period_end: date) -> dict:
     capex = _exact(f, "PurchaseOfPropertyPlantAndEquipmentClassifiedAsInvestingActivities",
                    "PurchaseOfPropertyPlantAndEquipment",
                    "PaymentsToAcquirePropertyPlantAndEquipment")
+    # Lease payments (Ind AS 116, financing activities). Older filings split
+    # them over two tags, or put the whole amount on the "finance lease" tag
+    # (JUBLFOOD FY2024: 4,499m there, 0 on the other), so both are added.
+    # Results filings carry no lease-liability balance; the DCF estimates it
+    # from finance costs and bounds the lease interest by these payments.
+    _lp = [_exact(f, "PaymentsOfLeaseLiabilitiesClassifiedAsFinancingActivities"),
+           _exact(f, "PaymentsOfFinanceLeaseLiabilitiesClassifiedAsFinancingActivities")]
+    lease_pay = (sum(abs(v) for v in _lp if v is not None)
+                 if any(v is not None for v in _lp) else None)
 
     return {
         # P&L
@@ -874,6 +883,7 @@ def extract_financials_from_xbrl(xml_bytes: bytes, period_end: date) -> dict:
         # Cash flow
         "operating_cash_flow":   ocf,
         "capex":                 abs(capex) if capex is not None else None,
+        "lease_payments":        lease_pay,
         # Diagnostics
         "_facts_found": len(f),
     }
@@ -1307,6 +1317,7 @@ def ingest_india_own(ticker: str) -> bool:
         "Depreciation Amortization": row("depreciation"),
         "Capital Expenditure":       row("capex"),
         "Operating Cash Flow":       row("operating_cash_flow"),
+        "Lease Payments":            row("lease_payments"),
     }, index=cols).T
 
     # ── 4) Company info ─────────────────────────────────────────────────────
