@@ -41,15 +41,7 @@ def _conn():
     db_url = os.environ.get("DATABASE_URL", "")
     if not db_url:
         raise RuntimeError("DATABASE_URL environment variable not set.")
-    # connect_timeout: without it a stalled connection attempt (pooler full,
-    # network drop, laptop waking from sleep) waits for ever; the 26 Dec
-    # snapshot hung for an hour inside psycopg2.connect. With it the attempt
-    # fails after 15 s and the caller's retry runs. Keepalives let a dead
-    # connection be noticed instead of hanging mid-query.
-    conn = psycopg2.connect(
-        db_url,
-        connect_timeout=int(os.environ.get("DB_CONNECT_TIMEOUT", "15")),
-        keepalives=1, keepalives_idle=30, keepalives_interval=10, keepalives_count=3)
+    conn = psycopg2.connect(db_url)
     try:
         with conn.cursor() as cur:
             cur.execute("SET statement_timeout = '60s'")
@@ -154,6 +146,7 @@ def init_db():
         operating_cash_flow DOUBLE PRECISION,
         PRIMARY KEY (ticker, fiscal_year)
     );
+    ALTER TABLE cash_flows ADD COLUMN IF NOT EXISTS lease_payments DOUBLE PRECISION;
 
     ALTER TABLE companies ADD COLUMN IF NOT EXISTS pipeline_build TEXT;
     ALTER TABLE companies ADD COLUMN IF NOT EXISTS industry_yahoo TEXT;
@@ -217,6 +210,7 @@ ALTER TABLE income_statements ADD COLUMN IF NOT EXISTS net_income_total DOUBLE P
 ALTER TABLE income_statements ADD COLUMN IF NOT EXISTS net_income_continuing DOUBLE PRECISION;
 ALTER TABLE income_statements ADD COLUMN IF NOT EXISTS filing_basis TEXT;
 ALTER TABLE income_statements ADD COLUMN IF NOT EXISTS source TEXT;
+ALTER TABLE cash_flows ADD COLUMN IF NOT EXISTS lease_payments DOUBLE PRECISION;
 """
 
 
@@ -531,17 +525,22 @@ def _upsert_statements_inner(ticker: str, income_df: pd.DataFrame,
                 # Cash flow
                 cur.execute("""
                     INSERT INTO cash_flows
-                        (ticker, fiscal_year, depreciation, capex, operating_cash_flow)
-                    VALUES (%s,%s,%s,%s,%s)
+                        (ticker, fiscal_year, depreciation, capex, operating_cash_flow,
+                         lease_payments)
+                    VALUES (%s,%s,%s,%s,%s,%s)
                     ON CONFLICT (ticker, fiscal_year) DO UPDATE SET
                         depreciation = EXCLUDED.depreciation,
                         capex = EXCLUDED.capex,
-                        operating_cash_flow = EXCLUDED.operating_cash_flow;
+                        operating_cash_flow = EXCLUDED.operating_cash_flow,
+                        lease_payments = EXCLUDED.lease_payments;
                 """, (
                     ticker, fy,
                     gv(cashflow_df, "Depreciation Amortization", i),
                     gv(cashflow_df, "Capital Expenditure", i),
                     gv(cashflow_df, "Operating Cash Flow", i),
+                    # Lease payments for the year (Ind AS 116 cash flow line,
+                    # 27 Dec 2026); used to bound the lease-liability estimate
+                    gv(cashflow_df, "Lease Payments", i),
                 ))
         conn.commit()
 
@@ -640,6 +639,7 @@ def get_from_store(ticker: str, market: str = "us"):
         "Depreciation Amortization": "depreciation",
         "Capital Expenditure":       "capex",
         "Operating Cash Flow":       "operating_cash_flow",
+        "Lease Payments":            "lease_payments",
     }) if cashflow_rows else pd.DataFrame()
 
     # Info dict — price fields filled live by caller
