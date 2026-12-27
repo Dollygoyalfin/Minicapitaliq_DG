@@ -633,6 +633,69 @@ _IND_EXACT = {
     # (Utility (General), beta 0.33).
     "waste management": "Environmental & Waste Services",
     "pollution & treatment controls": "Environmental & Waste Services",
+    # 27 Dec 2026: the rest of Yahoo's industry list (61 labels had no entry
+    # and fell back to the broad sector, e.g. DMART "Consumer Services").
+    "advertising agencies": "Advertising",
+    "airports & air services": "Air Transport",
+    "apparel retail": "Retail (Special Lines)",
+    "auto & truck dealerships": "Retail (Automotive)",
+    "building products & equipment": "Building Materials",
+    "business equipment & supplies": "Office Equipment & Services",
+    "coking coal": "Coal & Related Energy",
+    "consulting services": "Business & Consumer Services",
+    "department stores": "Retail (General)",
+    "discount stores": "Retail (General)",
+    "education & training services": "Education",
+    "electronic components": "Electronics (General)",
+    "electronic gaming & multimedia": "Software (Entertainment)",
+    "electronics & computer distribution": "Retail (Distributors)",
+    "food distribution": "Food Wholesalers",
+    "footwear & accessories": "Shoe",
+    "gambling": "Hotel/Gaming",
+    "grocery stores": "Retail (Grocery and Food)",
+    "health information services": "Heathcare Information and Technology",
+    "healthcare plans": "Healthcare Support Services",
+    "home improvement retail": "Retail (Building Supply)",
+    "industrial distribution": "Retail (Distributors)",
+    "infrastructure operations": "Transportation",
+    "leisure": "Recreation",
+    "lumber & wood production": "Paper/Forest Products",
+    "medical distribution": "Healthcare Support Services",
+    "metal fabrication": "Machinery",
+    "oil & gas drilling": "Oilfield Svcs/Equip.",
+    "oil & gas equipment & services": "Oilfield Svcs/Equip.",
+    "other precious metals & mining": "Precious Metals",
+    "personal services": "Business & Consumer Services",
+    "pharmaceutical retailers": "Retail (Special Lines)",
+    "publishing": "Publishing & Newspapers",
+    "real estate - diversified": "Real Estate (General/Diversified)",
+    "real estate services": "Real Estate (Operations & Services)",
+    "recreational vehicles": "Recreation",
+    "reit - diversified": "R.E.I.T.",
+    "reit - healthcare facilities": "R.E.I.T.",
+    "reit - hotel & motel": "R.E.I.T.",
+    "reit - industrial": "R.E.I.T.",
+    "reit - mortgage": "R.E.I.T.",
+    "reit - office": "R.E.I.T.",
+    "reit - residential": "R.E.I.T.",
+    "reit - retail": "Retail (REITs)",
+    "reit - specialty": "R.E.I.T.",
+    "rental & leasing services": "Business & Consumer Services",
+    "residential construction": "Homebuilding",
+    "resorts & casinos": "Hotel/Gaming",
+    "scientific & technical instruments": "Electronics (General)",
+    "security & protection services": "Business & Consumer Services",
+    "semiconductor equipment & materials": "Semiconductor Equip",
+    "silver": "Precious Metals",
+    "solar": "Green & Renewable Energy",
+    "specialty business services": "Business & Consumer Services",
+    "specialty retail": "Retail (Special Lines)",
+    "staffing & employment services": "Business & Consumer Services",
+    "tools & accessories": "Machinery",
+    "travel services": "Business & Consumer Services",
+    "trucking": "Trucking",
+    "uranium": "Metals & Mining",
+    "utilities - regulated water": "Utility (Water)",
 }
 _IND_COARSE = {
     # NSE top-level industries (Nifty 500 list) and sectors
@@ -1836,7 +1899,7 @@ def get_convergence(
 # ─────────────────────────────────────────────────────────────────────────────
 
 # Requires: from fmp_data_layer import get_company_data   (add this import to main.py)
-DCF_BUILD = "2026-12-27a (cost of equity = risk-free + beta x mature-market premium + lambda x country risk premium, lambda 1 unless a documented override; actual cost of debt only up to the synthetic rate + 2 points and not below the risk-free rate; waste companies on Environmental & Waste Services; missing interest flagged; terminal value bands: capex-heavy exception only up to 100% of EV and with positive final-year FCFF; 100-115% forecast window too short; above 115% model breakdown; capex on producing assets: CWIP commissioned over 2 years, asset turnover fades to the historical median; terminal reinvestment = g / return on new capital, = WACC unless the ROIC moat test passes (then a 10-year fade to WACC); terminal sensitivity grid; broker forecast for Years 1-2 from forecasts.csv; cost of equity vs cost of debt and WACC-growth spread checks; terminal-value check against the steady-state share; terminal growth defaults to the rates table: India 5%, US 3%; working-capital check by industry; all three tabs take the DCF tab's inputs; one DCF engine for /dcf, /convergence and /reverse-dcf; sanity checks; missing years annualised; levered industry beta for financial firms; line-by-line working capital; maintenance + growth capex; industry beta on detailed industry, no floor on industry betas; synthetic cost of debt; no assumed debt; no MI cap; data-error gate)"
+DCF_BUILD = "2026-12-27c (India lease liabilities estimated from finance costs, bounded by lease payments, deducted as debt and in WACC; all 144 Yahoo industry labels mapped to Damodaran industries; cost of equity = risk-free + beta x mature-market premium + lambda x country risk premium, lambda 1 unless a documented override; actual cost of debt only up to the synthetic rate + 2 points and not below the risk-free rate; waste companies on Environmental & Waste Services; missing interest flagged; terminal value bands: capex-heavy exception only up to 100% of EV and with positive final-year FCFF; 100-115% forecast window too short; above 115% model breakdown; capex on producing assets: CWIP commissioned over 2 years, asset turnover fades to the historical median; terminal reinvestment = g / return on new capital, = WACC unless the ROIC moat test passes (then a 10-year fade to WACC); terminal sensitivity grid; broker forecast for Years 1-2 from forecasts.csv; cost of equity vs cost of debt and WACC-growth spread checks; terminal-value check against the steady-state share; terminal growth defaults to the rates table: India 5%, US 3%; working-capital check by industry; all three tabs take the DCF tab's inputs; one DCF engine for /dcf, /convergence and /reverse-dcf; sanity checks; missing years annualised; levered industry beta for financial firms; line-by-line working capital; maintenance + growth capex; industry beta on detailed industry, no floor on industry betas; synthetic cost of debt; no assumed debt; no MI cap; data-error gate)"
 
  
 def _json_safe(fn):
@@ -2037,7 +2100,7 @@ DCF_METHOD = {
                "explicit year"),
     "discount_rate": "WACC (cost of equity from CAPM; actual debt only)",
     "equity_bridge": ("enterprise value + cash, other bank balances, current investments, "
-                      "current loans given and non-current investments - borrowings - "
+                      "current loans given and non-current investments - borrowings - lease liabilities (estimated, India) - "
                       "non-current trade payables - minority interest"),
 }
 
@@ -3066,6 +3129,81 @@ def get_dcf(
                             + ("; no borrowings, so debt has no weight in WACC"
                                if total_debt <= 0 else ""))
 
+        # ── Lease liabilities, estimated (India; decided 27 Dec 2026) ────────
+        # Under Ind AS 116 rent becomes depreciation + lease interest, and our
+        # operating profit is before ALL finance costs, so leases must count as
+        # debt: deducted in the bridge and weighted in WACC. Results filings
+        # carry no lease-liability balance (probe of 8 lease-heavy companies,
+        # 27 Dec), so it is estimated:
+        #   lease interest   = finance costs (P&L, accrual basis)
+        #                      - synthetic cost of debt x average borrowings,
+        #                      never below 0 and never above the year's lease
+        #                      payments (bank charges or interest on tax inside
+        #                      finance costs cannot become phantom leases);
+        #   lease liability  = lease interest / synthetic cost of debt
+        #                      (the company's incremental borrowing rate).
+        # Maintenance capex = total depreciation, which includes right-of-use
+        # depreciation, so expiring leases are renewed in the projection.
+        # US GAAP operating leases are expensed inside operating costs, so no
+        # US adjustment is needed.
+        _lease_liab = 0.0
+        _lease = {"applied": False}
+        if (market or "").lower() == "india":
+            _lp_row = find_row(cashflow_df, "lease payments")
+            _cfc0 = _cf_col_for(0)
+            _lease_pay0 = (safe_float(cashflow_df, _lp_row, _cfc0)
+                           if (_lp_row and _cfc0 is not None) else None)
+            if _lease_pay0 is None:
+                _lease["reason"] = ("lease payments for the latest year are not in the store "
+                                    "(re-ingest with pipeline 2026-12-27a)")
+            elif abs(_lease_pay0) <= 0:
+                _lease["reason"] = "no lease payments reported"
+            elif interest_expense <= 0:
+                _lease["reason"] = "no finance costs reported"
+            else:
+                _lease_pay0 = abs(_lease_pay0)
+                _borr_avg = 0.0
+                if total_debt > 0:
+                    _dby = []
+                    _yl = _yr_int(year_labels[0])
+                    for _yy in ((_yl, _yl - 1) if _yl is not None else ()):
+                        _bci = _bal_year_to_col.get(_yy)
+                        _dd = _bs_value(balance_df, "total debt", _bci) if _bci is not None else None
+                        if _dd and _dd > 0:
+                            _dby.append(_dd)
+                    _borr_avg = sum(_dby) / 2 if len(_dby) == 2 else total_debt
+                _int_borrow = _kd_synthetic * _borr_avg
+                _raw_lease_int = interest_expense - _int_borrow
+                _lease_int = min(max(_raw_lease_int, 0.0), _lease_pay0)
+                _lease_liab = _lease_int / _kd_synthetic if _kd_synthetic > 0 else 0.0
+                _lease = {
+                    "applied": _lease_liab > 0,
+                    "method": ("lease interest = finance costs - synthetic cost of debt x average "
+                               "borrowings, bounded by 0 and by the year's lease payments; "
+                               "lease liability = lease interest / synthetic cost of debt"),
+                    "finance_costs": round(interest_expense, 2),
+                    "average_borrowings": round(_borr_avg, 2),
+                    "interest_on_borrowings_estimated": round(_int_borrow, 2),
+                    "lease_payments": round(_lease_pay0, 2),
+                    "lease_interest_estimated": round(_lease_int, 2),
+                    "bounded_by_lease_payments": _raw_lease_int > _lease_pay0,
+                    "rate": round(_kd_synthetic, 4),
+                    "lease_liability_estimated": round(_lease_liab, 2),
+                    "note": ("an estimate: results filings carry no lease-liability balance; the "
+                             "current part of lease liabilities may also sit inside other current "
+                             "financial liabilities (working capital)"),
+                }
+                if _lease_liab > 0:
+                    # Finance costs mix lease and borrowing interest, so an
+                    # "actual" borrowing rate cannot be separated: the
+                    # synthetic rate prices both.
+                    cost_of_debt = _kd_synthetic
+                    kd_basis = (f"synthetic rating {_syn_rating}: finance costs include estimated "
+                                f"lease interest of {_lease_int:,.0f}, so borrowings and leases are "
+                                f"both priced at the synthetic rate")
+                else:
+                    _lease["reason"] = "finance costs are covered by interest on borrowings"
+
         # ── Capital weights: actual debt only ─────────────────────────────────
         # Zero debt means WACC = cost of equity. A missing debt figure used to
         # become 20% of market cap (HUL: 1,01,168 cr of debt it does not
@@ -3081,6 +3219,7 @@ def get_dcf(
             equity_val = _eq_bv if _eq_bv and _eq_bv > 0 else None
             _mcap_basis = "book equity (no market price)" if equity_val else "unavailable"
         debt_val = total_debt if total_debt and total_debt > 0 else 0.0
+        debt_val += _lease_liab          # estimated lease liabilities are debt
         if not equity_val:
             equity_val, debt_val = 1.0, 0.0
             _mcap_basis = "unavailable: WACC = cost of equity"
@@ -3824,12 +3963,18 @@ def get_dcf(
                 f"value and are deducted as debt-like. Check the filing: in a group with "
                 f"a financial-services arm this line may not be supplier credit.")
 
+        if _lease_liab and enterprise_value and _lease_liab > 0.10 * abs(enterprise_value):
+            _dq_warnings.append(
+                f"Estimated lease liabilities ({_lease_liab:,.0f}) are over 10% of enterprise "
+                f"value and are deducted as debt. They are estimated from finance costs and "
+                f"lease payments, because the results filings do not report the balance.")
         equity_value_dcf = (
             enterprise_value
             + total_cash
             + _loans0
             + investments
             - total_debt
+            - _lease_liab
             - _ntp0
             - minority_interest
         )
@@ -4136,6 +4281,8 @@ def get_dcf(
                 "current_loans_given":        round(_loans0, 2),
                 "non_current_investments":    round(investments, 2),
                 "borrowings":                 round(-total_debt, 2),
+                "lease_liabilities_estimated": round(-_lease_liab, 2),
+                "lease_estimate":             _lease,
                 "non_current_trade_payables": round(-_ntp0, 2),
                 "non_current_trade_payables_source": ("XBRL TradePayablesNoncurrent (stored as "
                                                       "'Non Current Trade Payables')"
