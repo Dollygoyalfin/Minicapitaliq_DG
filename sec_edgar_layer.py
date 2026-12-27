@@ -2,7 +2,7 @@
 SEC EDGAR Data Layer for MiniTradeIQ
 =====================================
 Pulls US company financial statements directly from the SEC's official
-EDGAR XBRL API — completely free, no API key, no rate-limit blocking like
+EDGAR XBRL API - completely free, no API key, no rate-limit blocking like
 yfinance. This is the SAME source FMP and other data vendors use.
 
 Returns data in the SAME yfinance-compatible shape (income_df, balance_df,
@@ -20,7 +20,7 @@ Usage:
     info, income_df, balance_df, cashflow_df = get_sec_company_data("AAPL")
 """
 
-SEC_LAYER_BUILD = "2026-07-27a (working capital components)"
+SEC_LAYER_BUILD = "2026-12-27a (current marketable securities as current investments, out of working capital; Yahoo detailed industry stored at ingest; per-year tag merge; pretax-based expense fallback; debt double count fixed)"
 
 
 import time
@@ -63,7 +63,7 @@ def _sic_to_sector(sic: str) -> str:
 # ── Ticker → CIK cache (loaded once, reused) ──────────────────────────────────
 _TICKER_CIK_MAP: dict = {}
 _CIK_CACHE: dict = {}
-_CIK_CACHE_TTL = 86400  # 24 hours — financials change quarterly at most
+_CIK_CACHE_TTL = 86400  # 24 hours - financials change quarterly at most
 
 
 def _load_ticker_cik_map():
@@ -133,12 +133,12 @@ def company_title(ticker: str) -> str:
 
 # ── Fetch company facts (all XBRL data in one call) ────────────────────────────
 
-_FACTS_CACHE_MAX = 3   # companyfacts JSONs are multi-MB — keep RAM bounded
+_FACTS_CACHE_MAX = 3   # companyfacts JSONs are multi-MB - keep RAM bounded
 
 # ── Disk cache ────────────────────────────────────────────────────────────────
 # companyfacts JSONs are 5-50MB each; downloading 503 of them takes hours.
 # The SEC data changes at most quarterly, but the PARSER changes constantly
-# during development — so cache raw JSON on disk and re-parse locally.
+# during development - so cache raw JSON on disk and re-parse locally.
 # Set SEC_CACHE_DIR to change location, SEC_CACHE_DAYS=0 to force refresh.
 import os as _os
 import json as _json
@@ -199,7 +199,7 @@ def _fetch_company_facts(cik: str) -> dict:
     data = resp.json()
     _disk_cache_write(cik, data)
     # Evict oldest entries beyond the cap (prevents unbounded RAM growth
-    # on small servers — each cached facts dict can be tens of MB)
+    # on small servers - each cached facts dict can be tens of MB)
     while len(_CIK_CACHE) >= _FACTS_CACHE_MAX:
         oldest = min(_CIK_CACHE, key=lambda k: _CIK_CACHE[k]["time"])
         del _CIK_CACHE[oldest]
@@ -213,7 +213,7 @@ def _get_concept_annual(facts: dict, *tags, unit: str = "USD") -> dict:
     """
     Extract annual (FY) values for the first matching XBRL tag.
     Returns {year: value} dict keyed by the PERIOD END YEAR (reliable),
-    not the 'fy' filing-year field (unreliable — a 10-K tags multiple
+    not the 'fy' filing-year field (unreliable - a 10-K tags multiple
     years of comparatives with the same fy).
     Tries multiple tag names since companies use different ones.
     """
@@ -238,7 +238,7 @@ def _get_concept_annual(facts: dict, *tags, unit: str = "USD") -> dict:
                     or val is None or not end:
                 continue
 
-            # Period must be a full year (~365 days) — skip quarterly chunks
+            # Period must be a full year (~365 days) - skip quarterly chunks
             if start and end:
                 try:
                     d0 = datetime.fromisoformat(start)
@@ -251,7 +251,7 @@ def _get_concept_annual(facts: dict, *tags, unit: str = "USD") -> dict:
             else:
                 continue
 
-            # Key by the period END YEAR — this is the actual data year
+            # Key by the period END YEAR - this is the actual data year
             try:
                 period_year = datetime.fromisoformat(end).year
             except Exception:
@@ -268,7 +268,7 @@ def _get_concept_annual(facts: dict, *tags, unit: str = "USD") -> dict:
 
 def _get_concept_instant(facts: dict, *tags, unit: str = "USD") -> dict:
     """
-    Extract instantaneous (balance sheet) values — point-in-time.
+    Extract instantaneous (balance sheet) values - point-in-time.
     Keyed by the period END YEAR (reliable), not the fy field.
     Returns {year: value} most recent first.
     """
@@ -336,7 +336,7 @@ def _latest_val(facts: dict, tag: str):
 def _material(facts: dict, tag: str, ref: float, threshold: float = 0.2) -> bool:
     """True only if this tag carries a MATERIAL share of the company's income
     statement. Many ordinary companies incidentally report a small
-    OperatingLeaseLeaseIncome (subleasing office space) — presence alone must
+    OperatingLeaseLeaseIncome (subleasing office space) - presence alone must
     never reclassify them as a REIT."""
     v = _latest_val(facts, tag)
     return v is not None and ref and v >= threshold * ref
@@ -352,7 +352,7 @@ def _detect_filer_profile(facts: dict) -> str:
             ref = v
 
     # If the filer publishes NO conventional revenue line, it is definitively
-    # not a standard filer — materiality cannot be judged against a zero
+    # not a standard filer - materiality cannot be judged against a zero
     # reference, so fall back to presence-based classification.
     if not ref:
         if _has_tag(facts, "PremiumsEarnedNet"):
@@ -405,7 +405,7 @@ REVENUE_RULES = {
         "parts":  [],
     },
     "standard": {
-        # EXACT original priority order — standard filers must extract
+        # EXACT original priority order - standard filers must extract
         # identically to before these industry profiles were introduced
         "totals": ["RevenueFromContractWithCustomerExcludingAssessedTax",
                    "Revenues",
@@ -465,14 +465,14 @@ DEPRECIATION_RULES = {
 
 def _compose_revenue(facts: dict, profile: str):
     """Standard extraction is authoritative. The industry series replaces it
-    only if the standard series is structurally impossible MORE OFTEN — and
+    only if the standard series is structurally impossible MORE OFTEN - and
     the decision is made ONCE for the whole company, so the series never
     switches source between years."""
     std, std_basis = _revenue_by_rules(facts, REVENUE_RULES["standard"])
     if profile == "standard":
         if std:
             return std, std_basis
-        # Standard extraction found nothing at all — try every industry's
+        # Standard extraction found nothing at all - try every industry's
         # component set rather than returning a company with no revenue.
         for _prof, _rules in REVENUE_RULES.items():
             if _prof == "standard" or not _rules.get("parts"):
@@ -566,9 +566,46 @@ BALANCE_RULES = {
 }
 
 
+def _compose_annual(facts: dict, tags: list):
+    """Per-year merge of alternative tags for the SAME line, in priority order.
+
+    _get_concept_annual stops at the first tag that has any data at all, even
+    when that tag was abandoned years ago. Live examples: KLA's
+    OperatingIncomeLoss ends in FY2014 and ConocoPhillips' CostsAndExpenses in
+    2016, so a first-tag-wins read returns a series that misses every year the
+    model uses. Here each year is taken from the first tag that reports it.
+    Returns ({year: value}, {year: tag}) most recent first.
+    """
+    out, basis = {}, {}
+    for tag in tags:
+        for y, v in (_get_concept_annual(facts, tag) or {}).items():
+            if v is not None and y not in out:
+                out[y], basis[y] = v, tag
+    keys = sorted(out, reverse=True)
+    return {y: out[y] for y in keys}, {y: basis[y] for y in keys}
+
+
+# Current marketable securities (decided 27 Dec 2026). Not cash, so the cash
+# tags miss them, and without their own line they fell inside "other current
+# assets" and so inside WORKING CAPITAL: Arista's $9.0B Year 0 working capital
+# was mostly securities, every year of growth "invested" more of it, and the
+# equity bridge never added it. The DCF takes a "Current Investments" line
+# out of working capital and adds it in the bridge, as for India. Alternative
+# tags for the same line: the first one reported for a year is used.
+CURRENT_INVESTMENT_TAGS = [
+    "ShortTermInvestments",
+    "MarketableSecuritiesCurrent",
+    "AvailableForSaleSecuritiesDebtSecuritiesCurrent",
+    "AvailableForSaleSecuritiesCurrent",
+    "HeldToMaturitySecuritiesCurrent",
+    "OtherShortTermInvestments",
+    "TradingSecuritiesCurrent",
+]
+
+
 def _compose_instant(facts: dict, tags: list):
     """First authoritative instant tag wins (balance-sheet lines are totals,
-    not components — summing them would double-count)."""
+    not components - summing them would double-count)."""
     out = {}
     for tag in tags:
         for y, v in (_get_concept_instant(facts, tag) or {}).items():
@@ -581,7 +618,7 @@ def _revenue_by_rules(facts: dict, rules: dict):
     """Pick ONE concept for the whole series, never a different tag per year.
 
     A source that flips mid-series (Revenues in FY2024, a small fee-income
-    tag in FY2023) manufactures fake growth rates like -84% / +579% — and
+    tag in FY2023) manufactures fake growth rates like -84% / +579% - and
     DCF projections are driven by exactly those year-over-year changes, so
     an inconsistent series is more damaging than a uniformly imperfect one.
     Selection = best year coverage, ties broken by the rules' priority order.
@@ -590,8 +627,8 @@ def _revenue_by_rules(facts: dict, rules: dict):
     # coverage, prefer the one with the larger median value: an aggregate
     # revenue line cannot be SMALLER than a concept nested inside it
     # (ASC-606 contract revenue is a subset of total Revenues). Extra Space
-    # Storage reports both — Revenues ~$3.3B and contract revenue ~$0.16B of
-    # tenant fees — and list-order tiebreaking picked the $0.16B line.
+    # Storage reports both - Revenues ~$3.3B and contract revenue ~$0.16B of
+    # tenant fees - and list-order tiebreaking picked the $0.16B line.
     import statistics as _stats
     _cands = []
     for tag in rules["totals"]:
@@ -633,7 +670,7 @@ def _revenue_by_rules(facts: dict, rules: dict):
         # Still-missing years: compose from this industry's COMPONENTS.
         # Banks in particular often stop publishing a single Revenues line
         # for the newest year while the components (interest income +
-        # non-interest income) are present — previously unreachable because
+        # non-interest income) are present - previously unreachable because
         # the totals branch never fell through to parts.
         parts = rules.get("parts", [])
         if parts:
@@ -660,7 +697,7 @@ def _revenue_by_rules(facts: dict, rules: dict):
                         basis[y]  = "fill_sum:" + "+".join(t for t, _ in present)
         return result, basis
 
-    # No single total line — compose from this industry's components, using
+    # No single total line - compose from this industry's components, using
     # only years where the SAME component set is available
     parts = rules.get("parts", [])
     if not parts:
@@ -684,25 +721,30 @@ def _build_dataframes(facts: dict):
     profile = _detect_filer_profile(facts)
     revenue, revenue_basis = _compose_revenue(facts, profile)
 
-    cost_revenue = _get_concept_annual(facts, "CostOfRevenue", "CostOfGoodsAndServicesSold", "CostOfGoodsSold")
+    # Alternative tags for the same line are merged year by year, so a tag the
+    # filer abandoned years ago no longer hides the one it uses now.
+    cost_revenue, _ = _compose_annual(facts, ["CostOfRevenue", "CostOfGoodsAndServicesSold", "CostOfGoodsSold"])
     # CostsAndExpenses = TOTAL costs incl COGS + OpEx (what we want for NOP).
     # OperatingExpenses alone EXCLUDES COGS for most companies.
     costs_and_expenses = _get_concept_annual(facts, "CostsAndExpenses")
     operating_expenses = _get_concept_annual(facts, "OperatingExpenses")
     operating_income = _get_concept_annual(facts, "OperatingIncomeLoss")
-    pretax       = _get_concept_annual(facts, "IncomeLossFromContinuingOperationsBeforeIncomeTaxesExtraordinaryItemsNoncontrollingInterest", "IncomeLossFromContinuingOperationsBeforeIncomeTaxesMinorityInterestAndIncomeLossFromEquityMethodInvestments")
+    pretax, _ = _compose_annual(facts, [
+        "IncomeLossFromContinuingOperationsBeforeIncomeTaxesExtraordinaryItemsNoncontrollingInterest",
+        "IncomeLossFromContinuingOperationsBeforeIncomeTaxesMinorityInterestAndIncomeLossFromEquityMethodInvestments"])
     tax_expense  = _get_concept_annual(facts, "IncomeTaxExpenseBenefit")
-    interest_exp = _get_concept_annual(facts, "InterestExpense", "InterestExpenseDebt",
-                                       "InterestExpenseBorrowings")
+    interest_exp, _ = _compose_annual(facts, [
+        "InterestExpense", "InterestExpenseNonoperating", "InterestExpenseDebt",
+        "InterestExpenseBorrowings", "InterestAndDebtExpense"])
     # Interest income is REVENUE for a bank but other income for a corporate.
-    # Extracted but not yet consumed downstream — a bank-specific valuation
+    # Extracted but not yet consumed downstream - a bank-specific valuation
     # model would need it; the cash-flow DCF correctly refuses banks instead.
     _interest_income_unused = _get_concept_annual(
         facts, "InvestmentIncomeInterest", "InterestAndDividendIncomeOperating")
     # Net income: NetIncomeLoss is the standard tag, but REITs and companies
     # with non-controlling interests frequently report only ProfitLoss (total
     # incl. NCI) or the available-to-common variant. AvalonBay had NI for just
-    # 2 of 6 years and Essex none at all — which silently broke ROE, cash
+    # 2 of 6 years and Essex none at all - which silently broke ROE, cash
     # conversion and tax-rate derivation downstream.
     net_income = _get_concept_annual(facts, "NetIncomeLoss")
     for _ni_tag in ("ProfitLoss",
@@ -743,11 +785,24 @@ def _build_dataframes(facts: dict):
 
     _bs_rules = BALANCE_RULES.get(profile, BALANCE_RULES["standard"])
     cash                = _compose_instant(facts, _bs_rules["cash"])
-    short_term_debt     = _get_concept_instant(facts, "LongTermDebtCurrent", "DebtCurrent")
+    # Debt. Same definition as before (borrowings due within a year plus
+    # long-term borrowings), but alternative tags are merged year by year.
+    # "LongTermDebt" is the TOTAL including the current portion, so it is kept
+    # separate: adding LongTermDebtCurrent to it counted the current portion
+    # twice. Finance-lease variants are the same balance-sheet line tagged by
+    # filers that combine debt and finance leases.
+    short_term_debt     = _compose_instant(facts, ["LongTermDebtCurrent", "DebtCurrent",
+                                                   "LongTermDebtAndCapitalLeaseObligationsCurrent"])
     net_ppe             = _compose_instant(facts, _bs_rules["net_ppe"])
-    long_term_debt      = _get_concept_instant(facts, "LongTermDebtNoncurrent", "LongTermDebt")
+    long_term_debt      = _compose_instant(facts, ["LongTermDebtNoncurrent",
+                                                   "LongTermDebtAndCapitalLeaseObligations"])
+    long_term_debt_total = _compose_instant(facts, ["LongTermDebt"])
     total_equity        = _get_concept_instant(facts, "StockholdersEquity", "StockholdersEquityIncludingPortionAttributableToNoncontrollingInterest")
     long_term_inv       = _compose_instant(facts, _bs_rules["investments"])
+    # Only for filers with a classified balance sheet; banks and insurers
+    # hold securities as their operating assets.
+    current_inv         = (_compose_instant(facts, CURRENT_INVESTMENT_TAGS)
+                           if profile not in ("bank", "insurance") else {})
     minority_interest   = _get_concept_instant(facts, "MinorityInterest")
 
     # ── Cash flow concepts ────────────────────────────────────────────────────
@@ -789,15 +844,30 @@ def _build_dataframes(facts: dict):
         _d = _get_concept_annual(facts, _tag) or {}
         if _d:
             _exp_series.append((_tag, _d))
+    # Last resort, for filers whose income statement has no operating-income
+    # or total-cost line at all (Eli Lilly goes straight from expense lines to
+    # "income before income taxes"). Operating profit is rebuilt as pre-tax
+    # income plus interest expense, the usual EBIT approximation; other
+    # non-operating income stays inside it. Only for operating companies:
+    # banks and insurers have interest as an operating cost. Interest must be
+    # reported for the year, otherwise the year is skipped rather than
+    # assuming zero.
+    if profile not in ("bank", "insurance"):
+        _pt = {y: revenue[y] - (pretax[y] + interest_exp[y])
+               for y in set(revenue) & set(pretax) & set(interest_exp)
+               if revenue.get(y) and pretax.get(y) is not None
+               and interest_exp.get(y) is not None}
+        if _pt:
+            _exp_series.append(("Revenue-(Pretax+Interest)", _pt))
 
     # ── Choose the expense series, validated against accounting identities ──
     # Two failures found in live SEC data:
-    #  (a) HP redefined CostsAndExpenses in FY2022 — it now excludes COGS, so
+    #  (a) HP redefined CostsAndExpenses in FY2022 - it now excludes COGS, so
     #      the tag reports $8.2B against $43.9B of cost of revenue. Total
     #      expenses can NEVER be less than cost of revenue, so that series is
     #      rejected outright rather than trusted for having long history.
     #  (b) AvalonBay's CostsAndExpenses covers 8 years vs 16 for
-    #      OperatingIncomeLoss — measuring coverage over ALL history rejected
+    #      OperatingIncomeLoss - measuring coverage over ALL history rejected
     #      the correct series even though it covers every year we use.
     #      Coverage is therefore measured over the TARGET years only.
     def _covers(series):
@@ -875,11 +945,25 @@ def _build_dataframes(facts: dict):
     income_df = pd.DataFrame(income_data, index=col_labels).T
 
     # ── Total Debt = Long Term Debt + Current/Short Term Debt ──────────────────
-    total_debt_row = []
+    total_debt_row, debt_basis = [], {}
     for y in years:
-        ltd = long_term_debt.get(y, 0) or 0
-        std = short_term_debt.get(y, 0) or 0
-        total_debt_row.append(ltd + std if (ltd or std) else None)
+        ltd = long_term_debt.get(y)
+        std = short_term_debt.get(y)
+        tot = long_term_debt_total.get(y)
+        if ltd is not None:
+            total_debt_row.append(ltd + (std or 0))
+            debt_basis[y] = "noncurrent+current" if std is not None else "noncurrent only"
+        elif tot is not None:
+            # LongTermDebt already contains the current portion of long-term
+            # debt; only short-term borrowings outside it would be missing.
+            total_debt_row.append(tot)
+            debt_basis[y] = "LongTermDebt (incl. current portion)"
+        elif std is not None:
+            total_debt_row.append(std)
+            debt_basis[y] = "current only"
+        else:
+            total_debt_row.append(None)
+            debt_basis[y] = "not reported"
 
     # Balance sheet DataFrame
     balance_data = {
@@ -889,6 +973,7 @@ def _build_dataframes(facts: dict):
         "Current Portion Of Long Term Debt": row(short_term_debt),
         "Net PPE":                           row(net_ppe),
         "Long Term Investments":             row(long_term_inv),
+        "Current Investments":               row(current_inv),
         "Minority Interest":                 row(minority_interest),
         "Total Debt":                        total_debt_row,
         "Total Stockholders Equity":         row(total_equity),
@@ -907,7 +992,7 @@ def _build_dataframes(facts: dict):
     cashflow_df = pd.DataFrame(cashflow_data, index=col_labels).T
 
     # Structural metadata for downstream models: banks/insurers file
-    # UNCLASSIFIED balance sheets — working capital is not merely missing,
+    # UNCLASSIFIED balance sheets - working capital is not merely missing,
     # it is undefined for them, and a cash-flow DCF is inappropriate.
     try:
         income_df.attrs["filer_profile"]  = profile
@@ -930,6 +1015,8 @@ def _build_dataframes(facts: dict):
             "net_income":     dict(net_income),
             "depreciation":   dict(depreciation),
             "capex":          dict(capex),
+            "debt_basis":     debt_basis,
+            "total_debt":     {y: v for y, v in zip(years, total_debt_row)},
         }
     except Exception:
         pass
@@ -958,8 +1045,11 @@ def get_sec_company_data(ticker: str):
 
     # Most recent year's values for the info dict
     def latest(df, row_name):
+        # None, not NaN, when the latest year is missing: NaN is truthy, so
+        # "latest(...) or 0.0" used to pass NaN through to the DCF.
         try:
-            return float(df.loc[row_name].iloc[0])
+            v = float(df.loc[row_name].iloc[0])
+            return v if v == v and abs(v) != float("inf") else None
         except Exception:
             return None
 
@@ -970,7 +1060,7 @@ def get_sec_company_data(ticker: str):
     # Shares outstanding from SEC (dei taxonomy)
     shares = _get_shares_outstanding(facts)
 
-    # Sector from SEC submissions (SIC code) — needed for Relative Valuation
+    # Sector from SEC submissions (SIC code) - needed for Relative Valuation
     sector = "Unknown"
     try:
         sub_url = SEC_SUBMISSIONS_URL.format(cik=cik)
@@ -991,7 +1081,7 @@ def get_sec_company_data(ticker: str):
         "totalCash":          total_cash,
         "netIncome":          latest(income_df, "Net Income"),
         "sharesOutstanding":  shares,
-        # Price fields — filled by _enrich_with_price() below
+        # Price fields - filled by _enrich_with_price() below
         "currentPrice":       None,
         "regularMarketPrice": None,
         "beta":               None,
@@ -1007,10 +1097,54 @@ def get_sec_company_data(ticker: str):
         "_cik":               cik,
     }
 
+    # Detailed industry for the DCF's industry beta (27 Dec 2026). The SIC
+    # code only gives a broad sector: waste companies (SIC 4953) came out as
+    # "Utilities" (beta 0.33) and Arista as "Industrials" (Machinery). Yahoo's
+    # industry matches Damodaran's list closely and is what India already
+    # stores. Fetched only during ingest, and only when the stored label is
+    # missing or older than 90 days; the DCF reads the stored label.
+    if _os.environ.get("MINITRADEIQ_INGEST"):
+        _yi = _us_yahoo_industry(ticker)
+        if _yi:
+            info["_industry_yahoo"] = _yi
+            info["industryYahoo"] = _yi
+
     # Enrich with live price + beta + sector from a price source
     info = _enrich_with_price(ticker, info)
 
     return info, income_df, balance_df, cashflow_df
+
+
+_YAHOO_BLOCKED = None   # set after the first rate-limit answer in a run
+
+
+def _us_yahoo_industry(ticker: str):
+    """Yahoo's detailed industry for a US ticker, or None. Skipped when the
+    store already has a label fresher than 90 days, and for the rest of the
+    run once Yahoo rate-limits us (a blocked call costs time and returns
+    nothing)."""
+    global _YAHOO_BLOCKED
+    try:
+        from data_store import get_industry_details
+        stored = get_industry_details(ticker.upper(), max_age_days=90)
+        if stored and stored.get("yahoo") and stored.get("fresh"):
+            return None
+    except Exception:
+        pass
+    if _YAHOO_BLOCKED:
+        return None
+    try:
+        import logging
+        import yfinance as yf
+        logging.getLogger("yfinance").setLevel(logging.CRITICAL)
+        tk = yf.Ticker(ticker.upper())
+        yinfo = tk.get_info() if hasattr(tk, "get_info") else tk.info
+        label = (yinfo.get("industry") or yinfo.get("industryDisp") or "").strip()
+        return label or None
+    except Exception as e:
+        if "429" in str(e) or "Too Many Requests" in str(e) or "Rate" in str(e):
+            _YAHOO_BLOCKED = str(e)[:80]
+        return None
 
 
 def _get_shares_outstanding(facts: dict):
@@ -1057,7 +1191,7 @@ def _get_shares_outstanding(facts: dict):
 def _enrich_with_price(ticker: str, info: dict) -> dict:
     """
     SEC has no live price. Pull current price + market cap from yfinance
-    fast_info — a lightweight, cached call that rarely rate-limits (it does
+    fast_info - a lightweight, cached call that rarely rate-limits (it does
     NOT hit the heavy /quoteSummary endpoint that .info uses).
 
     We deliberately AVOID t.info here since that's the heavy call that gets
@@ -1075,7 +1209,7 @@ def _enrich_with_price(ticker: str, info: dict) -> dict:
         import yfinance as yf
         t = yf.Ticker(ticker)
 
-        # fast_info is a lightweight object (NOT a dict) — use getattr only
+        # fast_info is a lightweight object (NOT a dict) - use getattr only
         fast = t.fast_info
 
         price = None
@@ -1118,7 +1252,7 @@ def _enrich_with_price(ticker: str, info: dict) -> dict:
             info["beta"] = 1.0
 
     except Exception:
-        # yfinance failed entirely — financials still work; default beta
+        # yfinance failed entirely - financials still work; default beta
         if info.get("beta") is None:
             info["beta"] = 1.0
 
@@ -1186,4 +1320,28 @@ def diagnose(ticker: str) -> dict:
             if annual:
                 latest = max(annual)
                 print(f"  {tag:<62} {latest}: {annual[latest]:.4g}  ({len(annual)} yrs)")
+
+    print("\nincome before tax and interest concepts:")
+    for tag in sorted(ug):
+        low = tag.lower()
+        if ("beforeincometaxes" in low or low.startswith("interestexpense")
+                or low == "interestanddebtexpense"):
+            annual = _get_concept_annual(facts, tag)
+            if annual:
+                latest = max(annual)
+                print(f"  {tag:<62} {latest}: {annual[latest]:.4g}  ({len(annual)} yrs)")
+
+    print("\ndebt used by the model:")
+    for y, b in sorted(rep.get("debt_basis", {}).items(), reverse=True):
+        v = rep.get("total_debt", {}).get(y)
+        print(f"  {y}: {v if v is None else f'{v:.4g}'}  ({b})")
+    print("\nAVAILABLE us-gaap debt concepts (balance-sheet values, latest year):")
+    for tag in sorted(ug):
+        low = tag.lower()
+        if any(k in low for k in ("debt", "borrowing", "notespayable",
+                                  "commercialpaper", "leaseobligation")):
+            inst = _get_concept_instant(facts, tag)
+            if inst and abs(inst[max(inst)] or 0) > 1e5:   # skip rates and counts
+                latest = max(inst)
+                print(f"  {tag:<62} {latest}: {inst[latest]:.4g}")
     return rep
