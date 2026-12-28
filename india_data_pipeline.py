@@ -19,7 +19,7 @@ Requirements: httpx, pdfplumber (fallback only)
 Env: GROQ_API_KEY (fallback only)
 """
 
-INDIA_PIPELINE_BUILD = "2026-12-28e (owners' profit checked against EPS x shares, swapped tags corrected; whole-filing scale errors rescaled when EPS proves them; Yahoo share count when the filings have none; basis rule: consolidated when it covers the latest year and 3+ years; years on the other basis deleted; negative owners' equity not flagged as a data error; old unsourced years deleted after a successful run; bank and insurer book value, profit and revenue tags; no PDF fallback for banks, NBFCs and insurers; parent profit of 0 replaced by total less minority; insurers' 0 dividends stored as not reported; standalone statements for the sum of the parts, kept apart from the main store; dividends paid stored from the cash flow statement; lease payments stored from the cash flow statement; rejected years deleted from the store; UTF-8 output; known year-end changes: ACC and Ambuja from FY2024; no Yahoo fill for a year left out as a short period; year-end month confirmed from the filing; earlier filing used when the latest is missing or empty; parts check only when every part is reported; NSE quote 403 stops after first; integrated filing FY2025+, exact XBRL tags, line-by-line balance sheet, one reporting basis, detailed industry)"
+INDIA_PIPELINE_BUILD = "2026-12-28f (SIEMENS from FY2026 and ASTERDM from FY2024, first years of today's business; owners' profit checked against EPS x shares, swapped tags corrected; whole-filing scale errors rescaled when EPS proves them; Yahoo share count when the filings have none; basis rule: consolidated when it covers the latest year and 3+ years; years on the other basis deleted; negative owners' equity not flagged as a data error; old unsourced years deleted after a successful run; bank and insurer book value, profit and revenue tags; no PDF fallback for banks, NBFCs and insurers; parent profit of 0 replaced by total less minority; insurers' 0 dividends stored as not reported; standalone statements for the sum of the parts, kept apart from the main store; dividends paid stored from the cash flow statement; lease payments stored from the cash flow statement; rejected years deleted from the store; UTF-8 output; known year-end changes: ACC and Ambuja from FY2024; no Yahoo fill for a year left out as a short period; year-end month confirmed from the filing; earlier filing used when the latest is missing or empty; parts check only when every part is reported; NSE quote 403 stops after first; integrated filing FY2025+, exact XBRL tags, line-by-line balance sheet, one reporting basis, detailed industry)"
 
 import os
 import io
@@ -1362,6 +1362,17 @@ def balance_sheet_checks(y: dict) -> str:
 KNOWN_YEAR_END_CHANGES = {
     "AMBUJACEM": 2024,
     "ACC":       2024,
+    # Decided with Yllod, 28 Dec 2026: start from the first year of the
+    # business as it is today (demerger or divestment), like ACC and Ambuja.
+    "SIEMENS":   2026,    # energy business demerged to Siemens Energy India in 2025;
+                          # FY2025 was a 6-month changeover period
+    "ASTERDM":   2024,    # GCC (Gulf) business separated; FY2023 and earlier include it
+}
+FIRST_YEAR_REASON = {
+    "AMBUJACEM": "year end changed",
+    "ACC":       "year end changed",
+    "SIEMENS":   "energy business demerged",
+    "ASTERDM":   "Gulf business separated",
 }
 
 
@@ -1386,7 +1397,8 @@ def ingest_india_own(ticker: str, basis_override: str = None, save=None) -> bool
         _dropped = sorted((y for y in all_filings if y < first_fy), reverse=True)
         all_filings = {y: v for y, v in all_filings.items() if y >= first_fy}
         if _dropped:
-            print(f"  year end changed: FY{first_fy} onward only; left out FY{_dropped}")
+            print(f"  {FIRST_YEAR_REASON.get(symbol, 'year end changed')}: FY{first_fy} onward only; "
+                  f"left out FY{_dropped}")
     years = sorted(all_filings.keys(), reverse=True)[:6]
     basis, basis_note = choose_basis(all_filings, years)
     if basis_override:
