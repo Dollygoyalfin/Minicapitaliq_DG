@@ -2315,7 +2315,7 @@
           const grid = ts && ts.rows ? `<table class="data-table" style="margin-top:6px;font-size:0.75rem"><thead><tr><th>Terminal growth (rows) vs return on new capital</th>${ts.columns.map(c => `<th>${c}</th>`).join("")}</tr></thead><tbody>${ts.rows.map(r => `<tr><td>${p(r.terminal_growth)}</td>${ts.columns.map(c => `<td>${r.value_per_share[c] == null ? "-" : fmt(r.value_per_share[c])}</td>`).join("")}</tr>`).join("")}</tbody></table><div style="font-size:0.7rem;color:var(--muted)">${ts.note}</div>` : "";
           const wc = d.wacc_components || {}, kb = wc.cost_of_equity_build;
           const p2 = x => x == null ? "-" : (x * 100).toFixed(2) + "%";
-          const rateLine = kb ? `<div><b>Discount rate:</b> cost of equity ${p2(wc.cost_of_equity)} = risk-free ${p2(kb.risk_free)} + beta ${kb.beta} x ${p2(kb.mature_market_erp)}${kb.country_risk_premium ? ` + ${kb.lambda} x country risk ${p2(kb.country_risk_premium)}${kb.lambda_detail && kb.lambda_detail.basis ? ` (${kb.lambda_detail.basis})` : ""}` : ""}. Cost of debt ${p2(wc.cost_of_debt)}: ${wc.cost_of_debt_basis || "-"}. WACC ${p2(d.wacc)}.</div>` : "";
+          const rateLine = kb ? `<div><b>Discount rate:</b> cost of equity ${p2(wc.cost_of_equity)} = risk-free ${p2(kb.risk_free)} + beta ${kb.beta} x ${p2(kb.mature_market_erp)}${kb.country_risk_premium ? ` + ${kb.lambda} x country risk ${p2(kb.country_risk_premium)}${kb.lambda_detail && kb.lambda_detail.basis ? ` (${kb.lambda_detail.basis})` : ""}` : ""}. Cost of debt ${p2(wc.cost_of_debt)}: ${wc.cost_of_debt_basis || "-"}. WACC ${p2(d.wacc)}${wc.tax_rate_for_debt ? ` (tax saving at ${p2(wc.tax_rate_for_debt)})` : ""}.${wc.synthetic_rating ? `<br><b>Credit:</b> ${wc.synthetic_rating}, ${wc.rating_basis || ""}${wc.interest_coverage != null ? `, cover ${wc.interest_coverage}x` : ""}${wc.interest_coverage_lease_adjusted != null && wc.lease_rate ? `; lease-adjusted cover ${wc.interest_coverage_lease_adjusted}x` : ""}${wc.lease_adjusted_safeguard_applied ? " (safeguard applied)" : ""}.` : ""}</div>` : "";
           return `<div style="font-size:0.8rem;margin:0 0 10px;line-height:1.5">${rateLine}${capexLine}
             <div><b>Terminal value:</b> ${tr.moat
               ? `moat test passed (ROIC above WACC every year, median ${p(tr.historical_median_roic)}): return on new capital fades from ${p(tr.historical_median_roic)} to WACC ${p(tr.wacc)} over ${(tr.fade_path || []).length || 10} years, then ROIC = WACC.`
@@ -2374,10 +2374,33 @@
           <div class="metric"><div class="m-label">+ Total PV FCFF</div><div class="m-value nu">${fmt(d.total_pv_fcff)}</div></div>
           <div class="metric"><div class="m-label">+ PV Terminal Value</div><div class="m-value nu">${fmt(d.pv_terminal_value)}</div></div>
           <div class="metric"><div class="m-label">= Enterprise Value</div><div class="m-value">${fmt(d.enterprise_value)}</div></div>
+          ${(() => {
+            const b = d.bridge_lines;
+            if (!b) return `
           <div class="metric"><div class="m-label">+ Cash</div><div class="m-value nu">${fmt(d.total_cash)}</div></div>
           <div class="metric"><div class="m-label">+ Investments</div><div class="m-value nu">${fmt(d.investments)}</div></div>
           <div class="metric"><div class="m-label">− Total Debt</div><div class="m-value nd">${fmt(d.total_debt)}</div></div>
-          <div class="metric"><div class="m-label">− Minority Interest</div><div class="m-value nd">${fmt(d.minority_interest)}</div></div>
+          <div class="metric"><div class="m-label">− Minority Interest</div><div class="m-value nd">${fmt(d.minority_interest)}</div></div>`;
+            const L = b.lease_estimate || {};
+            const rows = [
+              ["+ Cash", b.cash_and_equivalents, true],
+              ["+ Other bank balances", b.other_bank_balances, false],
+              ["+ Current investments", b.current_investments, false],
+              ["+ Other cash-like items", b.inferred_cash_like, false],
+              ["+ Current loans given", b.current_loans_given, false],
+              ["+ Non-current investments", b.non_current_investments, false],
+              ["− Borrowings", -(b.borrowings || 0), true],
+              [`− Lease liabilities (${L.basis && L.basis.startsWith("documented") ? "documented" : "estimated"})`,
+               -((b.lease_liabilities ?? b.lease_liabilities_estimated) || 0), false,
+               L.applied ? (L.basis && L.basis.startsWith("documented")
+                 ? `annual report: ${L.source || ""}${L.page ? ", p. " + L.page : ""}; lease rate ${(L.rate * 100).toFixed(2)}%`
+                 : `lease interest ${fmt(L.lease_interest_estimated)} ÷ ${(L.rate * 100).toFixed(2)}%${L.bounded_by_lease_payments ? " (bounded by lease payments)" : ""}`) : ""],
+              ["− Non-current trade payables", -(b.non_current_trade_payables || 0), false],
+              ["− Minority interest", -(b.minority_interest || 0), true],
+            ];
+            return rows.filter(r => r[2] || (r[1] && Math.abs(r[1]) > 0)).map(r =>
+              `<div class="metric"><div class="m-label">${r[0]}</div><div class="m-value ${r[0][0] === "+" ? "nu" : "nd"}">${fmt(r[1])}</div>${r[3] ? `<div style="font-size:0.65rem;color:var(--muted)">${r[3]}</div>` : ""}</div>`).join("");
+          })()}
           <div class="metric"><div class="m-label">= Equity Value</div><div class="m-value">${fmt(d.equity_value_dcf)}</div></div>
           <div class="metric"><div class="m-label">÷ Shares Out.</div><div class="m-value">${fmt(d.shares_outstanding)}</div></div>
           <div class="metric"><div class="m-label">= Intrinsic Value</div><div class="m-value nu">${d.intrinsic_value_per_share ? Number(d.intrinsic_value_per_share).toFixed(2) : "-"}</div></div>
