@@ -428,6 +428,81 @@ def _country_lambda(symbol):
                                              if share < LAMBDA_FLOOR else ""))})
 
 
+# ── Documented lease figures (decided with Yllod, 28 Dec 2026) ───────────────
+# lease_inputs.csv next to main.py (or env LEASE_INPUTS_CSV), kept in the repo.
+# Columns: symbol, fiscal_year, basis, lease_liability_cr,
+# lease_liability_opening_cr, lease_interest_cr, source, page, report_date, note
+# Figures from the annual report's lease note (Ind AS 116). Used only when the
+# row is for the store's latest fiscal year and the same reporting basis, has
+# a source, and gives a plausible rate (2% to 25%). Otherwise the estimate is
+# used and the reason is shown.
+_LEASE_CACHE = {"mtime": None, "rows": {}}
+
+
+def _load_lease_inputs():
+    import csv as _csv
+    path = os.environ.get("LEASE_INPUTS_CSV") or os.path.join(
+        os.path.dirname(os.path.abspath(__file__)), "lease_inputs.csv")
+    try:
+        mt = os.path.getmtime(path)
+    except OSError:
+        return {}
+    if _LEASE_CACHE["mtime"] == mt:
+        return _LEASE_CACHE["rows"]
+    rows = {}
+    try:
+        with open(path, newline="", encoding="utf-8-sig") as fh:
+            for r in _csv.DictReader(fh):
+                sym = (r.get("symbol") or "").strip().upper().replace(".NS", "")
+                if sym:
+                    rows.setdefault(sym, []).append({k: (v or "").strip() for k, v in r.items() if k})
+    except Exception:
+        return {}
+    _LEASE_CACHE.update(mtime=mt, rows=rows)
+    return rows
+
+
+def _lease_input_for(symbol, fiscal_year, basis):
+    """(figures in rupees, None) for a valid documented row, else (None, reason)."""
+    sym = (symbol or "").upper().replace(".NS", "")
+    rows = _load_lease_inputs().get(sym) or []
+    if not rows:
+        return None, None
+    why = []
+    for r in rows:
+        try:
+            fy = int(float(r.get("fiscal_year") or 0))
+        except ValueError:
+            fy = 0
+        if str(fy) != str(fiscal_year):
+            why.append(f"row is for FY{fy}, the store's latest year is FY{fiscal_year}")
+            continue
+        rb = (r.get("basis") or "").lower()
+        if basis and rb and rb != basis:
+            why.append(f"row is {rb}, the store is {basis}")
+            continue
+        if not r.get("source"):
+            why.append("row has no source")
+            continue
+        try:
+            close = float(r.get("lease_liability_cr")) * 1e7
+            opening = (float(r["lease_liability_opening_cr"]) * 1e7
+                       if r.get("lease_liability_opening_cr") else None)
+            interest = float(r.get("lease_interest_cr")) * 1e7
+        except (TypeError, ValueError):
+            why.append("lease liability or lease interest missing or not a number")
+            continue
+        base = (close + opening) / 2 if opening else close
+        rate = interest / base if base > 0 else None
+        if close <= 0 or rate is None or not 0.02 <= rate <= 0.25:
+            why.append(f"implied lease rate {rate if rate is None else f'{rate:.2%}'} is outside 2% to 25%")
+            continue
+        return {"liability": close, "opening": opening, "interest": interest, "rate": rate,
+                "source": r.get("source"), "page": r.get("page"),
+                "report_date": r.get("report_date"), "note": r.get("note")}, None
+    return None, "; ".join(why) or "no usable row"
+
+
 def _cost_of_equity(rf, beta, total_erp, market, symbol=None):
     """Cost of equity, one rule for every endpoint (27 Dec 2026):
         Ke = risk-free + beta x mature-market ERP + lambda x country risk premium
@@ -1457,7 +1532,8 @@ def get_convergence(
  
         wacc = (
             (equity_val / total_capital) * cost_of_equity +
-            (debt_val   / total_capital) * cost_of_debt * (1 - avg_tax)
+            (debt_val   / total_capital) * cost_of_debt
+            * (1 - float(MARKET_INPUTS.get((market or "us").lower(), MARKET_INPUTS["us"]).get("marginal_tax") or 0.25))
         )
         _wacc_basis = "Convergence's own estimate (the DCF engine could not run)"
         _bridge_net = total_cash - total_debt      # replaced by the engine's bridge
@@ -1899,7 +1975,7 @@ def get_convergence(
 # ─────────────────────────────────────────────────────────────────────────────
 
 # Requires: from fmp_data_layer import get_company_data   (add this import to main.py)
-DCF_BUILD = "2026-12-27c (India lease liabilities estimated from finance costs, bounded by lease payments, deducted as debt and in WACC; all 144 Yahoo industry labels mapped to Damodaran industries; cost of equity = risk-free + beta x mature-market premium + lambda x country risk premium, lambda 1 unless a documented override; actual cost of debt only up to the synthetic rate + 2 points and not below the risk-free rate; waste companies on Environmental & Waste Services; missing interest flagged; terminal value bands: capex-heavy exception only up to 100% of EV and with positive final-year FCFF; 100-115% forecast window too short; above 115% model breakdown; capex on producing assets: CWIP commissioned over 2 years, asset turnover fades to the historical median; terminal reinvestment = g / return on new capital, = WACC unless the ROIC moat test passes (then a 10-year fade to WACC); terminal sensitivity grid; broker forecast for Years 1-2 from forecasts.csv; cost of equity vs cost of debt and WACC-growth spread checks; terminal-value check against the steady-state share; terminal growth defaults to the rates table: India 5%, US 3%; working-capital check by industry; all three tabs take the DCF tab's inputs; one DCF engine for /dcf, /convergence and /reverse-dcf; sanity checks; missing years annualised; levered industry beta for financial firms; line-by-line working capital; maintenance + growth capex; industry beta on detailed industry, no floor on industry betas; synthetic cost of debt; no assumed debt; no MI cap; data-error gate)"
+DCF_BUILD = "2026-12-28a (documented lease figures from lease_inputs.csv; credit rating on borrowings only, lease-adjusted rating when lease-adjusted cover is below 1.5x; undocumented lease rate = government yield + 1 point; leases and borrowings each at their own rate; tax saving on debt at the marginal rate; India lease liabilities estimated from finance costs, bounded by lease payments, deducted as debt and in WACC; all 144 Yahoo industry labels mapped to Damodaran industries; cost of equity = risk-free + beta x mature-market premium + lambda x country risk premium, lambda 1 unless a documented override; actual cost of debt only up to the synthetic rate + 2 points and not below the risk-free rate; waste companies on Environmental & Waste Services; missing interest flagged; terminal value bands: capex-heavy exception only up to 100% of EV and with positive final-year FCFF; 100-115% forecast window too short; above 115% model breakdown; capex on producing assets: CWIP commissioned over 2 years, asset turnover fades to the historical median; terminal reinvestment = g / return on new capital, = WACC unless the ROIC moat test passes (then a 10-year fade to WACC); terminal sensitivity grid; broker forecast for Years 1-2 from forecasts.csv; cost of equity vs cost of debt and WACC-growth spread checks; terminal-value check against the steady-state share; terminal growth defaults to the rates table: India 5%, US 3%; working-capital check by industry; all three tabs take the DCF tab's inputs; one DCF engine for /dcf, /convergence and /reverse-dcf; sanity checks; missing years annualised; levered industry beta for financial firms; line-by-line working capital; maintenance + growth capex; industry beta on detailed industry, no floor on industry betas; synthetic cost of debt; no assumed debt; no MI cap; data-error gate)"
 
  
 def _json_safe(fn):
@@ -2100,7 +2176,7 @@ DCF_METHOD = {
                "explicit year"),
     "discount_rate": "WACC (cost of equity from CAPM; actual debt only)",
     "equity_bridge": ("enterprise value + cash, other bank balances, current investments, "
-                      "current loans given and non-current investments - borrowings - lease liabilities (estimated, India) - "
+                      "current loans given and non-current investments - borrowings - lease liabilities (India: documented or estimated) - "
                       "non-current trade payables - minority interest"),
 }
 
@@ -3066,14 +3142,127 @@ def get_dcf(
         # = risk-free + country default spread + company default spread (the
         # risk-free rate here has the country spread taken out).
         _ebit0 = revenue_series[0] - opex_series[0]
-        _coverage = (_ebit0 / interest_expense) if interest_expense > 0 else None
-        if _coverage is not None:
-            _syn_rating, _syn_spread = _synthetic_rating(_coverage)
-        else:
-            _syn_rating, _syn_spread = SYNTHETIC_RATINGS[-1][1], SYNTHETIC_RATINGS[-1][2]
         _country_spread = _mkt_inputs["default_spread"]
-        _kd_synthetic = risk_free_rate + _country_spread + _syn_spread
         _gov = risk_free_rate + _country_spread
+        _mtax = float(_mkt_inputs.get("marginal_tax") or 0.25)
+
+        def _rating_for(_cv):
+            """Synthetic rating and spread; no interest cost = top rating."""
+            if _cv is None:
+                return SYNTHETIC_RATINGS[-1][1], SYNTHETIC_RATINGS[-1][2]
+            return _synthetic_rating(_cv)
+
+        # Average borrowings, latest year and the year before (by fiscal year)
+        _borr_avg = 0.0
+        if total_debt > 0:
+            _dby = []
+            _yl0 = _yr_int(year_labels[0])
+            for _yy in ((_yl0, _yl0 - 1) if _yl0 is not None else ()):
+                _bci = _bal_year_to_col.get(_yy)
+                _dd = _bs_value(balance_df, "total debt", _bci) if _bci is not None else None
+                if _dd and _dd > 0:
+                    _dby.append(_dd)
+            _borr_avg = sum(_dby) / 2 if len(_dby) == 2 else total_debt
+
+        # ── Lease liabilities (India; 27-28 Dec 2026) ─────────────────────
+        # Under Ind AS 116 operating profit is before lease interest, so
+        # leases are debt: deducted in the bridge and weighted in WACC.
+        #  1. Documented figures (lease_inputs.csv, from the annual report's
+        #     lease note) are used when valid: actual liability, actual lease
+        #     interest, rate = interest / average liability.
+        #  2. Otherwise estimated: lease interest = finance costs - borrowing
+        #     rate x average borrowings, between 0 and the year's lease
+        #     payments; liability = lease interest / lease rate, where the
+        #     lease rate = government bond yield + 1 point (documented lessee
+        #     rates: Bata 8.29%, Bajaj Auto India 8.60%).
+        # US GAAP operating leases sit inside operating costs: no adjustment.
+        _lease_liab, _lease_int, _lease_rate = 0.0, 0.0, None
+        _lease = {"applied": False}
+        if (market or "").lower() == "india":
+            _sb = ((info.get("_filing_basis") or {}).get(str(year_labels[0])) or "").lower()
+            _doc, _doc_why = _lease_input_for(ticker, year_labels[0], _sb)
+            _lp_row = find_row(cashflow_df, "lease payments")
+            _cfc0 = _cf_col_for(0)
+            _lease_pay0 = (safe_float(cashflow_df, _lp_row, _cfc0)
+                           if (_lp_row and _cfc0 is not None) else None)
+            if _doc:
+                _lease_int, _lease_liab, _lease_rate = _doc["interest"], _doc["liability"], _doc["rate"]
+                _lease = {"applied": True, "basis": "documented (lease_inputs.csv)",
+                          "lease_liability": round(_lease_liab, 2),
+                          "lease_liability_opening": (round(_doc["opening"], 2) if _doc["opening"] else None),
+                          "lease_interest": round(_lease_int, 2),
+                          "rate": round(_lease_rate, 4),
+                          "rate_basis": "lease interest / average lease liability (documented)",
+                          "source": _doc["source"], "page": _doc["page"],
+                          "report_date": _doc["report_date"], "note": _doc["note"],
+                          "finance_costs": round(interest_expense, 2),
+                          "lease_payments": (round(abs(_lease_pay0), 2) if _lease_pay0 else None)}
+            elif _lease_pay0 is None:
+                _lease["reason"] = ("lease payments for the latest year are not in the store "
+                                    "(re-ingest with pipeline 2026-12-27a)")
+            elif abs(_lease_pay0) <= 0:
+                _lease["reason"] = "no lease payments reported"
+            elif interest_expense <= 0:
+                _lease["reason"] = "no finance costs reported"
+            else:
+                _lease_pay0 = abs(_lease_pay0)
+                _lease_rate = _gov + 0.01
+                # Lease interest and the borrowing rate depend on each other
+                # (the rating uses cover on borrowings): solve together.
+                _rt, _sp = _rating_for(_ebit0 / interest_expense)
+                _li = 0.0
+                for _it in range(12):
+                    _kdb = risk_free_rate + _country_spread + _sp
+                    _li = min(max(interest_expense - _kdb * _borr_avg, 0.0), _lease_pay0)
+                    _fund = interest_expense - _li
+                    _rt2, _sp2 = _rating_for((_ebit0 / _fund) if _fund > 0 else None)
+                    if _sp2 == _sp:
+                        break
+                    _rt, _sp = _rt2, _sp2
+                _raw_li = interest_expense - (risk_free_rate + _country_spread + _sp) * _borr_avg
+                _lease_int = _li
+                _lease_liab = _lease_int / _lease_rate if _lease_int > 0 else 0.0
+                _lease = {"applied": _lease_liab > 0, "basis": "estimated",
+                          "method": ("lease interest = finance costs - borrowing rate x average "
+                                     "borrowings, between 0 and the year's lease payments; "
+                                     "lease liability = lease interest / lease rate"),
+                          "finance_costs": round(interest_expense, 2),
+                          "average_borrowings": round(_borr_avg, 2),
+                          "lease_payments": round(_lease_pay0, 2),
+                          "lease_interest_estimated": round(_lease_int, 2),
+                          "bounded_by_lease_payments": _raw_li > _lease_pay0,
+                          "rate": round(_lease_rate, 4),
+                          "rate_basis": (f"government bond yield {_gov:.2%} + 1 point "
+                                         f"(no documented lease figures)"),
+                          "lease_liability_estimated": round(_lease_liab, 2),
+                          "note": ("an estimate: results filings carry no lease-liability balance; "
+                                   "finance costs can include non-lease interest (Bata: 17 cr of "
+                                   "134.6 cr); add documented figures to lease_inputs.csv")}
+                if _lease_liab <= 0:
+                    _lease["reason"] = "finance costs are covered by interest on borrowings"
+            if _doc_why:
+                _lease["documented_row_ignored"] = _doc_why
+
+        # ── Credit rating: cover on borrowings (Yllod, 28 Dec 2026) ───────
+        # Leases are debt, but a company whose "debt" is store or site leases
+        # is not rated down for them: the rating uses operating profit /
+        # interest on borrowings (finance costs less lease interest).
+        # Safeguard: if lease-adjusted cover (operating profit / all finance
+        # costs) is below 1.5x, rent is a real default risk and the
+        # lease-adjusted rating is used instead.
+        _funded_interest = max(interest_expense - _lease_int, 0.0)
+        _coverage_lease_adj = (_ebit0 / interest_expense) if interest_expense > 0 else None
+        _coverage = (_ebit0 / _funded_interest) if _funded_interest > 0 else None
+        _rating_basis = ("operating profit / finance costs" if _lease_int <= 0 else
+                         "operating profit / interest on borrowings (finance costs less lease interest)")
+        _lease_safeguard = False
+        if _lease_int > 0 and _coverage_lease_adj is not None and _coverage_lease_adj < 1.5:
+            _lease_safeguard = True
+            _coverage = _coverage_lease_adj
+            _rating_basis = (f"lease-adjusted cover {_coverage_lease_adj:.2f}x is below 1.5x, so "
+                             f"the rating counts lease interest")
+        _syn_rating, _syn_spread = _rating_for(_coverage)
+        _kd_synthetic = risk_free_rate + _country_spread + _syn_spread
         _kd_actual = None
         if total_debt > 0 and interest_expense > 0:
             # Average of the last two balances, matched BY YEAR (the old code
@@ -3088,7 +3277,7 @@ def get_dcf(
                 if _d and _d > 0:
                     _debt_by_year.append(_d)
             _avg_debt = (sum(_debt_by_year) / 2 if len(_debt_by_year) == 2 else total_debt)
-            _kd_actual = interest_expense / _avg_debt
+            _kd_actual = (_funded_interest / _avg_debt) if _funded_interest > 0 else None
         if _kd_actual is not None and market_cap and total_debt < 0.02 * market_cap:
             cost_of_debt = _kd_synthetic
             kd_basis = (f"synthetic rating {_syn_rating}: borrowings are under 2% of market "
@@ -3129,80 +3318,14 @@ def get_dcf(
                             + ("; no borrowings, so debt has no weight in WACC"
                                if total_debt <= 0 else ""))
 
-        # ── Lease liabilities, estimated (India; decided 27 Dec 2026) ────────
-        # Under Ind AS 116 rent becomes depreciation + lease interest, and our
-        # operating profit is before ALL finance costs, so leases must count as
-        # debt: deducted in the bridge and weighted in WACC. Results filings
-        # carry no lease-liability balance (probe of 8 lease-heavy companies,
-        # 27 Dec), so it is estimated:
-        #   lease interest   = finance costs (P&L, accrual basis)
-        #                      - synthetic cost of debt x average borrowings,
-        #                      never below 0 and never above the year's lease
-        #                      payments (bank charges or interest on tax inside
-        #                      finance costs cannot become phantom leases);
-        #   lease liability  = lease interest / synthetic cost of debt
-        #                      (the company's incremental borrowing rate).
-        # Maintenance capex = total depreciation, which includes right-of-use
-        # depreciation, so expiring leases are renewed in the projection.
-        # US GAAP operating leases are expensed inside operating costs, so no
-        # US adjustment is needed.
-        _lease_liab = 0.0
-        _lease = {"applied": False}
-        if (market or "").lower() == "india":
-            _lp_row = find_row(cashflow_df, "lease payments")
-            _cfc0 = _cf_col_for(0)
-            _lease_pay0 = (safe_float(cashflow_df, _lp_row, _cfc0)
-                           if (_lp_row and _cfc0 is not None) else None)
-            if _lease_pay0 is None:
-                _lease["reason"] = ("lease payments for the latest year are not in the store "
-                                    "(re-ingest with pipeline 2026-12-27a)")
-            elif abs(_lease_pay0) <= 0:
-                _lease["reason"] = "no lease payments reported"
-            elif interest_expense <= 0:
-                _lease["reason"] = "no finance costs reported"
-            else:
-                _lease_pay0 = abs(_lease_pay0)
-                _borr_avg = 0.0
-                if total_debt > 0:
-                    _dby = []
-                    _yl = _yr_int(year_labels[0])
-                    for _yy in ((_yl, _yl - 1) if _yl is not None else ()):
-                        _bci = _bal_year_to_col.get(_yy)
-                        _dd = _bs_value(balance_df, "total debt", _bci) if _bci is not None else None
-                        if _dd and _dd > 0:
-                            _dby.append(_dd)
-                    _borr_avg = sum(_dby) / 2 if len(_dby) == 2 else total_debt
-                _int_borrow = _kd_synthetic * _borr_avg
-                _raw_lease_int = interest_expense - _int_borrow
-                _lease_int = min(max(_raw_lease_int, 0.0), _lease_pay0)
-                _lease_liab = _lease_int / _kd_synthetic if _kd_synthetic > 0 else 0.0
-                _lease = {
-                    "applied": _lease_liab > 0,
-                    "method": ("lease interest = finance costs - synthetic cost of debt x average "
-                               "borrowings, bounded by 0 and by the year's lease payments; "
-                               "lease liability = lease interest / synthetic cost of debt"),
-                    "finance_costs": round(interest_expense, 2),
-                    "average_borrowings": round(_borr_avg, 2),
-                    "interest_on_borrowings_estimated": round(_int_borrow, 2),
-                    "lease_payments": round(_lease_pay0, 2),
-                    "lease_interest_estimated": round(_lease_int, 2),
-                    "bounded_by_lease_payments": _raw_lease_int > _lease_pay0,
-                    "rate": round(_kd_synthetic, 4),
-                    "lease_liability_estimated": round(_lease_liab, 2),
-                    "note": ("an estimate: results filings carry no lease-liability balance; the "
-                             "current part of lease liabilities may also sit inside other current "
-                             "financial liabilities (working capital)"),
-                }
-                if _lease_liab > 0:
-                    # Finance costs mix lease and borrowing interest, so an
-                    # "actual" borrowing rate cannot be separated: the
-                    # synthetic rate prices both.
-                    cost_of_debt = _kd_synthetic
-                    kd_basis = (f"synthetic rating {_syn_rating}: finance costs include estimated "
-                                f"lease interest of {_lease_int:,.0f}, so borrowings and leases are "
-                                f"both priced at the synthetic rate")
-                else:
-                    _lease["reason"] = "finance costs are covered by interest on borrowings"
+        # ── Borrowings and leases, each at its own rate ─────────────────────
+        _kd_borrow, _kd_borrow_basis = cost_of_debt, kd_basis
+        if _lease_liab > 0:
+            _B = total_debt if total_debt and total_debt > 0 else 0.0
+            cost_of_debt = (_B * _kd_borrow + _lease_liab * _lease_rate) / (_B + _lease_liab)
+            kd_basis = (f"weighted: borrowings {_B:,.0f} at {_kd_borrow:.2%} "
+                        f"({_kd_borrow_basis}); leases {_lease_liab:,.0f} at {_lease_rate:.2%} "
+                        f"({_lease.get('rate_basis')})")
 
         # ── Capital weights: actual debt only ─────────────────────────────────
         # Zero debt means WACC = cost of equity. A missing debt figure used to
@@ -3227,7 +3350,7 @@ def get_dcf(
 
         wacc = (
             (equity_val / total_capital) * cost_of_equity +
-            (debt_val   / total_capital) * cost_of_debt * (1 - avg_tax_rate)
+            (debt_val   / total_capital) * cost_of_debt * (1 - _mtax)
         )
 
         wacc_computed = wacc
@@ -3963,11 +4086,12 @@ def get_dcf(
                 f"value and are deducted as debt-like. Check the filing: in a group with "
                 f"a financial-services arm this line may not be supplier credit.")
 
-        if _lease_liab and enterprise_value and _lease_liab > 0.10 * abs(enterprise_value):
+        if (_lease_liab and enterprise_value and _lease_liab > 0.10 * abs(enterprise_value)
+                and _lease.get("basis") == "estimated"):
             _dq_warnings.append(
                 f"Estimated lease liabilities ({_lease_liab:,.0f}) are over 10% of enterprise "
                 f"value and are deducted as debt. They are estimated from finance costs and "
-                f"lease payments, because the results filings do not report the balance.")
+                f"lease payments; documented figures in lease_inputs.csv would replace the estimate.")
         equity_value_dcf = (
             enterprise_value
             + total_cash
@@ -4281,7 +4405,7 @@ def get_dcf(
                 "current_loans_given":        round(_loans0, 2),
                 "non_current_investments":    round(investments, 2),
                 "borrowings":                 round(-total_debt, 2),
-                "lease_liabilities_estimated": round(-_lease_liab, 2),
+                "lease_liabilities": round(-_lease_liab, 2),
                 "lease_estimate":             _lease,
                 "non_current_trade_payables": round(-_ntp0, 2),
                 "non_current_trade_payables_source": ("XBRL TradePayablesNoncurrent (stored as "
@@ -4303,7 +4427,16 @@ def get_dcf(
                 "cost_of_equity":    round(cost_of_equity, 4),
                 "cost_of_equity_build": _ke_info,
                 "cost_of_debt":      round(cost_of_debt, 4),
-                "after_tax_cost_of_debt": round(cost_of_debt * (1 - avg_tax_rate), 4),
+                "after_tax_cost_of_debt": round(cost_of_debt * (1 - _mtax), 4),
+                "tax_rate_for_debt": _mtax,
+                "tax_rate_for_debt_basis": ("marginal tax rate: interest saves tax at the "
+                                            "marginal rate (Damodaran)"),
+                "cost_of_debt_borrowings": round(_kd_borrow, 4),
+                "lease_rate": (round(_lease_rate, 4) if _lease_liab > 0 else None),
+                "rating_basis": _rating_basis,
+                "interest_coverage_lease_adjusted": (round(_coverage_lease_adj, 2)
+                                                     if _coverage_lease_adj is not None else None),
+                "lease_adjusted_safeguard_applied": _lease_safeguard,
                 "equity_value_used": round(equity_val, 2),
                 "debt_value_used":   round(debt_val, 2),
                 "equity_weight":     round(equity_val / total_capital, 4),
