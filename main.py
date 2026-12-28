@@ -7378,25 +7378,112 @@ def get_technicals(
     except Exception as e:
         return {"error": f"Technicals failed: {e}"}
         
-# ── RESIDUAL INCOME MODEL (paste into main.py) ───────────────────────────────
-RIM_BUILD = "2026-09-26 (lenders and insurers)"
+# ── RESIDUAL INCOME MODEL AND JUSTIFIED PRICE TO BOOK ────────────────────────
+RIM_BUILD = ("2026-12-28a (justified price to book and market-implied ROE alongside; "
+             "beta by the shared rule; ROE paired by fiscal year; payout from stored "
+             "dividends, 25% shown as assumed when none are stored)")
 #
 # The valuation path for the companies a cash-flow DCF cannot touch: banks,
-# NBFCs, housing finance companies and insurers. That is roughly a third of
-# the Nifty by weight, and until now the app could only refuse them.
+# NBFCs, housing finance companies and insurers.
 #
 # Why residual income rather than DCF, in one line: for a lender, debt is raw
 # material rather than financing, so "free cash flow to the firm" has no
-# meaning — but book value is the regulatory capital base and is meaningful,
-# and a lender creates value only when it earns more on that capital than
+# meaning. Book value is the regulatory capital base and is meaningful, and a
+# lender creates value only when it earns more on that capital than
 # shareholders require.
 #
 #     Value = BV0 + SUM_t [ (ROE_t - r) x BV_(t-1) ] / (1+r)^t  +  PV(terminal)
 #     BV_t  = BV_(t-1) x (1 + ROE_t x (1 - payout))
 #
 # where r is the cost of equity. The bracket is residual income: profit above
-# and beyond what the equity capital had to earn. If ROE equals the cost of
-# equity, the company is worth exactly its book value and not a rupee more.
+# what the equity capital had to earn. If ROE equals the cost of equity, the
+# company is worth exactly its book value.
+#
+# Justified price to book (decided 28 Dec 2026) is the same model with ROE
+# held at the measured level for ever and book value growing at the stable
+# growth rate g (rates table, capped at the risk-free rate, as in the DCF):
+#     P/B = (ROE - g) / (Ke - g)  =  1 + (ROE - Ke) / (Ke - g)
+# so the gap between the two values is what the fade of ROE toward the cost
+# of equity is worth. Read backwards from the market price, the same formula
+# gives the ROE the price assumes: ROE = g + P/B x (Ke - g).
+
+
+def _fy_of(label):
+    """Fiscal year of a statement column: '2026' from the store, a Timestamp
+    or date-like value from live data."""
+    try:
+        y = getattr(label, "year", None)
+        if y is not None:
+            return int(y)
+        return int(str(label)[:4])
+    except Exception:
+        return None
+
+
+def _by_year(df, exact, *kw):
+    """{fiscal year: value} for a statement row: the exact label first, then
+    the first row whose label contains all keywords. Pairing by year (not by
+    column position) keeps two statements with different years aligned."""
+    if df is None or df.empty:
+        return {}, None
+    idx = None
+    for name in exact:
+        if name in df.index:
+            idx = name
+            break
+    if idx is None and kw:
+        for name in df.index:
+            if all(k.lower() in str(name).lower() for k in kw):
+                idx = name
+                break
+    if idx is None:
+        return {}, None
+    out = {}
+    for col in df.columns:
+        y = _fy_of(col)
+        if y is None:
+            continue
+        try:
+            v = float(df.loc[idx, col])
+        except Exception:
+            continue
+        if v == v:
+            out[y] = v
+    return out, idx
+
+
+def _justified_pb(roe, ke, g, bvps, price):
+    """Justified P/B and the market-implied ROE. Returns a dict; 'status' is
+    'ok' or the reason the figure is not meaningful."""
+    out = {"formula": "(ROE - g) / (Ke - g)", "roe": round(roe, 4),
+           "cost_of_equity": round(ke, 4), "growth": round(g, 4)}
+    spread = ke - g
+    market_pb = (price / bvps) if (price and bvps and bvps > 0) else None
+    out["market_pb"] = round(market_pb, 3) if market_pb is not None else None
+    # Same guard as the DCF's WACC >= g + 3 points: closer than that, the
+    # perpetuity divides by a number small enough to make the result noise.
+    if spread < 0.03:
+        out["status"] = (f"not meaningful: cost of equity {ke*100:.2f}% is less than "
+                         f"3 points above growth {g*100:.2f}%")
+        return out
+    out["market_implied_roe"] = (round(g + market_pb * spread, 4)
+                                 if market_pb is not None else None)
+    if roe <= g:
+        out["status"] = (f"not meaningful: ROE {roe*100:.1f}% is at or below growth "
+                         f"{g*100:.1f}%, so growing at g would need new capital every year")
+        return out
+    pb = (roe - g) / spread
+    value = pb * bvps
+    out.update({
+        "status": "ok",
+        "justified_pb": round(pb, 3),
+        "value_per_share": round(value, 2),
+        "implied_payout": round(1 - g / roe, 4),
+        "upside_pct": (round((value - price) / price * 100, 2)
+                       if price and price > 0 else None),
+    })
+    return out
+
 
 @app.get("/residual-income")
 def get_residual_income(
@@ -7411,116 +7498,118 @@ def get_residual_income(
     terminal_persistence: float = Query(0.5,
         description="Share of final-year residual income assumed to persist (0-1)"),
     margin_of_safety: float = Query(0.25),
+    beta_industry: Optional[str] = Query(None,
+        description="Damodaran industry for the beta when own regression R² < 0.10"),
+    stable_growth: Optional[float] = Query(None,
+        description="Growth for justified P/B; default: rates table stable growth, capped at risk-free"),
 ):
     # Rates from the same table as /dcf and /valuation
     risk_free_rate, _erp_r, _ = _market_inputs(market, risk_free_rate, market_return)
     market_return = risk_free_rate + _erp_r
     try:
         from fmp_data_layer import get_company_data
-        import math
 
         raw = ticker.upper()
         if market.lower() == "india" and not raw.endswith(".NS"):
             raw += ".NS"
 
-        info, income_df, balance_df, cashflow_df, data_source = get_company_data(
+        # Through the engine memo: outside a session this is a plain call; the
+        # sum of the parts seeds it with the parent's standalone statements.
+        info, income_df, balance_df, cashflow_df, data_source = _engine_memo(
+            ("data", ticker.upper(), market, "auto"), get_company_data,
             ticker=ticker, market=market, source="auto")
 
         shares = info.get("sharesOutstanding") or info.get("impliedSharesOutstanding")
         if not shares or shares <= 0:
-            return {"error": "Shares outstanding unavailable — cannot compute a "
-                             "per-share value."}
+            return {"error": "Shares outstanding unavailable, so a per-share value "
+                             "cannot be computed."}
 
-        def series(df, *kw):
-            """Newest-first list for the first row matching all keywords."""
-            if df is None or df.empty:
-                return []
-            for idx in df.index:
-                if all(k.lower() in idx.lower() for k in kw):
-                    out = []
-                    for col in df.columns:
-                        try:
-                            v = float(df.loc[idx, col])
-                            out.append(None if v != v else v)
-                        except Exception:
-                            out.append(None)
-                    return out
-            return []
+        # Parent's equity and profit, by fiscal year
+        equity, _eq_row = _by_year(balance_df, ("Total Stockholders Equity",
+                                                "Stockholders Equity", "Common Stock Equity"),
+                                   "stockholders equity")
+        if not equity:
+            equity, _eq_row = _by_year(balance_df, (), "total equity")
+        ni, _ni_row = _by_year(income_df, ("Net Income", "Net Income Common Stockholders"),
+                               "net income")
+        if not equity or not ni:
+            return {"error": "Book value or net income is missing for this company, "
+                             "so a residual income model cannot be built."}
 
-        equity_series = (series(balance_df, "stockholders equity")
-                         or series(balance_df, "total equity"))
-        ni_series     = series(income_df, "net income")
-
-        if not equity_series or not ni_series:
-            return {"error": "Book value or net income is missing for this "
-                             "company, so a residual income model cannot be built."}
-
-        bv0 = equity_series[0]
+        y_bv = max(equity)
+        bv0 = equity[y_bv]
         if not bv0 or bv0 <= 0:
-            return {"error": "Book value is zero or negative. A residual income "
-                             "model cannot value a company with no equity base."}
+            return {"error": "Book value is zero or negative. A residual income model "
+                             "cannot value a company with no equity base."}
 
         # ── ROE history ──────────────────────────────────────────────────────
-        # Measured against OPENING equity — the capital that was actually put
-        # to work during the year. Closing equity already contains the profit
-        # being measured, which flatters the ratio.
-        roes = []
-        for i in range(len(ni_series) - 1):
-            ni, bv_open = ni_series[i], equity_series[i + 1]
-            if ni is not None and bv_open and bv_open > 0:
-                roes.append(ni / bv_open)
-        if not roes:
-            # Only one year available — fall back to closing equity
-            if ni_series[0] is not None and bv0 > 0:
-                roes = [ni_series[0] / bv0]
+        # Profit of year y over equity at the end of year y-1 (opening equity:
+        # the capital actually put to work during the year). Paired by fiscal
+        # year, so a statement with a missing year cannot shift the pairs.
+        roe_by_year = {}
+        for y in sorted(ni, reverse=True):
+            bv_open = equity.get(y - 1)
+            if bv_open and bv_open > 0:
+                roe_by_year[y] = ni[y] / bv_open
+        roe_note = None
+        if not roe_by_year:
+            if y_bv in ni:
+                roe_by_year = {y_bv: ni[y_bv] / bv0}
+                roe_note = ("only one year of book value, so ROE is measured on "
+                            "closing equity, which flatters it slightly")
             else:
                 return {"error": "Not enough history to estimate return on equity."}
+        roes = [roe_by_year[y] for y in sorted(roe_by_year, reverse=True)]
 
         _sorted = sorted(roes)
         roe_median  = _sorted[len(_sorted) // 2]
         roe_average = sum(roes) / len(roes)
         roe_latest  = roes[0]
-
         # Median by default, for the same reason the DCF uses it for growth:
-        # one distorted year (a provision write-back, a one-off gain) drags an
-        # average but is simply not the middle observation.
+        # one distorted year (a provision write-back, a one-off gain) moves an
+        # average but is not the middle observation.
         roe_start = {"median": roe_median, "average": roe_average,
                      "latest": roe_latest}.get(roe_basis, roe_median)
 
-        # ── Cost of equity ───────────────────────────────────────────────────
-        beta = info.get("beta")
-        beta_source = "external"
+        # ── Cost of equity: the shared beta rule (own regression when R² >= 0.10,
+        # else the Damodaran industry beta; for banks and insurers the industry's
+        # levered beta), as in /dcf, /valuation and /convergence ──────────────
+        price = info.get("currentPrice") or info.get("regularMarketPrice")
+        _mcap = (price * shares) if price else None
+        _td = info.get("totalDebt") or 0.0
         try:
-            from data_store import _conn
-            with _conn() as conn:
-                with conn.cursor() as cur:
-                    cur.execute("""SELECT beta_2y, beta_r2 FROM stock_signatures
-                                   WHERE ticker = %s AND beta_2y IS NOT NULL
-                                   ORDER BY date DESC LIMIT 1""", (raw,))
-                    row = cur.fetchone()
-            if row and row[0] is not None and row[1] and row[1] >= 0.10:
-                beta, beta_source = float(row[0]), "computed from own price history"
-        except Exception:
-            pass
-        beta = max(0.5, min(float(beta or 1.0), 2.5))
+            beta, beta_info = _equity_beta(raw, info, market=market,
+                                           de_ratio=(_td / _mcap if _mcap else 0.0),
+                                           industry_override=beta_industry)
+        except ValueError as _be:
+            return {"error": str(_be)}
         coe, _ke_info = _cost_of_equity(
             risk_free_rate, beta, market_return - risk_free_rate, market, ticker)
 
-        # ── Payout ratio, to grow book value by retained earnings ────────────
-        payout = None
-        div_series = series(cashflow_df, "dividend")
-        if div_series and ni_series[0]:
-            d0 = abs(div_series[0] or 0)
-            if d0 and ni_series[0] > 0:
-                payout = min(max(d0 / ni_series[0], 0.0), 0.9)
+        # ── Payout, to grow book value by retained earnings ──────────────────
+        # Dividends paid from the cash flow statement (stored from Dec 2026),
+        # over the same year's profit. Until a company is re-ingested there is
+        # no figure and 25% is used, shown as assumed.
+        divs, _dv_row = _by_year(cashflow_df, ("Dividends Paid", "Cash Dividends Paid",
+                                               "Common Stock Dividend Paid"), "dividends paid")
+        payout, payout_source = None, None
+        for y in sorted(set(divs) & set(ni), reverse=True):
+            if ni[y] and ni[y] > 0:
+                raw_payout = abs(divs[y]) / ni[y]
+                payout = min(max(raw_payout, 0.0), 0.9)
+                payout_source = (f"dividends paid FY{y} / profit FY{y}"
+                                 + (f" (capped at 90% from {raw_payout*100:.0f}%)"
+                                    if raw_payout > 0.9 else ""))
+                break
         if payout is None:
-            payout = 0.25   # typical for an Indian lender retaining to grow
+            payout = 0.25
+            payout_source = ("assumed 25%: no dividends paid figure is stored for this "
+                             "company yet (stored from the next re-ingest)")
 
         # ── Project residual income ──────────────────────────────────────────
-        # ROE fades toward the cost of equity. This matters more here than
-        # anywhere else in the app: an unfaded 20% ROE compounds book value
-        # AND residual income together, and produces valuations that assume a
-        # permanent competitive advantage no lender has ever sustained.
+        # ROE fades toward the cost of equity. An unfaded high ROE compounds
+        # book value and residual income together, and assumes a permanent
+        # competitive advantage.
         rows, pv_total, bv = [], 0.0, bv0
         for yr in range(1, projection_years + 1):
             if fade_to_coe and projection_years > 1:
@@ -7544,10 +7633,9 @@ def get_residual_income(
             bv = bv * (1 + roe_t * (1 - payout))   # retained earnings compound
 
         # ── Terminal ─────────────────────────────────────────────────────────
-        # Residual income does not continue at full strength for ever —
-        # competition erodes it. The persistence factor is the share assumed
-        # to continue as a perpetuity; 0 means the advantage disappears
-        # entirely at the horizon, 1 means it lasts for ever.
+        # The persistence factor is the share of final-year residual income
+        # assumed to continue as a perpetuity: 0 means the advantage ends at
+        # the horizon, 1 means it lasts for ever.
         last_ri = rows[-1]["residual_income"] if rows else 0.0
         terminal_ri = last_ri * max(0.0, min(terminal_persistence, 1.0))
         terminal_value = terminal_ri / coe if coe > 0 else 0.0
@@ -7558,11 +7646,24 @@ def get_residual_income(
         value_mos    = value_ps * (1 - margin_of_safety)
         bvps         = bv0 / shares
 
-        price = info.get("currentPrice") or info.get("regularMarketPrice")
         upside = ((value_ps - price) / price * 100) if price and price > 0 else None
         verdict = (None if upside is None else
                    "Potentially Undervalued" if upside > 20 else
                    "Potentially Overvalued"  if upside < -20 else "Fairly Valued")
+
+        # ── Justified price to book, next to residual income ─────────────────
+        g = _default_terminal_growth(market, stable_growth)
+        g_capped = g > risk_free_rate
+        if g_capped:
+            g = risk_free_rate
+        jpb = _justified_pb(roe_start, coe, g, bvps, price)
+        jpb["growth_source"] = (("given" if stable_growth is not None else
+                                 "rates table stable growth")
+                                + (", capped at the risk-free rate" if g_capped else ""))
+        jpb["roe_basis"] = roe_basis
+        if jpb.get("status") == "ok":
+            jpb["gap_to_residual_income_pct"] = round(
+                (jpb["value_per_share"] - value_ps) / value_ps * 100, 1) if value_ps else None
 
         # Sanity: a model output far below book value for a profitable lender
         # usually means ROE was measured on a bad year rather than that the
@@ -7570,7 +7671,7 @@ def get_residual_income(
         warning = None
         if value_ps < bvps * 0.5 and roe_start > 0:
             warning = ("The model values the company at less than half its book "
-                       "value while ROE is positive. Check the ROE basis — one "
+                       "value while ROE is positive. Check the ROE basis: one "
                        "weak year can drive this.")
         if roe_start <= 0:
             warning = ("Return on equity is negative over the measured history, "
@@ -7578,6 +7679,18 @@ def get_residual_income(
                        "saying this company destroys shareholder capital at its "
                        "current returns. Verify against the actual filings "
                        "before acting on it.")
+
+        pb_line = (f"Justified price to book holds ROE at {roe_start*100:.1f}% for ever and "
+                   f"grows book value at {g*100:.1f}%: P/B = (ROE - g) / (Ke - g) = "
+                   f"{jpb['justified_pb']:.2f}x, or {jpb['value_per_share']:,.2f} per share. "
+                   f"Residual income fades ROE toward the cost of equity instead, so the gap "
+                   f"between the two is what that fade is worth."
+                   if jpb.get("status") == "ok" else
+                   f"Justified price to book is {jpb.get('status')}.")
+        mkt_line = (f"At today's price the market pays {jpb['market_pb']:.2f}x book, which "
+                    f"implies a lasting ROE of {jpb['market_implied_roe']*100:.1f}% "
+                    f"(g + P/B x (Ke - g)), against {roe_start*100:.1f}% measured."
+                    if jpb.get("market_implied_roe") is not None else None)
 
         return {
             "rim_build":  RIM_BUILD,
@@ -7588,11 +7701,14 @@ def get_residual_income(
             "current_price": price,
 
             "book_value_per_share":       round(bvps, 2),
+            "book_value_year":            y_bv,
             "intrinsic_value_per_share":  round(value_ps, 2),
             "value_with_margin_of_safety": round(value_mos, 2),
             "upside_downside_pct":        round(upside, 2) if upside is not None else None,
             "verdict":                    verdict,
             "reliability_warning":        warning,
+
+            "justified_pb": jpb,
 
             "inputs": {
                 "roe_basis_used":   roe_basis,
@@ -7601,10 +7717,17 @@ def get_residual_income(
                 "roe_average":      round(roe_average, 4),
                 "roe_latest":       round(roe_latest, 4),
                 "roe_years_measured": len(roes),
+                "roe_by_year":      {str(y): round(v, 4) for y, v in
+                                     sorted(roe_by_year.items(), reverse=True)},
+                "roe_note":         roe_note,
                 "cost_of_equity":   round(coe, 4),
+                "cost_of_equity_build": _ke_info,
                 "beta_used":        round(beta, 3),
-                "beta_source":      beta_source,
+                "beta_source":      beta_info.get("source"),
+                "beta_detail":      beta_info,
                 "payout_ratio":     round(payout, 3),
+                "payout_source":    payout_source,
+                "payout_assumed":   payout_source.startswith("assumed"),
                 "fade_to_coe":      fade_to_coe,
                 "terminal_persistence": terminal_persistence,
                 "projection_years": projection_years,
@@ -7620,34 +7743,382 @@ def get_residual_income(
 
             "projection_table": rows,
 
-            "how_to_read": [
+            "how_to_read": [x for x in [
                 "Value = book value today + the present value of profits ABOVE "
                 "what shareholders require on that capital. If return on equity "
                 "equals the cost of equity, the company is worth its book value "
                 "and nothing more.",
                 f"This company earned {roe_start*100:.1f}% on equity against a "
-                f"{coe*100:.1f}% cost of equity — an excess of "
+                f"{coe*100:.1f}% cost of equity: an excess of "
                 f"{(roe_start-coe)*100:+.1f} percentage points.",
                 "ROE is faded toward the cost of equity across the horizon "
                 "because no lender sustains an advantage indefinitely. Turn the "
                 "fade off to see what a permanent advantage would be worth.",
-            ],
+                pb_line,
+                mkt_line,
+            ] if x],
 
             "caveats": [
                 "This model is only as good as the book value, and for a lender "
-                "that is exactly where the risk hides. Book value depends on "
-                "loan-loss provisioning: a lender under-provisioning against bad "
-                "loans has an overstated book value, and this model will inherit "
-                "that overstatement in full.",
-                "Asset quality — non-performing assets, restructured loans, "
-                "sector concentration — is not modelled here at all. It is the "
-                "single most important thing to check separately.",
+                "that is where the risk hides. Book value depends on loan-loss "
+                "provisioning: a lender under-provisioning against bad loans has "
+                "an overstated book value, and this model inherits that in full.",
+                "Asset quality (non-performing assets, restructured loans, sector "
+                "concentration) is not modelled here. It is the single most "
+                "important thing to check separately.",
                 "Regulatory capital requirements can force a rights issue or "
                 "dilution that this model does not anticipate.",
                 "For an insurer, embedded value is the more standard measure; "
                 "residual income is a reasonable cross-check, not a replacement.",
+                "Justified price to book uses reported book value. Analysts often "
+                "use adjusted book value (net of net non-performing assets), which "
+                "is not in the store.",
             ],
         }
 
     except Exception as e:
         return {"error": f"Residual income model failed: {e}"}
+
+# ── SUM OF THE PARTS (holding companies and groups) ──────────────────────────
+SOTP_BUILD = ("2026-12-28a (listed stakes at market value with our own value alongside; "
+              "parent business on its standalone statements; holding company discount "
+              "required with a source; no tax on stakes)")
+#
+# Decided with Yllod, 28 Dec 2026:
+#   - Listed stakes at market value (stake % x subsidiary shares x price); our
+#     own DCF or residual income value of each subsidiary is shown alongside.
+#   - The parent's own business on its STANDALONE statements (separate
+#     standalone_statements table, filled by ingest_standalone.py), by the
+#     group's parent_method in holdings.csv:
+#         dcf             our FCFF DCF (operating companies)
+#         residual_income our residual income model (bank parents)
+#         net_assets      standalone book equity (investment holding companies)
+#     The standalone balance sheet carries the listed stakes at their cost, so
+#     that cost (cost_in_parent_books_cr) is taken out before the market value
+#     is added; unlisted subsidiaries stay in at the book value of the
+#     investment.
+#   - Holding company discount: no default. A group is not valued until every
+#     listed stake has a discount with a source. The discount applies to the
+#     investments (listed stakes, and the net assets of a net_assets parent),
+#     not to an operating business.
+#   - No capital gains tax on stakes.
+_HOLDINGS_CACHE = {"mtime": None, "rows": {}, "path": None}
+SOTP_METHODS = ("dcf", "residual_income", "net_assets")
+
+
+def _load_holdings():
+    """holdings.csv next to main.py (or env HOLDINGS_CSV): {parent: [rows]}."""
+    import csv as _csv
+    path = os.environ.get("HOLDINGS_CSV") or os.path.join(
+        os.path.dirname(os.path.abspath(__file__)), "holdings.csv")
+    try:
+        mt = os.path.getmtime(path)
+    except OSError:
+        return {}, path
+    if _HOLDINGS_CACHE["mtime"] == mt and _HOLDINGS_CACHE["path"] == path:
+        return _HOLDINGS_CACHE["rows"], path
+
+    def _f(v):
+        v = (v or "").strip().replace(",", "")
+        try:
+            return float(v) if v else None
+        except ValueError:
+            return None
+    rows = {}
+    with open(path, newline="", encoding="utf-8-sig") as fh:
+        for r in _csv.DictReader(fh):
+            p = (r.get("parent_symbol") or "").strip().upper()
+            if not p:
+                continue
+            rows.setdefault(p, []).append({
+                "parent_name": (r.get("parent_name") or "").strip(),
+                "parent_method": (r.get("parent_method") or "").strip().lower(),
+                "symbol": (r.get("subsidiary_symbol") or "").strip().upper(),
+                "name": (r.get("subsidiary_name") or "").strip(),
+                "stake_pct": _f(r.get("stake_pct")),
+                "shares_held_cr": _f(r.get("shares_held_cr")),
+                "as_of": (r.get("as_of") or "").strip(),
+                "source": (r.get("source") or "").strip(),
+                "source_url": (r.get("source_url") or "").strip(),
+                "discount_pct": _f(r.get("holdco_discount_pct")),
+                "discount_source": (r.get("discount_source") or "").strip(),
+                "cost_cr": _f(r.get("cost_in_parent_books_cr")),
+                "cost_source": (r.get("cost_source") or "").strip(),
+                "notes": (r.get("notes") or "").strip(),
+            })
+    _HOLDINGS_CACHE.update(mtime=mt, rows=rows, path=path)
+    return rows, path
+
+
+def _endpoint_call(fn, **overrides):
+    """Call an endpoint function from Python with its own Query defaults."""
+    import inspect
+    kwargs = {}
+    for name, p in inspect.signature(fn).parameters.items():
+        d = p.default
+        kwargs[name] = getattr(d, "default", d) if d is not inspect.Parameter.empty else None
+    kwargs.update(overrides)
+    return fn(**kwargs)
+
+
+_NO_RATING = ("Data Error", "Not Meaningful", "Model Not Reliable", "Not Rated")
+
+
+def _own_value_per_share(symbol, market):
+    """Our own value per share for a subsidiary: the DCF when it rates the
+    company, residual income when the DCF refuses a financial company.
+    Returns (value or None, method, status note)."""
+    try:
+        d = _dcf_engine(ticker=symbol, market=market)
+    except Exception as e:
+        d = {"error": str(e)}
+    if isinstance(d, dict) and not d.get("error"):
+        v = d.get("intrinsic_value_per_share")
+        rating = str(d.get("verdict") or "")
+        if v is not None and rating not in _NO_RATING:
+            return float(v), "DCF", rating
+        return None, "DCF", rating or "no value"
+    err = str((d or {}).get("error") or "")
+    if "residual" in err.lower() or "lender" in err.lower() or "insurer" in err.lower():
+        try:
+            r = _endpoint_call(get_residual_income, ticker=symbol, market=market)
+        except Exception as e:
+            r = {"error": str(e)}
+        if not r.get("error") and r.get("intrinsic_value_per_share") is not None:
+            return float(r["intrinsic_value_per_share"]), "Residual income", r.get("verdict") or ""
+        return None, "Residual income", (r.get("error") or "no value")[:120]
+    return None, "DCF", err[:120] or "no value"
+
+
+@app.get("/sotp")
+@_json_safe
+def get_sotp(
+    ticker: str = Query(...),
+    market: str = Query("india"),
+    own_values: bool = Query(True, description="Also run our own valuation of each listed stake"),
+):
+    """Sum of the parts for a holding company or group (see SOTP_BUILD)."""
+    from fmp_data_layer import get_company_data
+    from data_store import get_standalone
+    CR = 1e7
+    sym = ticker.upper().replace(".NS", "")
+    holdings, path = _load_holdings()
+    rows = holdings.get(sym)
+    if not rows:
+        return {"error": f"{sym} has no rows in holdings.csv ({path}). Add the group's listed "
+                         f"stakes there to value it on a sum of the parts."}
+    warnings, problems = [], []
+
+    # ── Parent: price and shares from the consolidated record ────────────────
+    try:
+        p_info, _pi, _pb, _pc, _ = get_company_data(ticker=sym, market=market, source="auto")
+    except Exception as e:
+        return {"error": f"Could not read {sym}: {e}"}
+    price = p_info.get("currentPrice") or p_info.get("regularMarketPrice")
+    shares = p_info.get("sharesOutstanding")
+    if not price or not shares:
+        return {"error": f"Price or share count missing for {sym}."}
+    mcap = price * shares
+
+    methods = {r["parent_method"] for r in rows if r["parent_method"]}
+    method = methods.pop() if len(methods) == 1 else None
+    if method not in SOTP_METHODS:
+        return {"error": f"Set parent_method for {sym} in holdings.csv to one of "
+                         f"{', '.join(SOTP_METHODS)} (same value on each of its rows)."}
+
+    # ── Holding company discount: per row, or the group's single value ───────
+    given = {(r["discount_pct"], r["discount_source"]) for r in rows
+             if r["discount_pct"] is not None and r["discount_source"]}
+    group_disc = given.pop() if len(given) == 1 else None
+    for r in rows:
+        if r["discount_pct"] is None or not r["discount_source"]:
+            if group_disc:
+                r["discount_pct"], r["discount_source"] = group_disc
+    no_disc = [r["name"] for r in rows if r["discount_pct"] is None or not r["discount_source"]]
+    if no_disc:
+        problems.append("holding company discount (with a source) missing for: "
+                        + ", ".join(no_disc))
+
+    # ── Listed stakes ────────────────────────────────────────────────────────
+    stakes, listed_total, listed_after = [], 0.0, 0.0
+    for r in rows:
+        s = {"subsidiary": r["name"], "symbol": r["symbol"] or None,
+             "stake_pct": r["stake_pct"], "as_of": r["as_of"], "source": r["source"],
+             "source_url": r["source_url"], "notes": r["notes"] or None,
+             "discount_pct": r["discount_pct"], "discount_source": r["discount_source"] or None}
+        if not r["symbol"]:
+            s["status"] = "not priced: NSE symbol not entered in holdings.csv"
+            problems.append(f"{r['name']}: no NSE symbol")
+            stakes.append(s)
+            continue
+        try:
+            si, _a, _b, _c, _src = get_company_data(ticker=r["symbol"], market=market, source="auto")
+            sp = si.get("currentPrice") or si.get("regularMarketPrice")
+            s_sh = si.get("sharesOutstanding")
+        except Exception as e:
+            sp, s_sh = None, None
+            s["status"] = f"not priced: {str(e)[:100]}"
+        if not sp:
+            s.setdefault("status", "not priced: no current price")
+            problems.append(f"{r['name']} ({r['symbol']}): no price")
+            stakes.append(s)
+            continue
+        mv_stake = (r["stake_pct"] / 100 * s_sh * sp) if (r["stake_pct"] and s_sh) else None
+        mv_held = (r["shares_held_cr"] * CR * sp) if r["shares_held_cr"] else None
+        mv = mv_stake if mv_stake is not None else mv_held
+        if mv is None:
+            s["status"] = "not priced: neither stake % with a share count nor shares held"
+            problems.append(f"{r['name']}: no stake size")
+            stakes.append(s)
+            continue
+        if mv_stake and mv_held and abs(mv_held / mv_stake - 1) > 0.05:
+            warnings.append(f"{r['name']}: shares held x price differs from stake % x shares "
+                            f"by {abs(mv_held / mv_stake - 1) * 100:.0f}% (split, bonus or a "
+                            f"stale share count); stake % used")
+        s.update({"status": "ok", "price": round(sp, 2),
+                  "subsidiary_shares": s_sh,
+                  "market_value_cr": round(mv / CR, 2),
+                  "basis": ("stake % x shares outstanding x price" if mv_stake is not None
+                            else "shares held x price")})
+        if r["discount_pct"] is not None:
+            s["after_discount_cr"] = round(mv * (1 - r["discount_pct"] / 100) / CR, 2)
+            listed_after += mv * (1 - r["discount_pct"] / 100)
+        listed_total += mv
+        if own_values:
+            v, how, note = _own_value_per_share(r["symbol"], market)
+            s["own_value"] = {"method": how, "status": note,
+                              "value_per_share": round(v, 2) if v is not None else None,
+                              "stake_value_cr": (round(mv / sp * v / CR, 2)
+                                                 if v is not None else None)}
+        stakes.append(s)
+
+    # ── Parent's own business, standalone ────────────────────────────────────
+    parent = {"method": method}
+    cost_missing = [r["name"] for r in rows if r["symbol"] and r["cost_cr"] is None]
+    cost_total = sum(r["cost_cr"] for r in rows if r["symbol"] and r["cost_cr"] is not None) * CR
+    sa = None
+    try:
+        sa = get_standalone(sym, market)
+    except Exception as e:
+        warnings.append(f"standalone statements could not be read: {e}")
+    parent_value = None
+    if sa is None:
+        parent["status"] = (f"not valued: standalone statements not fetched yet "
+                            f"(run python ingest_standalone.py {sym})")
+        problems.append("parent standalone statements missing")
+    elif cost_missing:
+        parent["status"] = ("not valued: cost of these listed stakes in the parent's books is "
+                            "missing (cost_in_parent_books_cr), so they would be counted twice: "
+                            + ", ".join(cost_missing))
+        problems.append("cost of listed stakes in the parent's books missing")
+    else:
+        s_info, s_inc, s_bal, s_cf, s_meta = sa
+        s_info = dict(s_info)
+        s_info.update({"currentPrice": price, "regularMarketPrice": price,
+                       "marketCap": price * (s_info.get("sharesOutstanding") or shares)})
+        parent.update({"standalone_latest_fy": s_meta.get("latest_fy"),
+                       "standalone_fetched": s_meta.get("updated_at"),
+                       "cost_of_listed_stakes_cr": round(cost_total / CR, 2)})
+        seed = {("data", sym, market, "auto"): (s_info, s_inc, s_bal, s_cf,
+                                                 s_info.get("_data_source"))}
+        if method == "dcf":
+            d = _dcf_engine(memo=seed, ticker=sym, market=market, source="auto")
+            if d.get("error"):
+                parent["status"] = f"not valued: the standalone DCF failed ({d['error'][:160]})"
+                problems.append("standalone DCF failed")
+            else:
+                eq = d.get("equity_value_dcf")
+                bl = d.get("bridge_lines") or {}
+                parent.update({
+                    "dcf_verdict": d.get("verdict"),
+                    "enterprise_value_cr": round(d.get("enterprise_value", 0) / CR, 2),
+                    "equity_value_standalone_cr": round(eq / CR, 2),
+                    "non_current_investments_cr": round((bl.get("non_current_investments") or 0) / CR, 2),
+                })
+                parent_value = eq - cost_total
+                if str(d.get("verdict") or "") in _NO_RATING:
+                    warnings.append(f"the standalone DCF is {d.get('verdict')}: "
+                                    + "; ".join(str(c.get("check")) for c in (d.get("sanity_checks") or [])
+                                                if not c.get("passed"))[:200])
+        elif method == "residual_income":
+            token = _ENGINE_MEMO.set(seed)
+            try:
+                ri = _endpoint_call(get_residual_income, ticker=sym, market=market)
+            finally:
+                _ENGINE_MEMO.reset(token)
+            if ri.get("error"):
+                parent["status"] = f"not valued: standalone residual income failed ({ri['error'][:160]})"
+                problems.append("standalone residual income failed")
+            else:
+                eq = (ri.get("bridge") or {}).get("equity_value")
+                parent.update({"residual_income_verdict": ri.get("verdict"),
+                               "equity_value_standalone_cr": round(eq / CR, 2),
+                               "book_value_standalone_cr": round(ri["bridge"]["opening_book_value"] / CR, 2)})
+                parent_value = eq - cost_total
+        else:   # net_assets
+            bv = None
+            for lab in ("Total Stockholders Equity",):
+                if lab in s_bal.index:
+                    vals = [v for v in s_bal.loc[lab].tolist() if v == v and v is not None]
+                    bv = vals[0] if vals else None
+            if not bv:
+                parent["status"] = "not valued: standalone book equity missing"
+                problems.append("standalone book equity missing")
+            else:
+                parent["book_value_standalone_cr"] = round(bv / CR, 2)
+                parent_value = bv - cost_total
+        if parent_value is not None:
+            parent["status"] = "ok"
+            parent["value_cr"] = round(parent_value / CR, 2)
+            parent["label"] = {"dcf": "Own business (standalone DCF) less the cost of the listed stakes",
+                               "residual_income": "Standalone bank (residual income) less the cost of the listed stakes",
+                               "net_assets": "Other net assets at book (standalone equity less the cost of the listed stakes)"}[method]
+
+    # ── Total ────────────────────────────────────────────────────────────────
+    out = {"sotp_build": SOTP_BUILD, "ticker": sym, "market": market,
+           "parent_name": rows[0]["parent_name"] or sym, "current_price": price,
+           "shares_outstanding": shares, "market_cap_cr": round(mcap / CR, 2),
+           "holdings_file": path, "parent": parent, "listed_stakes": stakes,
+           "listed_market_value_cr": round(listed_total / CR, 2),
+           "warnings": warnings, "problems": problems,
+           "not_included": [r["notes"] for r in rows if r["notes"] and
+                            any(w in r["notes"].lower() for w in ("unlisted", "not included", "london"))]}
+    if parent_value is not None and listed_total > 0:
+        base_other = parent_value if method == "net_assets" else 0.0
+        # Market-implied discount on the investments: what today's price says
+        investments_gross = listed_total + base_other
+        operating = 0.0 if method == "net_assets" else parent_value
+        out["market_implied_discount_pct"] = round(
+            (1 - (mcap - operating) / investments_gross) * 100, 1) if investments_gross > 0 else None
+    if problems:
+        out["status"] = "not valued: " + "; ".join(problems)
+        return out
+    d_group = group_disc[0] if group_disc else None
+    other_after = parent_value * (1 - (d_group or 0) / 100) if method == "net_assets" else parent_value
+    if method == "net_assets" and d_group is None:
+        out["status"] = ("not valued: rows carry different discounts, so the discount on the "
+                         "parent's other net assets is ambiguous; give the group one discount")
+        return out
+    equity = other_after + listed_after
+    vps = equity / shares
+    up = (vps - price) / price * 100
+    out.update({
+        "status": "ok",
+        "discount_applied_cr": round((listed_total - listed_after
+                                      + (parent_value - other_after)) / CR, 2),
+        "equity_value_cr": round(equity / CR, 2),
+        "value_per_share": round(vps, 2),
+        "upside_pct": round(up, 2),
+        "verdict": ("Potentially Undervalued" if up > 20 else
+                    "Potentially Overvalued" if up < -20 else "Fairly Valued"),
+        "how_to_read": [
+            "Each listed stake is taken at today's market value; our own valuation of it is shown "
+            "alongside for comparison but does not enter the total.",
+            "The parent's own business is valued on its standalone statements. Those carry the listed "
+            "stakes at cost, so that cost is removed before the stakes are added at market value.",
+            "The holding company discount applies to the investments, not to an operating business. "
+            "The market-implied discount is the one today's share price already applies.",
+            "No tax is deducted on the stakes: strategic stakes are not expected to be sold.",
+        ],
+    })
+    return out
