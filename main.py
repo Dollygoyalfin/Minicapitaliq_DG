@@ -1981,7 +1981,7 @@ def get_convergence(
 # ─────────────────────────────────────────────────────────────────────────────
 
 # Requires: from fmp_data_layer import get_company_data   (add this import to main.py)
-DCF_BUILD = "2026-12-28a (documented lease figures from lease_inputs.csv; credit rating on borrowings only, lease-adjusted rating when lease-adjusted cover is below 1.5x; undocumented lease rate = government yield + 1 point; leases and borrowings each at their own rate; tax saving on debt at the marginal rate; India lease liabilities estimated from finance costs, bounded by lease payments, deducted as debt and in WACC; all 144 Yahoo industry labels mapped to Damodaran industries; cost of equity = risk-free + beta x mature-market premium + lambda x country risk premium, lambda 1 unless a documented override; actual cost of debt only up to the synthetic rate + 2 points and not below the risk-free rate; waste companies on Environmental & Waste Services; missing interest flagged; terminal value bands: capex-heavy exception only up to 100% of EV and with positive final-year FCFF; 100-115% forecast window too short; above 115% model breakdown; capex on producing assets: CWIP commissioned over 2 years, asset turnover fades to the historical median; terminal reinvestment = g / return on new capital, = WACC unless the ROIC moat test passes (then a 10-year fade to WACC); terminal sensitivity grid; broker forecast for Years 1-2 from forecasts.csv; cost of equity vs cost of debt and WACC-growth spread checks; terminal-value check against the steady-state share; terminal growth defaults to the rates table: India 5%, US 3%; working-capital check by industry; all three tabs take the DCF tab's inputs; one DCF engine for /dcf, /convergence and /reverse-dcf; sanity checks; missing years annualised; levered industry beta for financial firms; line-by-line working capital; maintenance + growth capex; industry beta on detailed industry, no floor on industry betas; synthetic cost of debt; no assumed debt; no MI cap; data-error gate)"
+DCF_BUILD = "2026-12-28b (under 2 years of revenue history: Not Meaningful unless a broker forecast for Years 1-2 or a given growth rate is used; documented lease figures from lease_inputs.csv; credit rating on borrowings only, lease-adjusted rating when lease-adjusted cover is below 1.5x; undocumented lease rate = government yield + 1 point; leases and borrowings each at their own rate; tax saving on debt at the marginal rate; India lease liabilities estimated from finance costs, bounded by lease payments, deducted as debt and in WACC; all 144 Yahoo industry labels mapped to Damodaran industries; cost of equity = risk-free + beta x mature-market premium + lambda x country risk premium, lambda 1 unless a documented override; actual cost of debt only up to the synthetic rate + 2 points and not below the risk-free rate; waste companies on Environmental & Waste Services; missing interest flagged; terminal value bands: capex-heavy exception only up to 100% of EV and with positive final-year FCFF; 100-115% forecast window too short; above 115% model breakdown; capex on producing assets: CWIP commissioned over 2 years, asset turnover fades to the historical median; terminal reinvestment = g / return on new capital, = WACC unless the ROIC moat test passes (then a 10-year fade to WACC); terminal sensitivity grid; broker forecast for Years 1-2 from forecasts.csv; cost of equity vs cost of debt and WACC-growth spread checks; terminal-value check against the steady-state share; terminal growth defaults to the rates table: India 5%, US 3%; working-capital check by industry; all three tabs take the DCF tab's inputs; one DCF engine for /dcf, /convergence and /reverse-dcf; sanity checks; missing years annualised; levered industry beta for financial firms; line-by-line working capital; maintenance + growth capex; industry beta on detailed industry, no floor on industry betas; synthetic cost of debt; no assumed debt; no MI cap; data-error gate)"
 
  
 def _json_safe(fn):
@@ -3449,6 +3449,9 @@ def get_dcf(
         # same basis as the store, and they cover the years right after the
         # latest actual year. Years 3+ fade from the Year 2 growth to
         # terminal growth.
+        # Years with positive revenue: under 2 means growth cannot be measured.
+        _rev_years = [year_labels[i] for i in range(min(len(revenue_series), len(year_labels)))
+                      if revenue_series[i] is not None and revenue_series[i] > 0]
         _fc_info = {"used": False, "source": "history"}
         try:
             _base_fy = int(str(year_labels[0])[:4])
@@ -3497,7 +3500,7 @@ def get_dcf(
                                 "basis": _y1r["basis"],
                                 "revenue_cr": [_y1r["revenue_cr"]] + ([_y2r["revenue_cr"]] if _two else []),
                                 "implied_growth": [round(_g1, 4)] + ([round(_g2, 4)] if _two else []),
-                                "history_growth": round(raw_revenue_growth, 4),
+                                "history_growth": (round(raw_revenue_growth, 4) if len(_rev_years) >= 2 else None),
                                 "note": _y1r["note"] or None}
                     _act = next((r for r in _fc_rows if r["type"] == "actual"
                                  and r["fy"] == _base_fy and r["basis"] == _store_basis
@@ -4206,6 +4209,26 @@ def get_dcf(
             reliability_warning = ("Negative intrinsic value - projected cash "
                                    "flows don't support a meaningful DCF for "
                                    "this company profile.")
+        # ── Too little history to measure growth (decided with Yllod, 28 Dec) ─
+        # With one year of revenue (a demerger's first clean year, a new
+        # listing) the history gives no growth rate and the engine would
+        # value the company at 0% growth. Not rated unless the growth comes
+        # from a broker forecast for Years 1-2 (forecasts.csv, same basis)
+        # or was given (start_growth: a scenario or the Reverse DCF).
+        if len(_rev_years) < 2 and start_growth is None and not _fc_info.get("used"):
+            _only = (f"FY{str(_rev_years[0])[:4]}" if _rev_years else "no year")
+            _short_msg = (f"Only one year of revenue history is stored ({_only}), so growth "
+                          f"cannot be measured from the company's own figures and the DCF "
+                          f"is not rated. ")
+            if growth_source != "auto":
+                _short_msg += "Growth source is set to history; use auto to apply a broker forecast."
+            elif _fc_info.get("why_not_used"):
+                _short_msg += f"A broker forecast exists but was not used: {_fc_info['why_not_used']}."
+            else:
+                _short_msg += (f"A broker forecast for FY{(_base_fy or 0) + 1} in forecasts.csv "
+                               f"(same reporting basis) lets it be valued.")
+            reliability_warning = (f"{_short_msg} {reliability_warning}"
+                                   if reliability_warning else _short_msg)
         if reliability_warning:
             verdict = "Not Meaningful"
 
