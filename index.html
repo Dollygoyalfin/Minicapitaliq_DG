@@ -2444,7 +2444,7 @@
 
         ${d.growth_source ? `<div style="font-size:0.8rem;margin:0 0 10px">
           <b>Revenue growth source:</b> ${d.growth_source.used
-            ? `broker forecast (${d.growth_source.broker}, ${d.growth_source.report_date}) for ${d.growth_source.years.join(" and ")}: ${d.growth_source.implied_growth.map(g => (g * 100).toFixed(1) + "%").join(", ")}, then fading to terminal growth. The company's own history gives ${(d.growth_source.history_growth * 100).toFixed(1)}%.`
+            ? `broker forecast (${d.growth_source.broker}, ${d.growth_source.report_date}) for ${d.growth_source.years.join(" and ")}: ${d.growth_source.implied_growth.map(g => (g * 100).toFixed(1) + "%").join(", ")}, then fading to terminal growth. ${d.growth_source.history_growth == null ? "The company's own history has only one year, so it gives no growth rate." : `The company's own history gives ${(d.growth_source.history_growth * 100).toFixed(1)}%.`}`
             : `the company's own history${d.growth_source.why_not_used ? ` (broker forecast not used: ${d.growth_source.why_not_used})` : ""}.`}
         </div>` : ""}
         ${(() => {
