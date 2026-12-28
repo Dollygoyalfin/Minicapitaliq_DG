@@ -1,5 +1,5 @@
 """
-MiniTradeIQ — Own Indian Financials Pipeline (v2 — XBRL)
+MiniTradeIQ - Own Indian Financials Pipeline (v2 - XBRL)
 =========================================================
 NSE publishes every financial-results filing with a structured Ind-AS
 XBRL file (confirmed via live response). This pipeline:
@@ -7,7 +7,7 @@ XBRL file (confirmed via live response). This pipeline:
   1. Lists annual filings per symbol  (corporates-financial-results API)
   2. Picks the Consolidated filing per fiscal year (Standalone fallback)
   3. Downloads each year's XBRL XML and extracts P&L + Balance Sheet +
-     Cash Flow facts directly — no PDF parsing, no unit guessing
+     Cash Flow facts directly - no PDF parsing, no unit guessing
      (XBRL values are absolute rupees)
   4. Falls back to results-PDF + Groq extraction ONLY if XBRL lacks
      balance-sheet facts
@@ -19,7 +19,7 @@ Requirements: httpx, pdfplumber (fallback only)
 Env: GROQ_API_KEY (fallback only)
 """
 
-INDIA_PIPELINE_BUILD = "2026-12-28c (old unsourced years deleted after a successful run; bank and insurer book value, profit and revenue tags; no PDF fallback for banks, NBFCs and insurers; parent profit of 0 replaced by total less minority; insurers' 0 dividends stored as not reported; standalone statements for the sum of the parts, kept apart from the main store; dividends paid stored from the cash flow statement; lease payments stored from the cash flow statement; rejected years deleted from the store; UTF-8 output; known year-end changes: ACC and Ambuja from FY2024; no Yahoo fill for a year left out as a short period; year-end month confirmed from the filing; earlier filing used when the latest is missing or empty; parts check only when every part is reported; NSE quote 403 stops after first; integrated filing FY2025+, exact XBRL tags, line-by-line balance sheet, one reporting basis, detailed industry)"
+INDIA_PIPELINE_BUILD = "2026-12-28e (owners' profit checked against EPS x shares, swapped tags corrected; whole-filing scale errors rescaled when EPS proves them; Yahoo share count when the filings have none; basis rule: consolidated when it covers the latest year and 3+ years; years on the other basis deleted; negative owners' equity not flagged as a data error; old unsourced years deleted after a successful run; bank and insurer book value, profit and revenue tags; no PDF fallback for banks, NBFCs and insurers; parent profit of 0 replaced by total less minority; insurers' 0 dividends stored as not reported; standalone statements for the sum of the parts, kept apart from the main store; dividends paid stored from the cash flow statement; lease payments stored from the cash flow statement; rejected years deleted from the store; UTF-8 output; known year-end changes: ACC and Ambuja from FY2024; no Yahoo fill for a year left out as a short period; year-end month confirmed from the filing; earlier filing used when the latest is missing or empty; parts check only when every part is reported; NSE quote 403 stops after first; integrated filing FY2025+, exact XBRL tags, line-by-line balance sheet, one reporting basis, detailed industry)"
 
 import os
 import io
@@ -39,7 +39,7 @@ for _stream in (sys.stdout, sys.stderr):
     except Exception:
         pass
 
-# ── NSE session handling (unchanged — proven working) ──────────────────────────
+# ── NSE session handling (unchanged - proven working) ──────────────────────────
 
 NSE_HEADERS = {
     "User-Agent": ("Mozilla/5.0 (Windows NT 10.0; Win64; x64) "
@@ -122,7 +122,7 @@ class _CachedResponse:
 
 
 def _nse_get(url: str, retries: int = 3):
-    # XBRL/PDF documents never change once filed — cache them permanently
+    # XBRL/PDF documents never change once filed - cache them permanently
     _immutable = url.endswith(".xml") or url.endswith(".pdf") or "/xbrl/" in url
     _cached = _nse_cache_read(url, immutable=_immutable)
     if _cached is not None:
@@ -152,7 +152,7 @@ def _nse_get_json(url: str, retries: int = 3):
 # ── 1) List annual filings, pick best per fiscal year ──────────────────────────
 
 def _q(symbol: str) -> str:
-    """URL-encode a symbol — NSE names like M&M break query strings raw."""
+    """URL-encode a symbol - NSE names like M&M break query strings raw."""
     from urllib.parse import quote
     return quote(symbol, safe="")
 
@@ -167,7 +167,7 @@ def fetch_annual_filings(symbol: str) -> dict:
     data = _nse_get_json(url)
     rows = data if isinstance(data, list) else data.get("data", [])
 
-    # NSE occasionally returns an empty list on a stale session — one retry
+    # NSE occasionally returns an empty list on a stale session - one retry
     # with a forced fresh cookie handshake
     if not rows:
         global _nse_client
@@ -398,26 +398,51 @@ def fetch_all_annual_filings(symbol: str) -> dict:
     return merged
 
 
+CONSOLIDATED_MIN_YEARS = 3
+
+
 def choose_basis(all_filings: dict, years: list):
-    """One reporting basis for every year: consolidated if every year has
-    it; otherwise standalone if every year has it (companies without
-    subsidiaries, or that file standalone only); otherwise consolidated
-    where filed, with the other years left out. Returns (basis, note)."""
+    """One reporting basis for every stored year (decided with Yllod,
+    28 Dec 2026):
+      1. consolidated when it covers the latest year and at least
+         CONSOLIDATED_MIN_YEARS years; years without it are left out.
+         Before this rule a single missing consolidated year sent
+         RELIANCE (Jio and Retail), SUNPHARMA (Taro) and PFC (REC) to
+         standalone for every year.
+      2. standalone when the latest year has no consolidated filing (the
+         company has no subsidiaries now, e.g. AAVAS after selling its
+         subsidiary; UCOBANK FY2026), or when consolidated is too short
+         (subsidiaries formed in the last year or two); years without a
+         standalone filing are left out.
+    Returns (basis, note)."""
     if not years:
         return "consolidated", None
-    has_c = [y for y in years if all_filings[y]["consolidated"]]
-    has_s = [y for y in years if all_filings[y]["standalone"]]
+    latest = max(years)
+    has_c = sorted(y for y in years if all_filings[y]["consolidated"])
+    has_s = sorted(y for y in years if all_filings[y]["standalone"])
     if len(has_c) == len(years):
         return "consolidated", None
-    if len(has_s) == len(years):
-        note = None
-        if has_c:
-            note = (f"consolidated results exist only for FY{min(has_c)}-FY{max(has_c)}; "
-                    f"standalone used for every year so all years are on one basis")
-        return "standalone", note
-    missing = sorted(set(years) - set(has_c))
-    return "consolidated", (f"no single basis covers every year; consolidated used, "
-                            f"FY{missing} left out")
+    if latest in has_c and len(has_c) >= CONSOLIDATED_MIN_YEARS:
+        missing = sorted(set(years) - set(has_c))
+        return "consolidated", f"no consolidated filing for FY{missing}, those years left out"
+    if latest not in has_s and has_c:
+        # neither basis has the latest year (both filings missing): the
+        # longer basis is kept
+        basis = "consolidated" if len(has_c) >= len(has_s) else "standalone"
+    else:
+        basis = "standalone"
+    have = has_c if basis == "consolidated" else has_s
+    missing = sorted(set(years) - set(have))
+    if basis == "standalone" and has_c:
+        why = (f"no consolidated filing for the latest year FY{latest}" if latest not in has_c
+               else f"consolidated covers only {len(has_c)} year(s) "
+                    f"(FY{has_c[0]}-FY{has_c[-1]}), fewer than {CONSOLIDATED_MIN_YEARS}")
+        note = why + "; standalone used"
+    else:
+        note = f"{basis} used" if missing else None
+    if missing:
+        note += f", FY{missing} left out"
+    return basis, note
 
 
 # ── 1b) Sector classification from NSE quote API ───────────────────────────────
@@ -488,13 +513,13 @@ _NSE_QUOTE_BLOCKED = None      # set after the first 403 from NSE's quote API in
 def fetch_detailed_industry(symbol: str):
     """A detailed industry label for one NSE symbol, as (label, source).
 
-    1. NSE's quote API (basicIndustry — "Life Insurance", "Private Sector
+    1. NSE's quote API (basicIndustry - "Life Insurance", "Private Sector
        Bank", "Depositories, Clearing Houses and Other Intermediaries").
        NSE has been retiring its old /api/ endpoints (equity-stockIndices
        already returns 404), so this may fail; the reason is kept in
        _LAST_INDUSTRY_ERROR rather than swallowed.
     2. Yahoo's industry for SYMBOL.NS ("Capital Markets", "Insurance - Life",
-       "Banks - Regional", "Mortgage Finance", "Credit Services") — the same
+       "Banks - Regional", "Mortgage Finance", "Credit Services") - the same
        vocabulary the DCF gate already reads for US stocks.
     Returns (None, None) if neither answers."""
     global _NSE_QUOTE_BLOCKED
@@ -637,7 +662,7 @@ def parse_xbrl(xml_bytes: bytes, period_end: date) -> dict:
     one. Naming encodes the truth: OneD = single quarter, FourD = four
     quarters cumulative = the ANNUAL figures. Date-span filtering therefore
     fails. Instead we pick, among contexts ending at period_end, the one with
-    the MOST numeric facts — the cumulative annual context is always the
+    the MOST numeric facts - the cumulative annual context is always the
     richest (RIL: FourD=144 facts vs OneD=54 vs segment contexts=1).
     Same max-facts rule selects the primary instant (balance sheet) context.
     """
@@ -869,6 +894,12 @@ def extract_financials_from_xbrl(xml_bytes: bytes, period_end: date) -> dict:
     if is_insurer and div_paid == 0:
         div_paid = None      # insurers' filings show 0 here even when paying
 
+    paid_up = _exact(f, "PaidUpValueOfEquityShareCapital", "EquityShareCapital",
+                     "PaidUpEquityShareCapital", "PaidUpEquityCapital")
+    face    = _exact(f, "FaceValueOfEquityShareCapital")
+    pat_parent, pat_nci, profit_note = _reconcile_owners_profit(
+        pat_parent, pat_nci, pat_total, eps_total or eps, paid_up, face, nci, eq_total)
+
     return {
         # P&L
         "revenue":               revenue,
@@ -913,9 +944,10 @@ def extract_financials_from_xbrl(xml_bytes: bytes, period_end: date) -> dict:
         "deferred_tax_liabilities": _exact(f, "DeferredTaxLiabilitiesNet"),
         "trade_payables_noncurrent": _exact(f, "TradePayablesNoncurrent"),
         # Share count inputs (paid-up capital / face value)
-        "paid_up_capital":       _exact(f, "PaidUpValueOfEquityShareCapital", "EquityShareCapital",
-                                        "PaidUpEquityShareCapital", "PaidUpEquityCapital"),
-        "face_value":            _exact(f, "FaceValueOfEquityShareCapital"),
+        "paid_up_capital":       paid_up,
+        "face_value":            face,
+        "net_income_minority":   pat_nci,
+        "_profit_note":          profit_note,
         # Cash flow
         "operating_cash_flow":   ocf,
         "capex":                 abs(capex) if capex is not None else None,
@@ -926,6 +958,160 @@ def extract_financials_from_xbrl(xml_bytes: bytes, period_end: date) -> dict:
                                   else "nbfc" if is_nbfc else "corporate"),
         "_facts_found": len(f),
     }
+
+
+def _close(a, b, tol):
+    return a is not None and b not in (None, 0) and abs(a - b) <= tol * abs(b)
+
+
+def _reconcile_owners_profit(parent, minority, total, eps, paid_up, face,
+                             minority_equity, equity_total):
+    """Owners' profit as filed is checked against the filing's own figures
+    (decided with Yllod, 28 Dec 2026). Returns (parent, minority, note).
+
+    1. EPS x share count (paid-up capital / face value of the same filing)
+       is the owners' profit implied by a unit-free figure. When the filed
+       owners' profit is more than 35% away from it and total less
+       minority, or the minority tag, is within 15%, that one is used: the
+       second case is a filing with the owners' and minority tags swapped
+       (ZYDUSLIFE FY2025: owners 147 cr, minority 4,526 cr, EPS 44.97 x
+       100.6 cr shares = 4,524 cr).
+    2. Without EPS: when owners + minority does not equal the total (more
+       than 2% apart), total less minority is used (KAYNES FY2023: owners
+       5,81,42,496 cr against a total of 95 cr).
+    3. Without EPS, a swap is also recognised when the minority takes over
+       half the profit while holding under a quarter of the equity, or
+       over 98% of the profit with no equity split filed (GLENMARK FY2026:
+       owners 0.1 cr of a 1,362 cr total)."""
+    if total is None or parent is None:
+        return parent, minority, None
+    shares = (paid_up / face) if (paid_up and face and face > 0) else None
+    if shares is not None and not (1e5 < shares < 1e12):
+        shares = None
+    implied = eps * shares if (eps not in (None, 0) and shares) else None
+    if implied is not None and not _close(parent, implied, 0.35):
+        if minority is not None and _close(total - minority, implied, 0.15):
+            return (total - minority, minority,
+                    "owners' profit did not match EPS x shares; total less minority used")
+        if minority is not None and _close(minority, implied, 0.15):
+            return (minority, parent,
+                    "owners' and minority profit tags swapped in the filing (EPS x shares)")
+        if minority is None and _close(total, implied, 0.15):
+            return (total, minority, "owners' profit did not match EPS x shares; total used")
+    if implied is not None and _close(parent, implied, 0.35):
+        return parent, minority, None
+    if minority is not None and abs(parent + minority - total) > 0.02 * max(abs(total), 1.0):
+        return (total - minority, minority,
+                "owners + minority did not equal the total; total less minority used")
+    if minority is not None and total > 0 and minority > 0 and parent >= 0 and minority > parent:
+        prof_share = minority / total
+        eq_share = (minority_equity / equity_total
+                    if (minority_equity is not None and equity_total and equity_total > 0) else None)
+        if (eq_share is not None and prof_share > 0.5 and eq_share < 0.25) or \
+                (eq_share is None and prof_share > 0.98):
+            return (minority, parent,
+                    "owners' and minority profit tags swapped in the filing "
+                    + (f"(minority {prof_share:.0%} of profit, {eq_share:.0%} of equity)"
+                       if eq_share is not None else f"(minority {prof_share:.0%} of profit)"))
+    return parent, minority, None
+
+
+def _yahoo_share_count(store_ticker: str):
+    """Shares outstanding from Yahoo, or None. Range-checked like the
+    filing-based counts."""
+    try:
+        import yfinance as yf
+        t = yf.Ticker(store_ticker)
+        v = None
+        try:
+            v = (t.fast_info or {}).get("shares")
+        except Exception:
+            v = None
+        if not v:
+            v = (t.info or {}).get("sharesOutstanding")
+        v = float(v) if v else None
+        return v if v and 1e5 < v < 1e12 else None
+    except Exception:
+        return None
+
+
+_NOT_MONEY = {"eps", "eps_total", "face_value", "_facts_found"}
+
+
+def _fix_scale_errors(yearly: dict) -> dict:
+    """Filings whose every amount is off by a power of ten (decided with
+    Yllod, 28 Dec 2026). IRCON FY2022 filed revenue of 73.8 cr for a 7,380 cr
+    year (values in lakhs with "000" added), GRAPHITE FY2022 a 100x larger
+    year. EPS is per share, so it is not affected: profit / EPS gives the
+    share count the amounts imply, and the company's real share count comes
+    from the years where paid-up capital / face value agrees with profit /
+    EPS. A year whose implied count is off by an exact power of ten
+    (within 25%), and whose revenue then lines up with an adjacent year
+    (within 3x after rescaling, more than 20x apart before), is rescaled:
+    every amount multiplied by that power of ten. A year 20x or more away
+    from BOTH adjacent years in revenue without that proof is left out.
+    Changes yearly in place; returns {fiscal year: note}."""
+    import math
+    notes = {}
+    years = sorted(y for y, d in yearly.items() if d.get("_facts_found"))
+
+    def implied_shares(d):
+        ni, ep = d.get("net_income"), d.get("eps_total") or d.get("eps")
+        if ni and ep and ep != 0:
+            v = abs(ni / ep)
+            return v if v > 0 else None
+        return None
+
+    ref = []
+    for y in years:
+        d = yearly[y]
+        imp = implied_shares(d)
+        pu, fv = d.get("paid_up_capital"), d.get("face_value")
+        if imp and pu and fv and fv > 0 and _close(imp, pu / fv, 0.25):
+            ref.append(pu / fv)
+    if not ref:
+        imps = sorted(v for v in (implied_shares(yearly[y]) for y in years) if v)
+        ref = imps[len(imps) // 2: len(imps) // 2 + 1]
+    ref_sh = sorted(ref)[len(ref) // 2] if ref else None
+
+    def neighbours(y):
+        return [yearly[n]["revenue"] for n in (y - 1, y + 1)
+                if n in yearly and yearly[n].get("revenue") and yearly[n].get("_facts_found")]
+
+    for y in years:
+        d = yearly[y]
+        rev = d.get("revenue")
+        if not rev or rev <= 0:
+            continue
+        nb = [r for r in neighbours(y) if r > 0]
+        far = [r for r in nb if r / rev >= 20 or rev / r >= 20]
+        if not far:
+            continue
+        imp = implied_shares(d)
+        factor = None
+        if ref_sh and imp:
+            lg = math.log10(ref_sh / imp)
+            k = round(lg)
+            if k != 0 and abs(lg - k) < 0.1:          # 10**0.1 = 1.26
+                f = 10.0 ** k
+                if any(1 / 3 <= (rev * f) / r <= 3 for r in far):
+                    factor = f
+        if factor:
+            for key, v in list(d.items()):
+                if key in _NOT_MONEY or key.startswith("_"):
+                    continue
+                if isinstance(v, (int, float)) and not isinstance(v, bool):
+                    d[key] = v * factor
+            times = round(factor if factor > 1 else 1 / factor)
+            notes[y] = (f"every amount in the filing was {times:,} times too "
+                        f"{'small' if factor > 1 else 'large'} (profit / EPS gave {imp:,.0f} shares "
+                        f"against {ref_sh:,.0f}); rescaled")
+        elif len(nb) == 2 and len(far) == 2 and \
+                ((nb[0] / rev >= 20 and nb[1] / rev >= 20) or (rev / nb[0] >= 20 and rev / nb[1] >= 20)):
+            del yearly[y]
+            notes[y] = ("revenue 20x or more away from both adjacent years and EPS cannot prove "
+                        "a scale error; year left out")
+    return notes
 
 
 # ── 3) PDF + Groq fallback (only if XBRL lacked balance sheet) ─────────────────
@@ -974,7 +1160,7 @@ def _pdf_groq_balance_sheet(symbol: str) -> dict | None:
             return None
 
         prompt = f"""Extract the most recent period's balance sheet from this Indian
-financial results document. Values may be in lakhs or crores — detect from the
+financial results document. Values may be in lakhs or crores - detect from the
 header and convert ALL monetary values to ABSOLUTE RUPEES (lakh=x1e5, crore=x1e7).
 Use null when absent. Respond with ONLY JSON:
 {{"fiscal_year": <year>, "current_assets": n, "current_liabilities": n,
@@ -1151,8 +1337,19 @@ def balance_sheet_checks(y: dict) -> str:
             msgs.append(f"{label}: parts not all reported, not checked{tail}")
     mi, eq = y.get("minority_interest"), y.get("total_equity_incl_nci")
     if mi is not None and eq:
-        msgs.append("minority interest below total equity" if mi < eq
-                    else "MINORITY INTEREST NOT BELOW TOTAL EQUITY (data error)")
+        # Total equity = owners' equity + minority interest, so minority
+        # interest at or above the total means owners' equity is at or below
+        # zero. That is real for companies with accumulated losses (IDEA,
+        # GMRAIRPORT, INDIGO FY2023), so it is a data error only when the
+        # filing's owners' equity is positive or missing (BAJAJHFL, where the
+        # minority line repeated total equity).
+        own = y.get("total_equity")
+        if mi < eq:
+            msgs.append("minority interest below total equity")
+        elif own is not None and own <= 0 and abs((own + mi) - eq) <= 0.01 * max(abs(eq), 1):
+            msgs.append("owners' equity negative, minority interest above total equity (real)")
+        else:
+            msgs.append("MINORITY INTEREST NOT BELOW TOTAL EQUITY (data error)")
     return "; ".join(msgs)
 
 
@@ -1238,6 +1435,8 @@ def ingest_india_own(ticker: str, basis_override: str = None, save=None) -> bool
                     print(f"  FY{fy}: rev={data['revenue']:.3e} ({data['_facts_found']} facts, "
                           f"{bs_flag}, {basis}, {cand['source']})"
                           + (f" [earlier filing used: {'; '.join(tried)}]" if k else ""))
+                    if data.get("_profit_note"):
+                        print(f"  ⚠ FY{fy}: {data['_profit_note']}")
                     break
                 tried.append(f"no revenue fact ({data['_facts_found']} facts)")
             except Exception as e:
@@ -1249,6 +1448,13 @@ def ingest_india_own(ticker: str, basis_override: str = None, save=None) -> bool
             if any("not a full year" in t for t in tried):
                 short_years.add(fy)
             print(f"  ⚠ FY{fy}: no usable filing ({'; '.join(tried)})")
+
+    # Whole filings at the wrong scale (every amount 100x off): rescaled
+    # when the filing's EPS proves the factor, otherwise left out.
+    for fy, note in _fix_scale_errors(yearly).items():
+        print(f"  ⚠ FY{fy}: {note}")
+        if fy not in yearly:
+            short_years.add(fy)       # rejected: deleted from the store below
 
     # ── 2) yfinance: only for years no NSE filing covers, or to fill a
     #    balance sheet an NSE year lacks. yfinance reports consolidated
@@ -1410,6 +1616,15 @@ def ingest_india_own(ticker: str, basis_override: str = None, save=None) -> bool
                 if 1e5 < abs(cand) < 1e12:
                     shares, shares_basis = abs(cand), f"parent net income / basic EPS, FY{y}"
                     break
+    # Insurer filings carry neither a face value nor an EPS tag, and
+    # BSE-only companies (ABBOTINDIA, MCX) have no NSE filing at all:
+    # Yahoo's share count is used then (decided with Yllod, 28 Dec 2026).
+    # If Yahoo has none either, the stored count is kept (upsert_company
+    # never overwrites a count with empty).
+    if shares is None:
+        ysh = _yahoo_share_count(store_ticker)
+        if ysh:
+            shares, shares_basis = ysh, "Yahoo share count (none in the filings)"
     # Cross-check where both are available for the same year
     y0 = got_years[0]
     pu, fv = yearly[y0].get("paid_up_capital"), yearly[y0].get("face_value")
@@ -1486,6 +1701,15 @@ def ingest_india_own(ticker: str, basis_override: str = None, save=None) -> bool
             print(f"  store: removed old unsourced year(s) FY{gone}")
     except Exception as e:
         print(f"  store: could not check old unsourced years ({e})")
+    # Years on the other reporting basis that this run did not write (new
+    # basis rule, 28 Dec 2026): one company, one basis.
+    try:
+        from data_store import delete_other_basis_years
+        gone = delete_other_basis_years(store_ticker, basis, got_years)
+        if gone:
+            print(f"  store: removed FY{gone} stored on the other basis (this run: {basis})")
+    except Exception as e:
+        print(f"  store: could not check years on the other basis ({e})")
     # Years this run deliberately rejected (short changeover years, years
     # before a known year-end change) are removed from the store: upserts
     # never delete, so they would otherwise stay from earlier runs. A year
@@ -1514,7 +1738,7 @@ if __name__ == "__main__":
     print(f"  Years found: {sorted(filings.keys(), reverse=True)}")
     for fy in sorted(filings.keys(), reverse=True)[:3]:
         fi = filings[fy]
-        print(f"\nFY{fy} ({'Consolidated' if fi['consolidated'] else 'Standalone'}) — downloading XBRL...")
+        print(f"\nFY{fy} ({'Consolidated' if fi['consolidated'] else 'Standalone'}) - downloading XBRL...")
         resp = _nse_get(fi["xbrl"])
         d = extract_financials_from_xbrl(resp.content, _parse_date(fi["to_date"]))
         print(f"  facts found:  {d['_facts_found']}")
