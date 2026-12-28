@@ -19,7 +19,7 @@ Requirements: httpx, pdfplumber (fallback only)
 Env: GROQ_API_KEY (fallback only)
 """
 
-INDIA_PIPELINE_BUILD = "2026-12-28b (standalone statements for the sum of the parts, kept apart from the main store; dividends paid stored from the cash flow statement; lease payments stored from the cash flow statement; rejected years deleted from the store; UTF-8 output; known year-end changes: ACC and Ambuja from FY2024; no Yahoo fill for a year left out as a short period; year-end month confirmed from the filing; earlier filing used when the latest is missing or empty; parts check only when every part is reported; NSE quote 403 stops after first; integrated filing FY2025+, exact XBRL tags, line-by-line balance sheet, one reporting basis, detailed industry)"
+INDIA_PIPELINE_BUILD = "2026-12-28c (old unsourced years deleted after a successful run; bank and insurer book value, profit and revenue tags; no PDF fallback for banks, NBFCs and insurers; parent profit of 0 replaced by total less minority; insurers' 0 dividends stored as not reported; standalone statements for the sum of the parts, kept apart from the main store; dividends paid stored from the cash flow statement; lease payments stored from the cash flow statement; rejected years deleted from the store; UTF-8 output; known year-end changes: ACC and Ambuja from FY2024; no Yahoo fill for a year left out as a short period; year-end month confirmed from the filing; earlier filing used when the latest is missing or empty; parts check only when every part is reported; NSE quote 403 stops after first; integrated filing FY2025+, exact XBRL tags, line-by-line balance sheet, one reporting basis, detailed industry)"
 
 import os
 import io
@@ -142,7 +142,7 @@ def _nse_get(url: str, retries: int = 3):
             last_err = f"HTTP {resp.status_code}"
         except Exception as e:
             last_err = str(e)
-    raise RuntimeError(f"NSE request failed after {retries} tries: {last_err} — {url}")
+    raise RuntimeError(f"NSE request failed after {retries} tries: {last_err} - {url}")
 
 
 def _nse_get_json(url: str, retries: int = 3):
@@ -744,7 +744,11 @@ def extract_financials_from_xbrl(xml_bytes: bytes, period_end: date) -> dict:
     # Filer structure: banks/NBFCs file a different statement from corporates
     is_bank = any(k in f for k in ("interestearned", "interestexpended",
                                    "incomeinterestearned"))
-    is_nbfc = (not is_bank) and ("financecosts" in f
+    # Insurers (28 Dec 2026, from probe_fin_tags): life filings carry premium
+    # income lines, general insurers premium earned / written.
+    is_insurer = any(k in f for k in ("grosspremiumincome", "netpremiumincome",
+                                      "premiumearned", "netpremiumwritten"))
+    is_nbfc = (not is_bank) and (not is_insurer) and ("financecosts" in f
                                  and _exact(f, "RevenueFromOperations") is None
                                  and any("interestincome" in k for k in f))
 
@@ -762,16 +766,26 @@ def extract_financials_from_xbrl(xml_bytes: bytes, period_end: date) -> dict:
         revenue = _exact(f, "RevenueFromOperations")
         if revenue is None:
             revenue = _exact(f, "Income", "TotalIncome")
+        if revenue is None and is_insurer:
+            # General insurers report no total income line: premium earned
+            # plus investment income, the same build as a life insurer's
+            # "Income" (net premium + investment income).
+            revenue = _sum_parts(_exact(f, "PremiumEarned"), _exact(f, "IncomeFromInvestmentsNet"))
         expenses = _exact(f, "Expenses", "TotalExpenses")
 
-    pbt       = _exact(f, "ProfitBeforeTax", "ProfitLossBeforeTax")
+    pbt       = _exact(f, "ProfitBeforeTax", "ProfitLossBeforeTax", "ProfitOrLossBeforeTax")
     tax       = _exact(f, "TaxExpense", "TotalTaxExpenses")
     pat_total = _exact(f, "ProfitLossForPeriod", "ProfitLossForThePeriod",
-                       "NetProfitLossForThePeriod")
+                       "NetProfitLossForThePeriod",
+                       # insurers: life, then general
+                       "ProfitLossAfterTaxAndExtraordinaryItems", "ProfitLossAfterTax")
     pat_disc  = _exact(f, "ProfitLossFromDiscontinuedOperationsAfterTax")
     pat_nci   = _exact(f, "ProfitOrLossAttributableToNonControllingInterests")
     pat_parent = _exact(f, "ProfitOrLossAttributableToOwnersOfParent")
-    if pat_parent is None and pat_total is not None:
+    # Some filings put 0 on the "attributable to owners" tag while reporting
+    # the total (Bajaj Finance FY2020 and FY2023): a 0 next to a non-zero
+    # total is an unfilled tag, not a loss-free year.
+    if pat_total is not None and (pat_parent is None or (pat_parent == 0 and pat_total != 0)):
         pat_parent = pat_total - (pat_nci or 0)
     # Profit excluding discontinued operations. Not the
     # "...FromContinuingOperations" tag: that one also excludes the share of
@@ -797,6 +811,19 @@ def extract_financials_from_xbrl(xml_bytes: bytes, period_end: date) -> dict:
     eq_parent   = _exact(f, "EquityAttributableToOwnersOfParent")
     if eq_parent is None and eq_total is not None:
         eq_parent = eq_total - (nci or 0)
+    # Banks and insurers file Indian GAAP formats with no "Equity" line:
+    # shareholders' funds are Capital (ShareCapital) + Reserves and Surplus
+    # (HDFC Bank FY2026: 1,539.34 + 5,79,975.02 cr; the parts plus deposits,
+    # borrowings and other liabilities equal total capital and liabilities).
+    if eq_total is None and eq_parent is None:
+        _cap = _exact(f, "Capital", "ShareCapital")
+        _res = _exact(f, "ReservesAndSurplus")
+        if _cap is not None and _res is not None:
+            eq_parent = _cap + _res
+            _mi = _exact(f, "MinorityInterest")
+            eq_total = eq_parent + (_mi or 0)
+            if nci is None and _mi:
+                nci = _mi
     borrow_nc  = _exact(f, "BorrowingsNoncurrent", "LongTermBorrowings")
     borrow_cur = _exact(f, "BorrowingsCurrent", "CurrentBorrowings", "ShortTermBorrowings")
     if borrow_cur is None and borrow_nc is None:
@@ -839,6 +866,8 @@ def extract_financials_from_xbrl(xml_bytes: bytes, period_end: date) -> dict:
     _dv = _exact(f, "DividendsPaidToEquityHoldersOfParentClassifiedAsFinancingActivities",
                  "DividendsPaidClassifiedAsFinancingActivities", "DividendsPaid")
     div_paid = abs(_dv) if _dv is not None else None
+    if is_insurer and div_paid == 0:
+        div_paid = None      # insurers' filings show 0 here even when paying
 
     return {
         # P&L
@@ -884,7 +913,8 @@ def extract_financials_from_xbrl(xml_bytes: bytes, period_end: date) -> dict:
         "deferred_tax_liabilities": _exact(f, "DeferredTaxLiabilitiesNet"),
         "trade_payables_noncurrent": _exact(f, "TradePayablesNoncurrent"),
         # Share count inputs (paid-up capital / face value)
-        "paid_up_capital":       _exact(f, "PaidUpValueOfEquityShareCapital", "EquityShareCapital"),
+        "paid_up_capital":       _exact(f, "PaidUpValueOfEquityShareCapital", "EquityShareCapital",
+                                        "PaidUpEquityShareCapital", "PaidUpEquityCapital"),
         "face_value":            _exact(f, "FaceValueOfEquityShareCapital"),
         # Cash flow
         "operating_cash_flow":   ocf,
@@ -892,6 +922,8 @@ def extract_financials_from_xbrl(xml_bytes: bytes, period_end: date) -> dict:
         "lease_payments":        lease_pay,
         "dividends_paid":        div_paid,
         # Diagnostics
+        "_format":               ("bank" if is_bank else "insurer" if is_insurer
+                                  else "nbfc" if is_nbfc else "corporate"),
         "_facts_found": len(f),
     }
 
@@ -1185,11 +1217,24 @@ def ingest_india_own(ticker: str, basis_override: str = None, save=None) -> bool
                         tried.append(f"filing covers {days} days, not a full year")
                         continue
                 data = extract_financials_from_xbrl(resp.content, period_end)
+                # Insurers file their own formats (life "_LI_", general "_GI_"),
+                # whose dividends-paid line is 0 even when dividends are paid
+                # (HDFC Life, ICICI Lombard FY2026): stored as not reported.
+                if any(k in str(cand["xbrl"]).upper() for k in ("_LI_", "_GI_", "INSURANCE")):
+                    data["_format"] = "insurer"
+                    if data.get("dividends_paid") == 0:
+                        data["dividends_paid"] = None
                 if data.get("revenue"):
                     data["_source"] = cand["source"]
                     data["_basis"] = basis
                     yearly[fy] = data
-                    bs_flag = "BS ok" if data.get("current_assets") else "no balance sheet in filing"
+                    if data.get("_format", "corporate") != "corporate":
+                        # Banks, NBFCs and insurers do not split current and
+                        # non-current, so "current assets" is never there.
+                        bs_flag = (f"{data['_format']} format, equity "
+                                   + ("found" if data.get("total_equity") else "NOT found"))
+                    else:
+                        bs_flag = "BS ok" if data.get("current_assets") else "no balance sheet in filing"
                     print(f"  FY{fy}: rev={data['revenue']:.3e} ({data['_facts_found']} facts, "
                           f"{bs_flag}, {basis}, {cand['source']})"
                           + (f" [earlier filing used: {'; '.join(tried)}]" if k else ""))
@@ -1257,7 +1302,9 @@ def ingest_india_own(ticker: str, basis_override: str = None, save=None) -> bool
     latest = got_years[0]
 
     # If the latest year lacks balance-sheet facts, try the PDF+Groq fallback
-    if not yearly[latest].get("current_assets") and basis_override:
+    if yearly[latest].get("_format", "corporate") != "corporate":
+        pass   # financial formats never report current assets; see bs_flag above
+    elif not yearly[latest].get("current_assets") and basis_override:
         print(f"  {symbol}: latest {basis} filing lacks a balance sheet; PDF fallback "
               f"not used (it reads the consolidated results)")
     elif not yearly[latest].get("current_assets"):
@@ -1430,6 +1477,15 @@ def ingest_india_own(ticker: str, basis_override: str = None, save=None) -> bool
         return True
     upsert_company(info, store_ticker, "india", src)
     upsert_statements(store_ticker, income_df, balance_df, cashflow_df, meta=meta)
+    # Old rows with no source that this run did not write (decided 28 Dec
+    # 2026). Years with a source are kept even when this run missed them.
+    try:
+        from data_store import delete_unsourced_years
+        gone = delete_unsourced_years(store_ticker, got_years)
+        if gone:
+            print(f"  store: removed old unsourced year(s) FY{gone}")
+    except Exception as e:
+        print(f"  store: could not check old unsourced years ({e})")
     # Years this run deliberately rejected (short changeover years, years
     # before a known year-end change) are removed from the store: upserts
     # never delete, so they would otherwise stay from earlier runs. A year
