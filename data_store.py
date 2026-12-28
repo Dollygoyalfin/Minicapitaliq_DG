@@ -340,6 +340,37 @@ def upsert_statements(ticker: str, income_df: pd.DataFrame,
                                                       cashflow_df, meta))
 
 
+def delete_unsourced_years(ticker: str, keep_years) -> list:
+    """Delete stored years that carry NO source in either the income or the
+    balance sheet table (rows written before per-year provenance existed,
+    Dec 2026) and that the run just finished did not write (keep_years).
+    Decided with Yllod 28 Dec 2026: such rows survived every re-ingest
+    because upserts never delete (UCOBANK FY2026 partial year, CUB FY2023
+    with minority interest = total equity). A year that has a source is
+    never deleted here, so a temporary NSE failure cannot remove good
+    history. Returns the fiscal years deleted."""
+    keep = {int(y) for y in keep_years}
+    with _conn() as conn:
+        with conn.cursor() as cur:
+            cur.execute("""
+                SELECT y FROM (
+                    SELECT fiscal_year AS y FROM income_statements WHERE ticker = %s
+                    UNION SELECT fiscal_year FROM balance_sheets WHERE ticker = %s
+                    UNION SELECT fiscal_year FROM cash_flows WHERE ticker = %s) a
+                WHERE NOT EXISTS (SELECT 1 FROM income_statements i
+                                  WHERE i.ticker = %s AND i.fiscal_year = a.y AND i.source IS NOT NULL)
+                  AND NOT EXISTS (SELECT 1 FROM balance_sheets b
+                                  WHERE b.ticker = %s AND b.fiscal_year = a.y AND b.source IS NOT NULL)
+            """, (ticker,) * 5)
+            years = sorted(int(r[0]) for r in cur.fetchall() if int(r[0]) not in keep)
+            if years:
+                for tbl in ("income_statements", "balance_sheets", "cash_flows"):
+                    cur.execute(f"DELETE FROM {tbl} WHERE ticker = %s AND fiscal_year = ANY(%s)",
+                                (ticker, years))
+        conn.commit()
+    return years
+
+
 def delete_statement_years(ticker: str, years=None, before: int = None) -> int:
     """Delete stored statement years for one company, from the income,
     balance sheet and cash flow tables, in one transaction.
