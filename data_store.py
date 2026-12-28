@@ -1,5 +1,5 @@
 """
-MiniTradeIQ Data Store — Postgres (Supabase) Layer
+MiniTradeIQ Data Store - Postgres (Supabase) Layer
 ====================================================
 Stores slow-changing financial data (statements, shares, sector) in YOUR
 database so you never hit yfinance/SEC live for fundamentals again.
@@ -12,10 +12,10 @@ Design:
   - your DCF/Convergence read fundamentals instantly from this store
 
 Tables:
-  companies          — ticker, name, sector, market, cik, shares
-  income_statements  — per company per year
-  balance_sheets     — per company per year
-  cash_flows         — per company per year
+  companies          - ticker, name, sector, market, cik, shares
+  income_statements  - per company per year
+  balance_sheets     - per company per year
+  cash_flows         - per company per year
 
 Setup:
   1. Create a free Supabase project → get the connection string
@@ -36,7 +36,7 @@ from datetime import datetime
 
 def _conn():
     """Get a database connection from the DATABASE_URL env var.
-    Sets a generous statement timeout — Supabase free-tier instances can
+    Sets a generous statement timeout - Supabase free-tier instances can
     stall briefly and the pooler's default timeout is short."""
     db_url = os.environ.get("DATABASE_URL", "")
     if not db_url:
@@ -185,7 +185,7 @@ def init_db():
         with conn.cursor() as cur:
             # Raise the session timeout in case the project is resuming
             cur.execute("SET statement_timeout = '120s'")
-            # Execute each statement separately — more robust through poolers
+            # Execute each statement separately - more robust through poolers
             for stmt in ddl.split(";"):
                 stmt = stmt.strip()
                 if stmt:
@@ -267,7 +267,7 @@ def _retry_db(fn, attempts: int = 3):
     raise last
 
 
-# ── Ingestion — write data into the store ──────────────────────────────────────
+# ── Ingestion - write data into the store ──────────────────────────────────────
 
 def upsert_company(info: dict, ticker: str, market: str, data_source: str):
     """Insert or update a company's slow-changing metadata."""
@@ -275,7 +275,7 @@ def upsert_company(info: dict, ticker: str, market: str, data_source: str):
 
 
 def _current_build(market: str) -> str:
-    """Code version that produced this row — lets the audit prove whether a
+    """Code version that produced this row - lets the audit prove whether a
     backfill actually took effect instead of guessing from unchanged numbers."""
     try:
         if market.lower() == "india":
@@ -305,11 +305,14 @@ def _upsert_company_inner(info: dict, ticker: str, market: str, data_source: str
                     industry = EXCLUDED.industry,
                     market = EXCLUDED.market,
                     cik = EXCLUDED.cik,
-                    shares_outstanding = EXCLUDED.shares_outstanding,
+                    -- A run that found no share count keeps the stored one
+                    -- (28 Dec 2026: insurer filings have no face value or EPS)
+                    shares_outstanding = COALESCE(EXCLUDED.shares_outstanding,
+                                                  companies.shares_outstanding),
                     beta = EXCLUDED.beta,
                     total_debt = EXCLUDED.total_debt,
                     total_cash = EXCLUDED.total_cash,
-                    book_value = EXCLUDED.book_value,
+                    book_value = COALESCE(EXCLUDED.book_value, companies.book_value),
                     eps = EXCLUDED.eps,
                     data_source = EXCLUDED.data_source,
                     pipeline_build = EXCLUDED.pipeline_build,
@@ -336,8 +339,38 @@ def upsert_statements(ticker: str, income_df: pd.DataFrame,
                       meta: dict = None):
     """Write income, balance, cashflow rows for each fiscal year.
     meta (optional): {fiscal_year: {"filing_basis", "source", "data_checks"}}."""
-    return _retry_db(lambda: _upsert_statements_inner(ticker, income_df, balance_df,
-                                                      cashflow_df, meta))
+    out = _retry_db(lambda: _upsert_statements_inner(ticker, income_df, balance_df,
+                                                     cashflow_df, meta))
+    # SEC runs (frames carry the SEC layer's extraction report): a stored
+    # year newer than the newest year this run wrote can only be a year the
+    # old layer mislabelled (L3Harris's year ending 2 Jan 2026 was "2026"
+    # before 28 Dec 2026), so it is deleted.
+    try:
+        if meta is None and getattr(income_df, "attrs", {}).get("extraction_report") is not None:
+            years = [int(c) for c in income_df.columns if str(c).isdigit()]
+            if years:
+                gone = delete_years_after(ticker, max(years))
+                if gone:
+                    print(f"  store: removed FY{gone} (newer than the newest SEC year {max(years)})")
+    except Exception as e:
+        print(f"  store: could not check years after the newest SEC year ({e})")
+    return out
+
+
+def delete_years_after(ticker: str, last_year: int) -> list:
+    """Delete stored years later than last_year from all three tables.
+    Returns the fiscal years deleted."""
+    with _conn() as conn:
+        with conn.cursor() as cur:
+            cur.execute("SELECT DISTINCT fiscal_year FROM income_statements "
+                        "WHERE ticker = %s AND fiscal_year > %s ORDER BY 1", (ticker, int(last_year)))
+            years = [int(r[0]) for r in cur.fetchall()]
+            if years:
+                for tbl in ("income_statements", "balance_sheets", "cash_flows"):
+                    cur.execute(f"DELETE FROM {tbl} WHERE ticker = %s AND fiscal_year > %s",
+                                (ticker, int(last_year)))
+        conn.commit()
+    return years
 
 
 def delete_unsourced_years(ticker: str, keep_years) -> list:
@@ -363,6 +396,36 @@ def delete_unsourced_years(ticker: str, keep_years) -> list:
                                   WHERE b.ticker = %s AND b.fiscal_year = a.y AND b.source IS NOT NULL)
             """, (ticker,) * 5)
             years = sorted(int(r[0]) for r in cur.fetchall() if int(r[0]) not in keep)
+            if years:
+                for tbl in ("income_statements", "balance_sheets", "cash_flows"):
+                    cur.execute(f"DELETE FROM {tbl} WHERE ticker = %s AND fiscal_year = ANY(%s)",
+                                (ticker, years))
+        conn.commit()
+    return years
+
+
+def delete_other_basis_years(ticker: str, basis: str, keep_years) -> list:
+    """Delete stored years on a different reporting basis from the run just
+    finished (basis "consolidated" or "standalone"; Yahoo rows count as
+    consolidated) that the run did not write (keep_years). Added 28 Dec
+    2026 with the new basis rule: RELIANCE moves from standalone to
+    consolidated, and its year with no consolidated filing would otherwise
+    keep the old standalone row next to consolidated years. A year on the
+    same basis is never deleted here. Returns the fiscal years deleted."""
+    keep = {int(y) for y in keep_years}
+    fam = (basis or "").split(" ")[0].lower()
+    if fam not in ("consolidated", "standalone"):
+        return []
+    with _conn() as conn:
+        with conn.cursor() as cur:
+            cur.execute("""
+                SELECT fiscal_year, filing_basis FROM income_statements WHERE ticker = %s
+                UNION ALL
+                SELECT fiscal_year, filing_basis FROM balance_sheets WHERE ticker = %s
+            """, (ticker, ticker))
+            years = sorted({int(y) for y, b in cur.fetchall()
+                            if b and int(y) not in keep
+                            and str(b).split(" ")[0].lower() != fam})
             if years:
                 for tbl in ("income_statements", "balance_sheets", "cash_flows"):
                     cur.execute(f"DELETE FROM {tbl} WHERE ticker = %s AND fiscal_year = ANY(%s)",
@@ -449,7 +512,7 @@ def _upsert_statements_inner(ticker: str, income_df: pd.DataFrame,
         with conn.cursor() as cur:
             for i, col_label in enumerate(income_df.columns):
                 # Columns are year strings ("2024") from our pipelines, but
-                # DATETIMES from yfinance-fallback data — int(Timestamp)
+                # DATETIMES from yfinance-fallback data - int(Timestamp)
                 # raised and silently skipped EVERY column (hollow rows)
                 try:
                     fy = int(col_label)
@@ -600,7 +663,7 @@ def _upsert_statements_inner(ticker: str, income_df: pd.DataFrame,
         conn.commit()
 
 
-# ── Reading — rebuild yfinance-shaped DataFrames FROM the store ────────────────
+# ── Reading - rebuild yfinance-shaped DataFrames FROM the store ────────────────
 
 def get_from_store(ticker: str, market: str = "us"):
     """
@@ -705,7 +768,7 @@ def _frames_from_rows(company, income_rows, balance_rows, cashflow_rows):
         "Dividends Paid":            "dividends_paid",
     }) if cashflow_rows else pd.DataFrame()
 
-    # Info dict — price fields filled live by caller
+    # Info dict - price fields filled live by caller
     info = {
         "longName":           company["name"],
         "sector":             company["sector"],
@@ -824,7 +887,7 @@ def get_standalone(ticker: str, market: str = "india"):
 
 def get_live_price(ticker: str, market: str = "us"):
     """
-    Fetch ONLY the current price — small, fast, rarely rate-limited.
+    Fetch ONLY the current price - small, fast, rarely rate-limited.
     Everything else comes from the store.
     """
     raw_ticker = ticker.upper()
@@ -937,7 +1000,7 @@ def get_sector_depreciation_rates(max_age_hours: float = 12.0) -> dict:
     from every company in the store that reports both.
 
     Why this exists: the DCF previously assumed a flat 5% depreciation rate
-    whenever the figure was missing. 5% is arbitrary — real rates run 4-7%
+    whenever the figure was missing. 5% is arbitrary - real rates run 4-7%
     for heavy industry, 20-30% for IT and software, 6-10% for telecom. With
     1,000 companies already in the store, a sector median derived from actual
     peers is both defensible and verifiable, and it is far better than a
@@ -971,7 +1034,7 @@ def get_sector_depreciation_rates(max_age_hours: float = 12.0) -> dict:
                     if rate is None:
                         continue
                     r = float(rate)
-                    # Discard implausible values — these indicate a bad
+                    # Discard implausible values - these indicate a bad
                     # extraction rather than an unusual asset base
                     if 0.005 <= r <= 0.60:
                         buckets.setdefault(sector, []).append(r)
