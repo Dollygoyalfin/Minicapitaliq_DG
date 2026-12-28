@@ -159,7 +159,7 @@ def resolve_ticker(ticker: str, market: str, advanced: bool = False) -> tuple[st
     """
     Returns (resolved_ticker, use_fmp).
     - India + default  → yfinance (.NS suffix)
-    - India + advanced → FMP (KEEP .NS suffix — FMP uses TICKER.NS for NSE listings)
+    - India + advanced → FMP (KEEP .NS suffix - FMP uses TICKER.NS for NSE listings)
     - US               → FMP always
     """
     t = ticker.upper()
@@ -184,7 +184,7 @@ def serve_frontend():
 
 
 # ─────────────────────────────────────────────────────────────────────────────
-#  /valuation  — yfinance for India default, FMP for US / Advanced
+#  /valuation  - yfinance for India default, FMP for US / Advanced
 # ─────────────────────────────────────────────────────────────────────────────
 
 # ── STORE-FIRST /valuation and /financials (drop-in) ──────────────────────────
@@ -197,7 +197,7 @@ def _ownership_block(ticker: str, market: str) -> dict:
     quarterly shareholding-pattern filings.
  
     What that source actually publishes: promoter %, public %, employee-trust
-    %, and — from the filing's XBRL — promoter encumbrance. It does NOT break
+    %, and - from the filing's XBRL - promoter encumbrance. It does NOT break
     the public figure into FII and DII. Rather than leave two placeholders
     that can never fill, those are reported as unavailable with the reason,
     so the screen stops implying data that does not exist.
@@ -233,7 +233,7 @@ def _ownership_block(ticker: str, market: str) -> dict:
                 rows = cur.fetchall()
         if not rows:
             out["ownership_note"] = ("Shareholding not fetched for this company "
-                                     "yet — run: python news_engine.py shareholding")
+                                     "yet - run: python news_engine.py shareholding")
             return out
  
         q_end, prom, pub, pledged, declared, fii, dii = rows[0]
@@ -270,7 +270,7 @@ def _ownership_block(ticker: str, market: str) -> dict:
             if retail >= 0:
                 out["retail_holding"] = round(retail, 2)
  
-        # FII/DII trend — institutions accumulating or exiting is worth seeing
+        # FII/DII trend - institutions accumulating or exiting is worth seeing
         insts = [(r[0], r[5], r[6]) for r in rows
                  if r[5] is not None and r[6] is not None]
         if len(insts) >= 2:
@@ -1277,11 +1277,11 @@ def get_calendar(
             "market": "india", "days": days, "count": len(events),
             "events": events,
             "certainty_key": {
-                "scheduled":  "Set by the company in a filing — a fact.",
+                "scheduled":  "Set by the company in a filing - a fact.",
                 "rule_based": "Follows from SEBI rules applied to a known date "
-                              "— the date is a fact; whether anyone sells is not.",
+                              "- the date is a fact; whether anyone sells is not.",
                 "estimate":   "Our reading of NSE's index rules on our own data "
-                              "— a watchlist, not an announcement.",
+                              "- a watchlist, not an announcement.",
             },
         }
     except Exception as e:
@@ -1420,14 +1420,14 @@ def get_convergence(
     margin_basis: str = Query("current"),
 ):
     """
-    Convergence Engine — 5 valuation methods aggregated into one consensus signal.
+    Convergence Engine - 5 valuation methods aggregated into one consensus signal.
  
     Methods:
-    1. DCF (FCFF-based)         — cash flow intrinsic value
-    2. Earnings Power Value     — zero-growth floor value (Bruce Greenwald)
-    3. Graham Number            — Benjamin Graham's formula
-    4. Relative Valuation       — sector P/E median × EPS
-    5. Historical P/E Mean      — reversion to historical average multiple
+    1. DCF (FCFF-based)         - cash flow intrinsic value
+    2. Earnings Power Value     - zero-growth floor value (Bruce Greenwald)
+    3. Graham Number            - Benjamin Graham's formula
+    4. Relative Valuation       - sector P/E median × EPS
+    5. Historical P/E Mean      - reversion to historical average multiple
  
     Outputs:
     - Individual intrinsic values per method
@@ -1446,6 +1446,9 @@ def get_convergence(
         raw_ticker = ticker.upper()
         if market.lower() == "india" and not raw_ticker.endswith(".NS"):
             raw_ticker += ".NS"
+        _reit = _india_reit_reason(raw_ticker, market)
+        if _reit:
+            return _reit
  
         try:
             info, income_df, balance_df, cashflow_df, data_source = get_company_data(
@@ -1453,6 +1456,9 @@ def get_convergence(
             )
         except Exception as e:
             return {"error": f"Data fetch failed: {e}"}
+        _reit = _india_reit_reason(raw_ticker, market, info.get("industry"))
+        if _reit:
+            return _reit
  
         # ── Info fields ───────────────────────────────────────────────────────
         current_price      = info.get("currentPrice") or info.get("regularMarketPrice")
@@ -1594,8 +1600,8 @@ def get_convergence(
                               "error": (_eng or {}).get("error", "DCF engine returned nothing")}
  
         # ─────────────────────────────────────────────────────────────────────
-        # METHOD 2 — EARNINGS POWER VALUE (EPV)
-        # Bruce Greenwald: value assuming zero growth — conservative floor
+        # METHOD 2 - EARNINGS POWER VALUE (EPV)
+        # Bruce Greenwald: value assuming zero growth - conservative floor
         # EPV = Normalized EBIT * (1 - tax) / WACC
         # ─────────────────────────────────────────────────────────────────────
         try:
@@ -1641,7 +1647,7 @@ def get_convergence(
  
             results["epv"] = {
                 "method":          "Earnings Power Value",
-                "description":     "Normalized EBIT × (1-t) / WACC — zero-growth conservative floor",
+                "description":     "Normalized EBIT × (1-t) / WACC - zero-growth conservative floor",
                 "intrinsic_value": round(epv_value, 2) if epv_value else None,
                 "upside_pct":      upside(epv_value, current_price),
                 "signal":          signal(upside(epv_value, current_price)),
@@ -1653,9 +1659,9 @@ def get_convergence(
             results["epv"] = {"method": "Earnings Power Value", "intrinsic_value": None, "error": str(e)}
  
         # ─────────────────────────────────────────────────────────────────────
-        # METHOD 3 — GRAHAM NUMBER
+        # METHOD 3 - GRAHAM NUMBER
         # √(22.5 × EPS × Book Value per Share)
-        # Benjamin Graham's formula — value investing classic
+        # Benjamin Graham's formula - value investing classic
         # ─────────────────────────────────────────────────────────────────────
         try:
             # Get EPS from info or derive from net income / shares
@@ -1683,7 +1689,7 @@ def get_convergence(
  
             results["graham"] = {
                 "method":          "Graham Number",
-                "description":     "√(22.5 × EPS × Book Value) — Benjamin Graham's formula",
+                "description":     "√(22.5 × EPS × Book Value) - Benjamin Graham's formula",
                 "intrinsic_value": round(graham_value, 2) if graham_value else None,
                 "upside_pct":      upside(graham_value, current_price),
                 "signal":          signal(upside(graham_value, current_price)),
@@ -1697,7 +1703,7 @@ def get_convergence(
             results["graham"] = {"method": "Graham Number", "intrinsic_value": None, "error": str(e)}
  
         # ─────────────────────────────────────────────────────────────────────
-        # METHOD 4 — RELATIVE VALUATION (Sector P/E)
+        # METHOD 4 - RELATIVE VALUATION (Sector P/E)
         # Fair Value = EPS × Sector Median P/E
         # ─────────────────────────────────────────────────────────────────────
         try:
@@ -1738,7 +1744,7 @@ def get_convergence(
             results["relative"] = {"method": "Relative Valuation", "intrinsic_value": None, "error": str(e)}
  
         # ─────────────────────────────────────────────────────────────────────
-        # METHOD 5 — HISTORICAL P/E MEAN REVERSION
+        # METHOD 5 - HISTORICAL P/E MEAN REVERSION
         # Fair Value = EPS × 5-year average P/E
         # Uses cache to avoid re-hitting yfinance
         # ─────────────────────────────────────────────────────────────────────
@@ -1813,7 +1819,7 @@ def get_convergence(
  
             results["historical_pe"] = {
                 "method":          "Historical P/E Reversion",
-                "description":     f"EPS × {hist_pe_years}-year avg P/E — mean reversion signal",
+                "description":     f"EPS × {hist_pe_years}-year avg P/E - mean reversion signal",
                 "intrinsic_value": round(hist_pe_value, 2) if hist_pe_value else None,
                 "upside_pct":      upside(hist_pe_value, current_price),
                 "signal":          signal(upside(hist_pe_value, current_price)),
@@ -1828,7 +1834,7 @@ def get_convergence(
             results["historical_pe"] = {"method": "Historical P/E Reversion", "intrinsic_value": None, "error": str(e)}
  
         # ─────────────────────────────────────────────────────────────────────
-        # CONSENSUS — Trimmed mean of valid intrinsic values
+        # CONSENSUS - Trimmed mean of valid intrinsic values
         # ─────────────────────────────────────────────────────────────────────
         _voting = {k: r for k, r in results.items() if not r.get("excluded_from_consensus")}
         valid_values = [
@@ -1839,7 +1845,7 @@ def get_convergence(
  
         consensus_value = None
         if valid_values:
-            # Trimmed mean — drop highest and lowest if we have 4+ values
+            # Trimmed mean - drop highest and lowest if we have 4+ values
             sorted_vals = sorted(valid_values)
             if len(sorted_vals) >= 4:
                 trimmed = sorted_vals[1:-1]
@@ -1848,7 +1854,7 @@ def get_convergence(
             consensus_value = sum(trimmed) / len(trimmed)
  
         # ─────────────────────────────────────────────────────────────────────
-        # CONFIDENCE SCORE — % of models agreeing on direction (Buy/Sell)
+        # CONFIDENCE SCORE - % of models agreeing on direction (Buy/Sell)
         # ─────────────────────────────────────────────────────────────────────
         buy_signals  = sum(1 for r in _voting.values()
                            if r.get("upside_pct") is not None and r["upside_pct"] > 10)
@@ -1971,7 +1977,7 @@ def get_convergence(
  
 
 # ─────────────────────────────────────────────────────────────────────────────
-#  /dcf  — yfinance for India default, FMP for US / Advanced
+#  /dcf  - yfinance for India default, FMP for US / Advanced
 # ─────────────────────────────────────────────────────────────────────────────
 
 # Requires: from fmp_data_layer import get_company_data   (add this import to main.py)
@@ -2181,6 +2187,29 @@ DCF_METHOD = {
 }
 
 
+# ── Indian REITs (28 Dec 2026) ────────────────────────────────────────────────
+# Listed on NSE as units of a trust. Known symbols, plus any India company
+# whose stored industry label is a REIT label (Yahoo: "REIT - Office").
+INDIA_REIT_SYMBOLS = {"EMBASSY", "MINDSPACE", "BIRET", "NXST", "KRT", "BAGMANE"}
+REIT_STATUS = "DCF Not Applicable (REIT Structure)"
+
+
+def _india_reit_reason(raw_ticker, market, industry=None):
+    """The response for an Indian REIT, or None for anything else."""
+    if (market or "").lower() != "india":
+        return None
+    sym = (raw_ticker or "").upper().replace(".NS", "")
+    if sym not in INDIA_REIT_SYMBOLS and "reit" not in (industry or "").lower():
+        return None
+    return {"error": (f"{REIT_STATUS}: {sym} is a real estate investment trust. It must "
+                      "pay out at least 90% of its net distributable cash flow, so it is "
+                      "valued on its distributions and its net asset value (from the "
+                      "semi-annual independent valuation), not on a company DCF. No DCF "
+                      "figures are shown, to avoid a false signal."),
+            "not_applicable": "REIT", "status": REIT_STATUS,
+            "ticker": sym, "market": "india"}
+
+
 @app.get("/dcf")
 @_json_safe
 def get_dcf(
@@ -2202,7 +2231,7 @@ def get_dcf(
     # ── Operating margin assumption ───────────────────────────────────────
     # Costs are projected as a FUNCTION OF REVENUE, not as an independent
     # exponential series. Projecting the two separately let their different
-    # growth rates silently expand or compress the margin every year — for
+    # growth rates silently expand or compress the margin every year - for
     # NALCO it drove a 40.7% margin to 52.4% by year 5 and 61.8% by year 10,
     # far outside anything the company has ever achieved, with no assumption
     # having been made anywhere. Now the margin is an explicit input.
@@ -2210,7 +2239,7 @@ def get_dcf(
                                  description="current | average | median | custom"),
     # Fitting a fixed/variable cost split on 4-6 annual observations can clear
     # an R2 threshold by chance, and when it fires it reintroduces margin drift
-    # through operating leverage — the very effect the margin fix removed.
+    # through operating leverage - the very effect the margin fix removed.
     # Off unless explicitly requested.
     use_cost_split: bool = Query(False,
                                  description="Fit fixed+variable costs instead of a flat margin"),
@@ -2286,11 +2315,24 @@ def get_dcf(
         if market.lower() == "india" and not raw_ticker.endswith(".NS"):
             raw_ticker += ".NS"
 
+        # ── REITs: a company DCF does not apply (decided with Yllod, 28 Dec
+        # 2026). Indian REITs file no company XBRL, so their figures come
+        # from Yahoo, and a trust that must distribute 90% of its net
+        # distributable cash flow is valued on distributions and NAV, not
+        # on free cash flow to the firm. Checked before the data load so a
+        # REIT with no stored data (BAGMANE) gets the same answer.
+        _reit = _india_reit_reason(raw_ticker, market)
+        if _reit:
+            return _reit
+
         try:
             info, income_df, balance_df, cashflow_df, data_source = _engine_memo(
                 ("data", ticker.upper(), market, source), get_company_data,
                 ticker=ticker, market=market, source=source
             )
+            _reit = _india_reit_reason(raw_ticker, market, info.get("industry"))
+            if _reit:
+                return _reit
 
             # ── DATA QUALITY GATE ───────────────────────────────────────────────
             # Refuse to publish a valuation built on inputs that fail accounting
@@ -2313,7 +2355,7 @@ def get_dcf(
         # yfinance reported beta 0.162 for ExxonMobil (real: ~0.9-1.1), which
         # produced a 4.77% WACC and a wildly inflated valuation. Rather than
         # clamp a bad number, use one regressed from our own 2 years of daily
-        # returns against an equal-weight index of the same market — verifiable
+        # returns against an equal-weight index of the same market - verifiable
         # and explainable. The external value remains the fallback.
         # Beta is set below, once shares and debt are known: the industry
         # beta is re-levered to this company's debt-to-equity ratio.
@@ -2414,8 +2456,8 @@ def get_dcf(
                 else:
                     rates.append((v_new - v_old) / v_old)
             if rates:
-                # MEDIAN, not mean. A single distorted year — a merger, a
-                # demerger, or a near-zero base — dominates an average and
+                # MEDIAN, not mean. A single distorted year - a merger, a
+                # demerger, or a near-zero base - dominates an average and
                 # was the real reason a +-60% bound seemed necessary. The
                 # median is robust to one bad observation, so the outlier is
                 # ignored rather than clamped, and no magic number is needed.
@@ -2587,7 +2629,7 @@ def get_dcf(
         capex_rep_row = find_row_x(cashflow_df, ("Capital Expenditure",),
                                    ("capital expenditure",), ("reported",))
 
-        # Depreciation — check income statement first, then cashflow
+        # Depreciation - check income statement first, then cashflow
         depr_row_inc = (find_row(income_df, "reconciled depreciation")
                         or find_row(income_df, "depreciation amortization")
                         or find_row(income_df, "depreciation"))
@@ -2878,7 +2920,7 @@ def get_dcf(
         # Soft cap on opex: can grow faster than revenue short term but not 2x+
         # Growth discipline:
         # - clamp revenue growth to a defensible band (extreme 4-yr windows
-        #   — e.g. commodity peaks — otherwise compound into nonsense)
+        #   - e.g. commodity peaks - otherwise compound into nonsense)
         # - margin freeze: opex can never compound faster than revenue,
         #   which previously inverted margins for TSLA-type profiles
         raw_revenue_growth = revenue_growth
@@ -2887,7 +2929,7 @@ def get_dcf(
             # otherwise unchanged, so the result is exactly what the DCF
             # would show if this were the observed growth.
             revenue_growth = float(start_growth)
-        # opex growth is retained for the diagnostic report only — costs are
+        # opex growth is retained for the diagnostic report only - costs are
         # now derived from revenue at an explicit margin, not grown separately
         raw_opex_growth    = opex_growth
 
@@ -2895,7 +2937,7 @@ def get_dcf(
         #
         # The clamp was wrong in both directions: the +30% ceiling arbitrarily
         # penalised genuinely fast growers, and the -5% FLOOR made declining
-        # businesses look BETTER than their own data — the opposite of
+        # businesses look BETTER than their own data - the opposite of
         # conservative. The real defect was never the rate itself, it was
         # holding ANY observed rate constant for five years, which turns a
         # cyclical window into a permanent trend.
@@ -2907,13 +2949,13 @@ def get_dcf(
         #
         # No bound is applied. Growth is now a MEDIAN of year-on-year rates,
         # so a merger year or a near-zero base year no longer drags the
-        # estimate — the outlier is simply not the middle observation. That
+        # estimate - the outlier is simply not the middle observation. That
         # removes the reason the +-60% guard existed.
-        # Cash-based DCF needs a real balance sheet — refuse garbage-in
+        # Cash-based DCF needs a real balance sheet - refuse garbage-in
         if (not any(v for v in ca_series if v)
                 and not any(v for v in cl_series if v)
                 and not any(v for v in net_ppe_series if v)):
-            return {"error": "Balance-sheet data unavailable for this company — "
+            return {"error": "Balance-sheet data unavailable for this company - "
                              "cash-based FCFF DCF is not meaningful (common for "
                              "insurers/financial conglomerates). Use the "
                              "Convergence tab's earnings-based models instead.",
@@ -2928,7 +2970,7 @@ def get_dcf(
 
         # ── Depreciation: derive the rate, never assume a constant ──────────
         # This previously assumed a flat 5% of net PPE whenever depreciation
-        # was missing. 5% is arbitrary — real rates run roughly 4-7% for heavy
+        # was missing. 5% is arbitrary - real rates run roughly 4-7% for heavy
         # industry, 20-30% for IT and software, 6-10% for telecom. Worse, the
         # fabricated figure flows straight into capex (capex = dPPE + depr),
         # so a guess compounds into the valuation.
@@ -2937,7 +2979,7 @@ def get_dcf(
         #   1. the company's own reported depreciation
         #   2. the company's own historical rate (depr / prior-year net PPE)
         #   3. the median rate among sector peers ALREADY IN OUR STORE
-        #   4. no estimate at all — the DCF then refuses rather than inventing
+        #   4. no estimate at all - the DCF then refuses rather than inventing
         # Rate at which the company depreciates its opening asset base
         _dr = []
         for _i in range(len(depr_series)):
@@ -3019,7 +3061,7 @@ def get_dcf(
 
         avg_tax_rate = sum(tax_rates) / len(tax_rates) if tax_rates else 0.25
 
-        # ── Build historical table — show only 5 most recent valid years ────────
+        # ── Build historical table - show only 5 most recent valid years ────────
         # Year 6 data used for growth rates only, not displayed
         display_years = min(n_valid, 5)
         historical_table = []
@@ -3032,7 +3074,7 @@ def get_dcf(
 
             depr   = depr_series[i] if i < len(depr_series) else 0.0
 
-            # Total Expenses INCLUDES depreciation — in Ind-AS the tag
+            # Total Expenses INCLUDES depreciation - in Ind-AS the tag
             # "Expenses" sums employee benefit + D&A + other expenses, and the
             # SEC "Total Expenses" line behaves the same way. So NOP here is
             # EBIT (post-depreciation), not a cash figure.
@@ -3500,7 +3542,7 @@ def get_dcf(
         #
         # It is applied ONLY when the fit is economically sensible. For a
         # commodity producer like NALCO, revenue moves with OUTPUT prices
-        # while costs move with INPUT prices (alumina, power, coal) — the two
+        # while costs move with INPUT prices (alumina, power, coal) - the two
         # are not mechanically linked, and the regression returns a negative
         # variable rate, which is meaningless. In that case the model falls
         # back to a flat margin and says so.
@@ -3995,7 +4037,7 @@ def get_dcf(
         }
 
         # Terminal Value = FCFF_terminal / (WACC - g)
-        # Gordon growth is only valid for positive terminal cash flow —
+        # Gordon growth is only valid for positive terminal cash flow -
         # a negative TV would dominate EV with economically meaningless numbers
         reliability_warning = None
         _fade_path = []
@@ -4024,7 +4066,7 @@ def get_dcf(
         else:
             terminal_value    = 0.0
             pv_terminal_value = 0.0
-            reliability_warning = ("Projected terminal cash flow is negative — "
+            reliability_warning = ("Projected terminal cash flow is negative - "
                                    "terminal value excluded; DCF output is not "
                                    "meaningful for this profile.")
 
@@ -4157,11 +4199,11 @@ def get_dcf(
                 "Every projected year shows negative free cash flow, so the entire "
                 "valuation would rest on terminal value alone. This usually means "
                 "the company is in a heavy investment cycle that the model cannot "
-                "reliably extrapolate — treat the earnings-based models in "
+                "reliably extrapolate - treat the earnings-based models in "
                 "Convergence as primary for this stock.")
 
         if intrinsic_value_per_share < 0 and not reliability_warning:
-            reliability_warning = ("Negative intrinsic value — projected cash "
+            reliability_warning = ("Negative intrinsic value - projected cash "
                                    "flows don't support a meaningful DCF for "
                                    "this company profile.")
         if reliability_warning:
@@ -4476,7 +4518,7 @@ def get_dcf(
                     "Operating expenses are no longer projected with their own "
                     "growth rate. They are derived from revenue at the margin "
                     "shown below, which is why the old 'margin freeze' setting "
-                    "has been removed — it can no longer be needed."
+                    "has been removed - it can no longer be needed."
                 ),
                 "beta": {
                     "source":        beta_source,
@@ -4494,7 +4536,7 @@ def get_dcf(
                     "note": ("Beta is regressed from our own daily returns "
                              "against an equal-weight index of the same market. "
                              "R² shows how much of this stock's movement the "
-                             "market explains — a low R² means beta is a weak "
+                             "market explains - a low R² means beta is a weak "
                              "descriptor for this company regardless of its value."),
                 },
                 "growth_fade": {
@@ -4529,7 +4571,7 @@ def get_dcf(
                 "terminal_growth": {
                     "used":    round(terminal_growth_rate, 4),
                     "capped_at_risk_free": terminal_growth_capped,
-                    "note": ("Terminal growth cannot exceed the risk-free rate — "
+                    "note": ("Terminal growth cannot exceed the risk-free rate - "
                              "no company outgrows the economy in perpetuity."),
                 },
                 "capex": {
@@ -4632,7 +4674,7 @@ def get_dcf(
                     "peer_count": depr_peer_n,
                     "note": ("Where depreciation is not reported, the rate is "
                              "derived from the company's own history or from "
-                             "sector peers in the store — never from a fixed "
+                             "sector peers in the store - never from a fixed "
                              "constant, because the figure flows directly into "
                              "projected capital expenditure."),
                 },
@@ -4674,7 +4716,7 @@ def get_dcf(
     except Exception as e:
         return {"error": str(e)}
 # ─────────────────────────────────────────────────────────────────────────────
-#  /reverse-dcf  — What growth rate does the current price imply?
+#  /reverse-dcf  - What growth rate does the current price imply?
 # ─────────────────────────────────────────────────────────────────────────────
 
 """
@@ -4839,7 +4881,9 @@ def get_reverse_dcf(
 
         base = _dcf_engine(memo=memo, **base_kw)
         if not isinstance(base, dict) or base.get("error"):
-            return {"error": (base or {}).get("error", "DCF engine returned nothing")}
+            return {"error": (base or {}).get("error", "DCF engine returned nothing"),
+                    **({"not_applicable": base["not_applicable"]}
+                       if isinstance(base, dict) and base.get("not_applicable") else {})}
         price = base.get("current_price")
         shares = base.get("shares_outstanding")
         if not price or price <= 0 or not shares:
@@ -4981,7 +5025,7 @@ def get_reverse_dcf(
     except Exception as e:
         return {"error": str(e)}
 # ─────────────────────────────────────────────────────────────────────────────
-#  /insider-transactions  — FMP for US, yfinance fallback for India
+#  /insider-transactions  - FMP for US, yfinance fallback for India
 # ─────────────────────────────────────────────────────────────────────────────
 
 @app.get("/insider-transactions")
@@ -5060,7 +5104,7 @@ def get_insider_transactions(
 
 
 # ─────────────────────────────────────────────────────────────────────────────
-#  /institutional-holders  — FMP for all markets
+#  /institutional-holders  - FMP for all markets
 # ─────────────────────────────────────────────────────────────────────────────
 
 @app.get("/institutional-holders")
@@ -5104,7 +5148,7 @@ def get_institutional_holders(
 
 
 # ─────────────────────────────────────────────────────────────────────────────
-#  /analyst-targets  — FMP analyst price targets & recommendations
+#  /analyst-targets  - FMP analyst price targets & recommendations
 # ─────────────────────────────────────────────────────────────────────────────
 
 @app.get("/analyst-targets")
@@ -5136,7 +5180,7 @@ def get_analyst_targets(
                     "news_url":         t.get("newsURL"),
                 })
 
-        # Aggregate consensus — filter None and zero values
+        # Aggregate consensus - filter None and zero values
         all_targets = [t["price_target"] for t in targets
                        if t.get("price_target") is not None and t["price_target"] > 0]
         consensus_target = round(sum(all_targets) / len(all_targets), 2) if all_targets else None
@@ -5210,7 +5254,7 @@ def get_analyst_targets(
 
 
 # ─────────────────────────────────────────────────────────────────────────────
-#  /earnings-calendar  — earnings dates + surprise history via FMP
+#  /earnings-calendar  - earnings dates + surprise history via FMP
 # ─────────────────────────────────────────────────────────────────────────────
 
 @app.get("/earnings-calendar")
@@ -5224,7 +5268,7 @@ def get_earnings_calendar(
 
         # Historical earnings surprises
         hist_data = fmp_get(f"/historical/earning_calendar/{resolved}", {"limit": limit})
-        # FMP /earning_calendar?from=&to= returns ALL companies — filter by symbol after.
+        # FMP /earning_calendar?from=&to= returns ALL companies - filter by symbol after.
         # Safer: use /historical/earning_calendar/{ticker} and filter by date >= today.
         today_str = _date.today().isoformat()
         # upcoming = entries from historical calendar with date >= today
@@ -5292,7 +5336,7 @@ def get_earnings_calendar(
 
 
 # ─────────────────────────────────────────────────────────────────────────────
-#  /screener  — yfinance for India, FMP for US
+#  /screener  - yfinance for India, FMP for US
 # ─────────────────────────────────────────────────────────────────────────────
 
 @app.get("/screener")
@@ -5406,7 +5450,7 @@ def get_screener(
 
 
 # ─────────────────────────────────────────────────────────────────────────────
-#  /ipos  — unchanged (Indian IPOs via yfinance)
+#  /ipos  - unchanged (Indian IPOs via yfinance)
 # ─────────────────────────────────────────────────────────────────────────────
 
 # ── IPO TRACKER (paste into main.py, replacing /ipos) ────────────────────────
@@ -5479,7 +5523,7 @@ def get_ipos(market: str = Query("india")):
             "what_this_app_cannot_do": [
                 "A company listing for the first time has no filing history in "
                 "this app's store, so DCF, Quality grading and signature-based "
-                "base rates cannot be run on it — there is nothing to compute "
+                "base rates cannot be run on it - there is nothing to compute "
                 "them from.",
                 "Subscription numbers show demand, not value. A heavily "
                 "subscribed issue can still list below its offer price.",
@@ -5493,7 +5537,7 @@ def get_ipos(market: str = Query("india")):
 
 @app.get("/ipos/base-rates")
 def get_ipo_base_rates(market: str = Query("india"), months_back: int = Query(36)):
-    """What actually happened to recent listings — measured from our own price
+    """What actually happened to recent listings - measured from our own price
     history, not asserted.
 
     This is the part an IPO listing site cannot give you: whether recent IPOs
@@ -5535,7 +5579,7 @@ def get_ipo_base_rates(market: str = Query("india"), months_back: int = Query(36
         pdf = pd.DataFrame(prices, columns=["ticker", "date", "price"])
         pdf["date"] = pd.to_datetime(pdf["date"])
 
-        # Equal-weight benchmark from per-stock RETURNS (not average price —
+        # Equal-weight benchmark from per-stock RETURNS (not average price -
         # averaging prices makes a new listing look like a market move)
         adf = pd.DataFrame(allp, columns=["ticker", "date", "price"])
         adf["date"] = pd.to_datetime(adf["date"])
@@ -5581,7 +5625,7 @@ def get_ipo_base_rates(market: str = Query("india"), months_back: int = Query(36
             "horizons": horizons,
             "caveats": [
                 "Measured from the first price we hold, which is the listing "
-                "week — not the IPO allotment price. It therefore measures the "
+                "week - not the IPO allotment price. It therefore measures the "
                 "return of BUYING AT LISTING, not of receiving an allotment.",
                 "Returns are excess versus an equal-weight market average.",
                 "Only companies in this app's universe are included, so small "
@@ -5594,7 +5638,7 @@ def get_ipo_base_rates(market: str = Query("india"), months_back: int = Query(36
         return {"error": f"IPO base rates failed: {e}"}
 
 # ── IPO POST-LISTING PERFORMANCE (paste into main.py, below /ipos/base-rates) ─
-# Reads what ipo_tracker.py stored — fast, and makes no Yahoo or NSE calls.
+# Reads what ipo_tracker.py stored - fast, and makes no Yahoo or NSE calls.
 #   /ipos/performance                 every tracked mainboard IPO + cohort stats
 #   /ipos/performance?min_days=252    only IPOs listed at least a year
 
@@ -5608,7 +5652,7 @@ def get_ipo_performance(min_days: int = Query(0, ge=0),
         return {"error": f"IPO performance unavailable: {e}. "
                          f"Run `python ipo_tracker.py run` first."}
 # ─────────────────────────────────────────────────────────────────────────────
-#  /commodities  — unchanged
+#  /commodities  - unchanged
 # ─────────────────────────────────────────────────────────────────────────────
 
 # ── COMMODITY EXPOSURE (paste into main.py, replacing /commodities) ──────────
@@ -5616,7 +5660,7 @@ COMMODITY_BUILD = "2026-07-27b (week-period alignment)"
 
 # The old /commodities tab showed four spot prices. A gold price on a screen
 # does not help you value anything. The question that actually matters for a
-# stock app is: WHICH COMPANIES MOVE WITH WHICH COMMODITY — and that is
+# stock app is: WHICH COMPANIES MOVE WITH WHICH COMMODITY - and that is
 # measurable from price history rather than assumed from a sector label.
 #
 # Sector labels are a poor guide here. "Materials" contains both an aluminium
@@ -5663,7 +5707,7 @@ def get_commodity_exposure(
             # yfinance dates a weekly bar to the START of the week (Monday),
             # while our signatures are sampled on Fridays. Merging on the exact
             # date therefore matched ZERO rows and every stock was silently
-            # skipped for insufficient overlap — which is why this returned an
+            # skipped for insufficient overlap - which is why this returned an
             # empty list rather than an error. Align on the week itself.
             cmd["wk"] = cmd.index.to_period("W")
             cmd = cmd.reset_index(drop=True)[["wk", "cmd_ret"]].dropna()
@@ -5746,7 +5790,7 @@ def get_commodity_exposure(
                 f"Beta is how much a stock moves for a 1% move in {label}. "
                 f"A beta of 0.6 means roughly 0.6% for every 1%.",
                 "R² is how much of the stock's movement this commodity explains. "
-                "Low R² means the relationship is weak even if beta looks large — "
+                "Low R² means the relationship is weak even if beta looks large - "
                 "which is why anything below the threshold is hidden rather than "
                 "shown with false confidence.",
                 "This is measured from actual returns, not inferred from the "
@@ -5763,7 +5807,7 @@ def get_commodity_exposure(
 # ── PORTFOLIO COMMODITY EXPOSURE ─────────────────────────────────────────────
 @app.get("/commodities/portfolio")
 def get_portfolio_commodity_exposure(market: str = Query("india")):
-    """The same measurement, aimed at what you actually own — so a crude spike
+    """The same measurement, aimed at what you actually own - so a crude spike
     tells you which of YOUR holdings is affected, not which of 500 stocks."""
     try:
         from data_store import _conn
@@ -5803,7 +5847,7 @@ def get_portfolio_commodity_exposure(market: str = Query("india")):
 
 
 # ─────────────────────────────────────────────────────────────────────────────
-#  /ai-verdict  — with competitor comparison + all new data sources
+#  /ai-verdict  - with competitor comparison + all new data sources
 # ─────────────────────────────────────────────────────────────────────────────
 
 # ── AI VERDICT (hardened drop-in) ─────────────────────────────────────────────
@@ -5816,7 +5860,7 @@ AI_VERDICT_BUILD = "2026-09-26 (reads news_events; gpt-oss models)"
 #    always [], the prompt said "never invent headlines - leave
 #    recent_headlines empty", and management_guidance was hardcoded to
 #    {"capex": "N/A", "revenue": "N/A", "expansion": "N/A"} in the template.
-#    So the N/A values were not a data failure — the prompt was asking for
+#    So the N/A values were not a data failure - the prompt was asking for
 #    them. With ~5,000 NSE announcements and ~400 US 8-K events already
 #    stored, there is real material to work from.
 #
@@ -5868,7 +5912,7 @@ def _recent_events(ticker: str, market: str, days: int = 180, limit: int = 14):
 
 
 def _governance_snapshot(ticker: str, market: str):
-    """Promoter holding and encumbrance — facts the model should not have to
+    """Promoter holding and encumbrance - facts the model should not have to
     infer from headlines."""
     if market.lower() != "india":
         return None
@@ -6189,7 +6233,7 @@ def get_quality(
             c_detail = (f"operating cash flow averages {avg_conv*100:.0f}% of net "
                         f"income across {len(conv)} matched years")
         else:
-            caveats.append("Cash conversion unscored — OCF not available.")
+            caveats.append("Cash conversion unscored - OCF not available.")
 
         # ── Component 4: Balance-sheet strength (20) ─────────────────────────
         b_score, b_detail = 0, "insufficient data"
@@ -6203,7 +6247,7 @@ def get_quality(
         if is_financial:
             b_score  = 12
             b_detail = "financial-sector: leverage metrics not comparable; neutral score"
-            caveats.append("Financial-sector company — D/E and coverage excluded from scoring.")
+            caveats.append("Financial-sector company - D/E and coverage excluded from scoring.")
         else:
             s = 0
             if de_now is not None:
@@ -6290,7 +6334,7 @@ def get_quality(
 
         # ── Promoter holding trend (India) ───────────────────────────────
         # NSE's public feed publishes promoter/public percentages but NOT the
-        # pledged percentage (verified against the live API — pledging appears
+        # pledged percentage (verified against the live API - pledging appears
         # only in the quarterly shareholding-pattern PDFs). So this tracks
         # what is actually available: the direction of promoter ownership.
         # A promoter stake that keeps falling is a governance signal in its
@@ -6326,16 +6370,16 @@ def get_quality(
                      f"({_chg:+.2f}pp)")
             elif _shrows:
                 flag("Promoter holding not declining", "na",
-                     f"only one quarter on record ({_shrows[0][1]:.2f}%) — "
+                     f"only one quarter on record ({_shrows[0][1]:.2f}%) - "
                      f"trend needs at least two")
             else:
                 flag("Promoter holding not declining", "na",
-                     "shareholding data not fetched yet — "
+                     "shareholding data not fetched yet - "
                      "run: python news_engine.py shareholding")
 
             # Encumbrance, now available exactly from the shareholding-pattern
             # XBRL. Covers pledges, non-disposal undertakings and other
-            # encumbrances together — Vedanta reports zero pledges but real
+            # encumbrances together - Vedanta reports zero pledges but real
             # NDUs, and treating only "pledge" as the risk would miss that.
             try:
                 with _shconn() as _pc:
@@ -6358,7 +6402,7 @@ def get_quality(
                 # unquantified in the filing.
                 flag("Promoter shares not encumbered", "warn",
                      f"encumbrance declared in the {_plrows[0][0]} filing, but "
-                     f"no percentage is reported in it — check the filing directly")
+                     f"no percentage is reported in it - check the filing directly")
             elif _plrows and _plrows[0][1] is not None:
                 _pl = _plrows[0][1]
                 _pst = "pass" if _pl < 5 else "warn" if _pl < 25 else "fail"
@@ -6375,7 +6419,7 @@ def get_quality(
                      f"or other) as of {_plrows[0][0]}{_ptrend}")
             else:
                 flag("Promoter shares not encumbered", "na",
-                     "shareholding data not fetched yet — "
+                     "shareholding data not fetched yet - "
                      "run: python news_engine.py shareholding")
         else:
             flag("Promoter share pledging", "na",
@@ -6400,7 +6444,7 @@ def get_quality(
                                          "maint_capex": "median capex (proxy)"}}
             else:
                 owner = {"owner_earnings": round(oe, 0), "per_share_value": None,
-                         "note": "negative owner earnings — capex exceeds NI + depreciation"}
+                         "note": "negative owner earnings - capex exceeds NI + depreciation"}
 
         caveats.append(f"Scored on {years_used} years of data; "
                        "longer histories give stronger signals.")
@@ -6430,7 +6474,7 @@ def get_quality(
 
 # ── BASE RATES ENDPOINT (paste into main.py) ─────────────────────────────────
 # Serves historical base rates: "what happened to stocks that looked like this
-# one does today?" Reads pre-computed signatures from the store — no heavy
+# one does today?" Reads pre-computed signatures from the store - no heavy
 # computation at request time.
 #
 # Honest by construction: excess returns vs an equal-weight market proxy
@@ -6489,7 +6533,7 @@ def get_base_rates(
         }
 
         if r200 is None or rlow is None or m12 is None:
-            return {"error": "Signature incomplete for this stock — "
+            return {"error": "Signature incomplete for this stock - "
                              "insufficient price history.",
                     "signature": signature}
 
@@ -6590,7 +6634,7 @@ def get_base_rates(
                 horizons_out[hlabel] = {
                     "n_episodes": n, "confidence": "insufficient",
                     "message": f"Only {n} independent episodes "
-                               f"(need {MIN_EPISODES}) — no conclusion drawn."}
+                               f"(need {MIN_EPISODES}) - no conclusion drawn."}
                 continue
             a = np.array(vals)
             horizons_out[hlabel] = {
@@ -6603,18 +6647,18 @@ def get_base_rates(
             }
 
         caveats = [
-            "Returns shown are EXCESS vs an equal-weight market average — "
+            "Returns shown are EXCESS vs an equal-weight market average - "
             "they strip out general market movement.",
             "Episodes are independent occurrences (minimum 60 trading days "
             "apart for the same stock), not individual matching days.",
-            "Universe is today's index constituents — companies that were "
+            "Universe is today's index constituents - companies that were "
             "delisted or removed are absent (survivorship bias).",
             "History covers roughly 5 years: one market regime, not many. "
             "These are base rates for context, not predictions.",
         ]
         if selectivity > MAX_SELECTIVITY:
             caveats.insert(0, f"This setup matches {selectivity*100:.1f}% of all "
-                              f"stock-days — broad enough that it describes the "
+                              f"stock-days - broad enough that it describes the "
                               f"market more than a specific condition.")
 
         return {
@@ -6950,7 +6994,7 @@ def get_events(
         # Plain-English summary of what the red flags actually mean
         FLAG_MEANING = {
             "auditor_change":    "An auditor resignation is one of the highest-signal "
-                                 "warnings in Indian markets — auditors rarely resign "
+                                 "warnings in Indian markets - auditors rarely resign "
                                  "from clean engagements.",
             "pledge_created":    "Promoters pledging shares means borrowing against "
                                  "their stake. If the price falls, lenders can force "
@@ -6979,7 +7023,7 @@ def get_events(
             "caveats": [
                 "Sourced from NSE corporate announcements. Categories are assigned "
                 "by keyword rules, so an unusual filing may be miscategorised.",
-                "Absence of red flags is not a clean bill of health — it means "
+                "Absence of red flags is not a clean bill of health - it means "
                 "nothing matching was filed in this window.",
             ] if market.lower() == "india" else [
                 "Corporate event tracking currently covers Indian listings only."
@@ -6989,7 +7033,7 @@ def get_events(
         return {"error": f"Event lookup failed: {e}"}
 # ── IDEAS SCREENER (paste into main.py) ──────────────────────────────────────
 # ── IDEAS SCREENER v2 (paste into main.py) ───────────────────────────────────
-# A shortlist of stocks matching a DEFINED, TESTED setup — not a buy list.
+# A shortlist of stocks matching a DEFINED, TESTED setup - not a buy list.
 #
 # Every strategy ships with the base rate this app measured on its OWN data,
 # including when that result was unfavourable. Governance red flags are used
@@ -7026,11 +7070,11 @@ def get_ideas(
                 "cond": "s.rank_mom_12m >= 75 AND s.rank_vs_200dma >= 60",
             },
             "quality_value": {
-                "thesis": "High-quality business trading near its 52-week low — "
+                "thesis": "High-quality business trading near its 52-week low - "
                           "classic contrarian value.",
                 "measured": "-1.7% median excess at 12 months, beat the market "
                             "only 48% of the time (n=1,418 episodes)",
-                "warning": "Our own data does NOT support this over 2020-2025 — "
+                "warning": "Our own data does NOT support this over 2020-2025 - "
                            "value underperformed in a growth-led market. Treat it "
                            "as a hypothesis you are testing, not a validated edge.",
                 "cond": "s.rank_from_low <= 30 AND s.rank_vs_200dma <= 40",
@@ -7038,14 +7082,14 @@ def get_ideas(
             "clean_compounders": {
                 "thesis": "Consistently high returns on equity, strong cash "
                           "conversion, low leverage, no governance red flags.",
-                "measured": "Not a timing signal — no forward-return claim is made",
+                "measured": "Not a timing signal - no forward-return claim is made",
                 "warning": None,
                 "cond": "TRUE",
             },
             "turnaround_watch": {
                 "thesis": "Quality business, beaten down, but momentum has begun "
-                          "to turn — price recovering back toward its trend.",
-                "measured": "Not separately validated — a narrower variant of the "
+                          "to turn - price recovering back toward its trend.",
+                "measured": "Not separately validated - a narrower variant of the "
                             "value setup, which underperformed in our sample",
                 "warning": "Untested combination. Shown for research, not as a "
                            "measured edge.",
@@ -7055,7 +7099,7 @@ def get_ideas(
             "all": {
                 "thesis": "Every company passing the quality and governance "
                           "filters, with no timing condition applied.",
-                "measured": "No setup applied — this is the full filtered universe",
+                "measured": "No setup applied - this is the full filtered universe",
                 "warning": None,
                 "cond": "TRUE",
             },
@@ -7133,7 +7177,7 @@ def get_ideas(
 
                 # Both source tables are INNER JOINed, so an empty one yields
                 # zero results that look identical to "no stocks matched your
-                # filters". Distinguish the two explicitly — a silent empty
+                # filters". Distinguish the two explicitly - a silent empty
                 # list would send the user hunting through filter settings for
                 # a problem that is actually a missing prerequisite.
                 cur.execute("SELECT COUNT(*) FROM stock_signatures")
@@ -7161,7 +7205,7 @@ def get_ideas(
         for (tkr, name, sec, eps, shares, grade, score, price, r200, rlow,
              rhigh, mom12, mom3, rvol, flags, pe, composite) in rows:
 
-            # Transparent contribution breakdown — why this stock ranks here
+            # Transparent contribution breakdown - why this stock ranks here
             contrib = {
                 "quality":      round((score or 0) * 0.45, 1),
                 "momentum_12m": round((mom12 if mom12 is not None else 50) * 0.30, 1),
@@ -7237,7 +7281,7 @@ def get_ideas(
             "ideas": ideas,
             "disclaimers": [
                 "This is a SCREEN, not investment advice. It lists companies "
-                "matching defined conditions — nothing more.",
+                "matching defined conditions - nothing more.",
                 "Base rates describe a ~5-year window covering one market "
                 "regime, using today's index members only (survivorship bias). "
                 "They are not predictions.",
@@ -7255,7 +7299,7 @@ def get_ideas(
         return {"error": f"Idea screen failed: {e}"}
 # ── TECHNICALS ENDPOINT (paste into main.py) ─────────────────────────────────
 # Serves the price-based indicators the Trader horizon needs. Reads
-# pre-computed values from stock_signatures — no computation at request time.
+# pre-computed values from stock_signatures - no computation at request time.
 #
 # Honest framing, applied throughout: these are DESCRIPTIONS of where price
 # sits, not predictions. The base-rate engine is what turns a description
@@ -7302,14 +7346,14 @@ def get_technicals(
         def pct(v):
             return round(v * 100, 1) if v is not None else None
 
-        # RSI reading — conventional thresholds, with the honest caveat that
+        # RSI reading - conventional thresholds, with the honest caveat that
         # they are conventions, not laws
         if rsi is None:
             rsi_state, rsi_note = "unavailable", ""
         elif rsi >= 70:
             rsi_state = "overbought"
             rsi_note = ("Above 70 is conventionally 'overbought'. In practice a "
-                        "strong uptrend can hold above 70 for weeks — this is a "
+                        "strong uptrend can hold above 70 for weeks - this is a "
                         "description of recent buying pressure, not a sell signal.")
         elif rsi <= 30:
             rsi_state = "oversold"
@@ -7317,7 +7361,7 @@ def get_technicals(
                         "in genuine decline can stay below 30 for a long time.")
         else:
             rsi_state = "neutral"
-            rsi_note = "Between 30 and 70 — no extreme in recent price action."
+            rsi_note = "Between 30 and 70 - no extreme in recent price action."
 
         # Trend structure from the two moving averages
         if dma50 and dma200:
@@ -7368,7 +7412,7 @@ def get_technicals(
             "caveats": [
                 "These indicators describe where price has been. They do not "
                 "forecast where it goes next.",
-                "RSI thresholds of 70/30 are conventions, not laws — strong "
+                "RSI thresholds of 70/30 are conventions, not laws - strong "
                 "trends routinely persist past them in both directions.",
                 "For a measured historical tendency rather than a convention, "
                 "use the Base Rates tab, which reports what actually followed "
