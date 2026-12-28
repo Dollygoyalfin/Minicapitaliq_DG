@@ -20,7 +20,7 @@ Usage:
     info, income_df, balance_df, cashflow_df = get_sec_company_data("AAPL")
 """
 
-SEC_LAYER_BUILD = "2026-12-28a (dividends paid stored; current marketable securities as current investments, out of working capital; Yahoo detailed industry stored at ingest; per-year tag merge; pretax-based expense fallback; debt double count fixed)"
+SEC_LAYER_BUILD = "2026-12-28d (revenue tag chosen by coverage of the recent years, gap-fill nearest year first; no SEC revenue for the latest year raises so the fallback source is used; years ending in the first week of January belong to the year before; SYY read from its predecessor CIK until the new parent files a 10-K; bank revenue needs both interest and non-interest income; dividends paid stored; current marketable securities as current investments, out of working capital; Yahoo detailed industry stored at ingest; per-year tag merge; pretax-based expense fallback; debt double count fixed)"
 
 
 import time
@@ -78,7 +78,9 @@ def _load_ticker_cik_map():
     try:
         if os.path.exists(cache_file):
             age = time.time() - os.path.getmtime(cache_file)
-            if age < 7 * 86400:  # 7 days
+            # SEC_CACHE_DAYS=0 (the backfill, refresh_stale.py) always
+            # refetches: a week-old map misses renamed and new tickers
+            if age < 7 * 86400 and float(os.environ.get("SEC_CACHE_DAYS", "7")) > 0:
                 with open(cache_file, "r") as f:
                     _TICKER_CIK_MAP = json.load(f)
                 if _TICKER_CIK_MAP:
@@ -209,6 +211,17 @@ def _fetch_company_facts(cik: str) -> dict:
 
 # ── Extract a concept's annual values ──────────────────────────────────────────
 
+def _fiscal_year_of(end: str) -> int:
+    """Fiscal year of a period ending on `end` (28 Dec 2026). A 52/53-week
+    year that ends in the first week of January belongs to the year before:
+    L3Harris's years ended 29 Dec 2023, 3 Jan 2025 and 2 Jan 2026, which the
+    plain end year labelled 2023, 2025 and 2026, so 2024 vanished and growth
+    paired 2025 with 2023."""
+    from datetime import datetime
+    d = datetime.fromisoformat(end)
+    return d.year - 1 if (d.month == 1 and d.day <= 7) else d.year
+
+
 def _get_concept_annual(facts: dict, *tags, unit: str = "USD") -> dict:
     """
     Extract annual (FY) values for the first matching XBRL tag.
@@ -253,7 +266,7 @@ def _get_concept_annual(facts: dict, *tags, unit: str = "USD") -> dict:
 
             # Key by the period END YEAR - this is the actual data year
             try:
-                period_year = datetime.fromisoformat(end).year
+                period_year = _fiscal_year_of(end)
             except Exception:
                 continue
 
@@ -291,7 +304,7 @@ def _get_concept_instant(facts: dict, *tags, unit: str = "USD") -> dict:
                     or val is None or not end:
                 continue
             try:
-                period_year = datetime.fromisoformat(end).year
+                period_year = _fiscal_year_of(end)
             except Exception:
                 continue
             # Latest filing wins for each year-end
@@ -394,6 +407,7 @@ REVENUE_RULES = {
     "bank": {
         "totals": ["RevenuesNetOfInterestExpense", "Revenues"],
         "parts":  ["InterestAndDividendIncomeOperating", "NoninterestIncome"],
+        "compose": "bank",       # all components required (see _revenue_by_rules)
     },
     "insurance": {
         "totals": ["Revenues"],
@@ -489,25 +503,50 @@ def _compose_revenue(facts: dict, profile: str):
                               "DepreciationAndAmortization") or {}
     iex = _get_concept_annual(facts, "InterestExpense") or {}
 
+    recent = _recent_years(facts)
+
     def violation_rate(series):
+        """Share of the filer's recent years where the series is missing or
+        impossible (below depreciation or interest). Missing recent years
+        count since 28 Dec 2026: on a tie the standard series won even when
+        it stopped in 2018 (Xcel, DTE)."""
         if not series:
             return 1.0
+        yrs = sorted(recent) if recent else sorted(series)
         bad = 0
-        for y, v in series.items():
+        for y in yrs:
+            v = series.get(y)
             if v is None or v <= 0:
                 bad += 1
                 continue
             d, x = dep.get(y), iex.get(y)
             if (d and v < d) or (x and v < x):
                 bad += 1
-        return bad / len(series)
+        return bad / len(yrs)
 
     vs, vi = violation_rate(std), violation_rate(ind)
     if vi < vs:                    # industry series is structurally sounder
-        return ind, ind_basis
-    if std:
-        return std, std_basis
-    return ind, ind_basis
+        out, out_basis = ind, ind_basis
+    elif std:
+        out, out_basis = std, std_basis
+    else:
+        out, out_basis = ind, ind_basis
+    if profile == "bank" and out:
+        # A bank whose total line stops (M&T, Wells Fargo: latest year
+        # missing) gets that year from its complete components, if it is
+        # scale-consistent with the nearest year (28 Dec 2026).
+        out, out_basis = dict(out), dict(out_basis)
+        for y, v in _bank_revenue_parts(facts).items():
+            if y in out or not v or v <= 0:
+                continue
+            nearest = min(out.keys(), key=lambda yy: abs(yy - y))
+            ref = out.get(nearest)
+            if ref and 0.33 <= v / ref <= 3.0:
+                out[y] = v
+                out_basis[y] = "fill_sum:gross interest income+NoninterestIncome"
+        keys = sorted(out, reverse=True)
+        out, out_basis = {y: out[y] for y in keys}, {y: out_basis[y] for y in keys}
+    return out, out_basis
 
 
 def _compose_by_rules(facts: dict, rules: dict):
@@ -614,6 +653,32 @@ def _compose_instant(facts: dict, tags: list):
     return out
 
 
+def _bank_revenue_parts(facts: dict) -> dict:
+    """Bank revenue from its components, {year: value}, only for years with
+    BOTH (28 Dec 2026). Synchrony files no gross interest income line, so its
+    revenue was non-interest income alone ($0.5B against $18.5B net interest
+    income), depreciation looked like 99% of revenue and growth swung +426%.
+    Gross interest income comes from its own tag, or as net interest income
+    plus interest expense. Gross, not net, so the lender test (interest as a
+    share of revenue) reads the same as for banks that file the gross line."""
+    gross, _ = _compose_annual(facts, ["InterestAndDividendIncomeOperating",
+                                       "InterestIncomeOperating"])
+    net, _ = _compose_annual(facts, ["InterestIncomeExpenseNet"])
+    iexp, _ = _compose_annual(facts, ["InterestExpense", "InterestExpenseOperating"])
+    for y, v in net.items():
+        if y not in gross and iexp.get(y) is not None:
+            gross[y] = v + iexp[y]
+    nonint, _ = _compose_annual(facts, ["NoninterestIncome"])
+    return {y: gross[y] + nonint[y] for y in sorted(set(gross) & set(nonint), reverse=True)}
+
+
+def _recent_years(facts: dict, n: int = 6) -> set:
+    """The filer's latest n fiscal years, from its net income line."""
+    ni = _get_concept_annual(facts, "NetIncomeLoss", "ProfitLoss",
+                             "NetIncomeLossAvailableToCommonStockholdersBasic") or {}
+    return set(sorted(ni, reverse=True)[:n])
+
+
 def _revenue_by_rules(facts: dict, rules: dict):
     """Pick ONE concept for the whole series, never a different tag per year.
 
@@ -638,11 +703,22 @@ def _revenue_by_rules(facts: dict, rules: dict):
 
     best_tag, best_data, best_cov = None, {}, 0
     if _cands:
-        _top_cov = max(len(d) for _, d in _cands)
-        _finalists = [(t, d) for t, d in _cands if len(d) >= _top_cov - 1]
+        # Coverage of the RECENT years first (28 Dec 2026): counting all
+        # history let a tag that stopped years ago win. L3Harris: SalesRevenueNet
+        # (10 years, ends 2017) beat contract revenue (8 years, to 2024), so
+        # the newest years could only be gap-filled, against a 2017 anchor a
+        # third of today's size, and were refused. Xcel and DTE: Revenues
+        # (ends 2017-18) beat RegulatedAndUnregulatedOperatingRevenue (to 2025).
+        _recent = _recent_years(facts)
+        def _cov(d):
+            return (len(set(d) & _recent) if _recent else 0, len(d))
+        _top = max(_cov(d) for _, d in _cands)
+        _finalists = [(t, d) for t, d in _cands
+                      if _cov(d)[0] >= _top[0] - 1 and (_recent or _cov(d)[1] >= _top[1] - 1)]
         best_tag, best_data = max(
             _finalists,
-            key=lambda td: _stats.median([v for v in td[1].values() if v is not None] or [0]))
+            key=lambda td: (_cov(td[1])[0] >= _top[0],
+                            _stats.median([v for v in td[1].values() if v is not None] or [0])))
         best_cov = len(best_data)
 
     if best_cov:
@@ -653,19 +729,26 @@ def _revenue_by_rules(facts: dict, rules: dict):
         # full coverage (a missing latest year breaks the DCF entirely) while
         # still blocking the order-of-magnitude source flips that fabricated
         # -84% / +579% growth rates.
+        # Nearest years first, repeated until nothing changes, so each fill
+        # is checked against an adjacent year, not a distant one.
+        _pool = {}
         for tag in rules["totals"]:
             if tag == best_tag:
                 continue
             for y, v in (_get_concept_annual(facts, tag) or {}).items():
-                if y in result or v is None or v <= 0:
-                    continue
-                nearest = min(result.keys(), key=lambda yy: abs(yy - y), default=None)
-                if nearest is None:
-                    continue
-                ref = result[nearest]
-                if ref and 0.33 <= v / ref <= 3.0:
-                    result[y] = v
-                    basis[y]  = f"fill:{tag}"
+                if v is not None and v > 0 and y not in _pool:
+                    _pool[y] = (v, tag)
+        while True:
+            _todo = [y for y in _pool if y not in result]
+            if not _todo:
+                break
+            y = min(_todo, key=lambda yy: min(abs(yy - k) for k in result))
+            v, tag = _pool.pop(y)
+            nearest = min(result.keys(), key=lambda yy: abs(yy - y))
+            ref = result[nearest]
+            if ref and 0.33 <= v / ref <= 3.0:
+                result[y] = v
+                basis[y]  = f"fill:{tag}"
 
         # Still-missing years: compose from this industry's COMPONENTS.
         # Banks in particular often stop publishing a single Revenues line
@@ -673,6 +756,16 @@ def _revenue_by_rules(facts: dict, rules: dict):
         # non-interest income) are present - previously unreachable because
         # the totals branch never fell through to parts.
         parts = rules.get("parts", [])
+        if rules.get("compose") == "bank":
+            for y, v in _bank_revenue_parts(facts).items():
+                if y in result or v is None or v <= 0:
+                    continue
+                nearest = min(result.keys(), key=lambda yy: abs(yy - y), default=None)
+                ref = result.get(nearest) if nearest is not None else None
+                if ref and 0.33 <= v / ref <= 3.0:
+                    result[y] = v
+                    basis[y] = "fill_sum:gross interest income+NoninterestIncome"
+            parts = []          # never a partial sum of components
         if parts:
             pdata = [(t, _get_concept_annual(facts, t) or {}) for t in parts]
             pdata = [(t, d) for t, d in pdata if d]
@@ -702,6 +795,9 @@ def _revenue_by_rules(facts: dict, rules: dict):
     parts = rules.get("parts", [])
     if not parts:
         return {}, {}
+    if rules.get("compose") == "bank":
+        comp = _bank_revenue_parts(facts)
+        return dict(comp), {y: "sum:gross interest income+NoninterestIncome" for y in comp}
     part_data = [(t, _get_concept_annual(facts, t) or {}) for t in parts]
     part_data = [(t, d) for t, d in part_data if d]
     if not part_data:
@@ -1032,6 +1128,22 @@ def _build_dataframes(facts: dict):
 
 # ── Public entry point ──────────────────────────────────────────────────────────
 
+# A ticker the SEC map now gives to a new listed parent that has filed no
+# 10-K yet: its history is in the predecessor's filings (28 Dec 2026).
+PREDECESSOR_CIK = {
+    "SYY": ("0000096021", "Sysco Corp; Sysco Holdings Corp, formed for the Jetro "
+                          "Restaurant Depot deal, now carries the ticker"),
+}
+
+
+def _has_annual_facts(facts: dict) -> bool:
+    for node in facts.get("facts", {}).get("us-gaap", {}).values():
+        for items in node.get("units", {}).values():
+            if any(str(it.get("form", "")).startswith("10-K") for it in items):
+                return True
+    return False
+
+
 def get_sec_company_data(ticker: str):
     """
     Returns (info, income_df, balance_df, cashflow_df) for a US ticker,
@@ -1047,7 +1159,22 @@ def get_sec_company_data(ticker: str):
         raise RuntimeError(f"{ticker} not found in SEC EDGAR (not a US filer?).")
 
     facts = _fetch_company_facts(cik)
+    pred = PREDECESSOR_CIK.get(ticker.upper())
+    if pred and not _has_annual_facts(facts):
+        print(f"  {ticker}: CIK {cik} has filed no 10-K yet; using the predecessor "
+              f"CIK {pred[0]} ({pred[1]})")
+        facts = _fetch_company_facts(pred[0])
     income_df, balance_df, cashflow_df, net_income, total_equity = _build_dataframes(facts)
+    # No revenue line for the latest year in the SEC data (APA, Vivmark and
+    # Skydance file theirs only under their own extension tags, which the
+    # companyfacts API does not carry): a valuation on it is impossible, so
+    # the caller's fallback source is used instead (28 Dec 2026).
+    _latest = income_df.columns[0] if len(income_df.columns) else None
+    _rev = (income_df.loc["Total Revenue", _latest]
+            if (_latest is not None and "Total Revenue" in income_df.index) else None)
+    if _rev is None or _rev != _rev or _rev <= 0:
+        raise RuntimeError(f"{ticker}: SEC filings carry no revenue line for FY{_latest} "
+                           f"(extension tag only); use the fallback source")
 
     # Most recent year's values for the info dict
     def latest(df, row_name):
