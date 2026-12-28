@@ -147,6 +147,18 @@ def init_db():
         PRIMARY KEY (ticker, fiscal_year)
     );
     ALTER TABLE cash_flows ADD COLUMN IF NOT EXISTS lease_payments DOUBLE PRECISION;
+    ALTER TABLE cash_flows ADD COLUMN IF NOT EXISTS dividends_paid DOUBLE PRECISION;
+
+    -- Parent companies' STANDALONE statements for the sum of the parts (28 Dec
+    -- 2026). Kept apart from the main tables so no universe query, refresh or
+    -- screen ever sees them. One JSON payload per company.
+    CREATE TABLE IF NOT EXISTS standalone_statements (
+        ticker          TEXT PRIMARY KEY,
+        payload         JSONB NOT NULL,
+        latest_fy       INTEGER,
+        pipeline_build  TEXT,
+        updated_at      TIMESTAMP DEFAULT NOW()
+    );
 
     ALTER TABLE companies ADD COLUMN IF NOT EXISTS pipeline_build TEXT;
     ALTER TABLE companies ADD COLUMN IF NOT EXISTS industry_yahoo TEXT;
@@ -211,6 +223,14 @@ ALTER TABLE income_statements ADD COLUMN IF NOT EXISTS net_income_continuing DOU
 ALTER TABLE income_statements ADD COLUMN IF NOT EXISTS filing_basis TEXT;
 ALTER TABLE income_statements ADD COLUMN IF NOT EXISTS source TEXT;
 ALTER TABLE cash_flows ADD COLUMN IF NOT EXISTS lease_payments DOUBLE PRECISION;
+ALTER TABLE cash_flows ADD COLUMN IF NOT EXISTS dividends_paid DOUBLE PRECISION;
+CREATE TABLE IF NOT EXISTS standalone_statements (
+    ticker          TEXT PRIMARY KEY,
+    payload         JSONB NOT NULL,
+    latest_fy       INTEGER,
+    pipeline_build  TEXT,
+    updated_at      TIMESTAMP DEFAULT NOW()
+);
 """
 
 
@@ -526,13 +546,14 @@ def _upsert_statements_inner(ticker: str, income_df: pd.DataFrame,
                 cur.execute("""
                     INSERT INTO cash_flows
                         (ticker, fiscal_year, depreciation, capex, operating_cash_flow,
-                         lease_payments)
-                    VALUES (%s,%s,%s,%s,%s,%s)
+                         lease_payments, dividends_paid)
+                    VALUES (%s,%s,%s,%s,%s,%s,%s)
                     ON CONFLICT (ticker, fiscal_year) DO UPDATE SET
                         depreciation = EXCLUDED.depreciation,
                         capex = EXCLUDED.capex,
                         operating_cash_flow = EXCLUDED.operating_cash_flow,
-                        lease_payments = EXCLUDED.lease_payments;
+                        lease_payments = EXCLUDED.lease_payments,
+                        dividends_paid = EXCLUDED.dividends_paid;
                 """, (
                     ticker, fy,
                     gv(cashflow_df, "Depreciation Amortization", i),
@@ -541,6 +562,9 @@ def _upsert_statements_inner(ticker: str, income_df: pd.DataFrame,
                     # Lease payments for the year (Ind AS 116 cash flow line,
                     # 27 Dec 2026); used to bound the lease-liability estimate
                     gv(cashflow_df, "Lease Payments", i),
+                    # Dividends paid (28 Dec 2026), for the residual income
+                    # payout; exact row so no neighbouring line is taken
+                    gx(cashflow_df, "Dividends Paid", i),
                 ))
         conn.commit()
 
@@ -577,7 +601,14 @@ def get_from_store(ticker: str, market: str = "us"):
 
     if not income_rows:
         return None
+    return _frames_from_rows(company, income_rows, balance_rows, cashflow_rows)
 
+
+def _frames_from_rows(company, income_rows, balance_rows, cashflow_rows):
+    """(info, income_df, balance_df, cashflow_df) from store-shaped rows: one
+    dict per fiscal year keyed by the store's column names, newest first.
+    Shared by the main store and the standalone statements (sum of the
+    parts), so both reach the DCF in exactly the same shape."""
     years = [str(r["fiscal_year"]) for r in income_rows]
 
     def build_df(rows, field_map):
@@ -640,6 +671,7 @@ def get_from_store(ticker: str, market: str = "us"):
         "Capital Expenditure":       "capex",
         "Operating Cash Flow":       "operating_cash_flow",
         "Lease Payments":            "lease_payments",
+        "Dividends Paid":            "dividends_paid",
     }) if cashflow_rows else pd.DataFrame()
 
     # Info dict — price fields filled live by caller
@@ -674,6 +706,87 @@ def get_from_store(ticker: str, market: str = "us"):
     }
 
     return info, income_df, balance_df, cashflow_df
+
+
+# ── Standalone statements for the sum of the parts ─────────────────────────────
+
+_SA_COMPANY_KEYS = ("name", "sector", "industry", "industry_yahoo", "industry_nse_basic",
+                    "shares_outstanding", "beta", "total_debt", "total_cash",
+                    "book_value", "eps", "cik", "data_source")
+
+
+def save_standalone(ticker: str, info: dict, yearly: dict, meta: dict,
+                    data_source: str, pipeline_build: str = None) -> None:
+    """Store a parent's standalone statements. `yearly` is {fiscal year:
+    {store column name: value}} as the India pipeline builds it; `meta` is
+    {fiscal year: {filing_basis, source, data_checks}}."""
+    import json as _json
+
+    def _num(v):
+        try:
+            f = float(v)
+        except (TypeError, ValueError):
+            return None
+        return None if f != f else f
+
+    company = {"name": info.get("longName") or ticker, "sector": info.get("sector"),
+               "industry": info.get("industry"),
+               "industry_yahoo": info.get("_industry_yahoo"),
+               "industry_nse_basic": info.get("_industry_nse_basic"),
+               "shares_outstanding": _num(info.get("sharesOutstanding")),
+               "beta": _num(info.get("beta")), "total_debt": _num(info.get("totalDebt")),
+               "total_cash": _num(info.get("totalCash")),
+               "book_value": _num(info.get("bookValue")), "eps": _num(info.get("trailingEps")),
+               "cik": None, "data_source": data_source}
+    years = {}
+    for fy, rec in yearly.items():
+        row = {k: _num(v) for k, v in rec.items()
+               if not str(k).startswith("_") and _num(v) is not None}
+        row.update({k: (meta.get(fy) or {}).get(k)
+                    for k in ("filing_basis", "source", "data_checks")})
+        years[str(int(fy))] = row
+    payload = {"company": company, "years": years}
+    latest = max(int(y) for y in years) if years else None
+    with _conn() as conn:
+        with conn.cursor() as cur:
+            cur.execute("""
+                INSERT INTO standalone_statements (ticker, payload, latest_fy, pipeline_build, updated_at)
+                VALUES (%s, %s, %s, %s, NOW())
+                ON CONFLICT (ticker) DO UPDATE SET payload = EXCLUDED.payload,
+                    latest_fy = EXCLUDED.latest_fy, pipeline_build = EXCLUDED.pipeline_build,
+                    updated_at = NOW();
+            """, (ticker.upper(), _json.dumps(payload), latest, pipeline_build))
+        conn.commit()
+
+
+def get_standalone(ticker: str, market: str = "india"):
+    """A parent's standalone statements in the store's (info, income_df,
+    balance_df, cashflow_df) shape, plus {'updated_at', 'latest_fy',
+    'pipeline_build'}; None if they were never fetched."""
+    t = ticker.upper()
+    if market.lower() == "india" and not t.endswith(".NS"):
+        t += ".NS"
+    with _conn() as conn:
+        with conn.cursor(cursor_factory=psycopg2.extras.RealDictCursor) as cur:
+            cur.execute("SELECT * FROM standalone_statements WHERE ticker = %s", (t,))
+            rec = cur.fetchone()
+    if not rec:
+        return None
+    payload = rec["payload"]
+    if isinstance(payload, str):
+        import json as _json
+        payload = _json.loads(payload)
+    company = {k: (payload.get("company") or {}).get(k) for k in _SA_COMPANY_KEYS}
+    company["updated_at"] = rec.get("updated_at")
+    rows = [dict(fiscal_year=int(y), **v) for y, v in
+            sorted((payload.get("years") or {}).items(), key=lambda kv: -int(kv[0]))]
+    if not rows:
+        return None
+    info, inc, bal, cf = _frames_from_rows(company, rows, rows, rows)
+    info["_data_source"] = f"standalone ({company.get('data_source')})"
+    return (info, inc, bal, cf, {"updated_at": str(rec.get("updated_at")),
+                                 "latest_fy": rec.get("latest_fy"),
+                                 "pipeline_build": rec.get("pipeline_build")})
 
 
 # ── Live price fetch (the ONE fast-changing thing we don't store) ─────────────
