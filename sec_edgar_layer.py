@@ -20,7 +20,7 @@ Usage:
     info, income_df, balance_df, cashflow_df = get_sec_company_data("AAPL")
 """
 
-SEC_LAYER_BUILD = "2026-12-27a (current marketable securities as current investments, out of working capital; Yahoo detailed industry stored at ingest; per-year tag merge; pretax-based expense fallback; debt double count fixed)"
+SEC_LAYER_BUILD = "2026-12-28a (dividends paid stored; current marketable securities as current investments, out of working capital; Yahoo detailed industry stored at ingest; per-year tag merge; pretax-based expense fallback; debt double count fixed)"
 
 
 import time
@@ -813,6 +813,11 @@ def _build_dataframes(facts: dict):
         "NetCashProvidedByUsedInOperatingActivities",
         # some filers report only the continuing-operations variant
         "NetCashProvidedByUsedInOperatingActivitiesContinuingOperations")
+    # Dividends paid to common shareholders, for the residual income payout
+    # (preferred dividends are not the common holders' payout)
+    dividends_paid = {y: abs(v) for y, v in _get_concept_annual(
+        facts, "PaymentsOfDividendsCommonStock", "PaymentsOfDividends").items()
+        if v is not None}
 
     # ── Determine common years ────────────────────────────────────────────────
     years = _series_to_columns(revenue, current_assets, net_income, limit=6)
@@ -988,6 +993,7 @@ def _build_dataframes(facts: dict):
         "Depreciation Amortization": row(depreciation),
         "Capital Expenditure":       row(capex),
         "Operating Cash Flow":       row(operating_cf),
+        "Dividends Paid":            row(dividends_paid),
     }
     cashflow_df = pd.DataFrame(cashflow_data, index=col_labels).T
 
