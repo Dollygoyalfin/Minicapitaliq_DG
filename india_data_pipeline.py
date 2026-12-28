@@ -19,7 +19,7 @@ Requirements: httpx, pdfplumber (fallback only)
 Env: GROQ_API_KEY (fallback only)
 """
 
-INDIA_PIPELINE_BUILD = "2026-12-27a (lease payments stored from the cash flow statement; rejected years deleted from the store; UTF-8 output; known year-end changes: ACC and Ambuja from FY2024; no Yahoo fill for a year left out as a short period; year-end month confirmed from the filing; earlier filing used when the latest is missing or empty; parts check only when every part is reported; NSE quote 403 stops after first; integrated filing FY2025+, exact XBRL tags, line-by-line balance sheet, one reporting basis, detailed industry)"
+INDIA_PIPELINE_BUILD = "2026-12-28b (standalone statements for the sum of the parts, kept apart from the main store; dividends paid stored from the cash flow statement; lease payments stored from the cash flow statement; rejected years deleted from the store; UTF-8 output; known year-end changes: ACC and Ambuja from FY2024; no Yahoo fill for a year left out as a short period; year-end month confirmed from the filing; earlier filing used when the latest is missing or empty; parts check only when every part is reported; NSE quote 403 stops after first; integrated filing FY2025+, exact XBRL tags, line-by-line balance sheet, one reporting basis, detailed industry)"
 
 import os
 import io
@@ -833,6 +833,12 @@ def extract_financials_from_xbrl(xml_bytes: bytes, period_end: date) -> dict:
            _exact(f, "PaymentsOfFinanceLeaseLiabilitiesClassifiedAsFinancingActivities")]
     lease_pay = (sum(abs(v) for v in _lp if v is not None)
                  if any(v is not None for v in _lp) else None)
+    # Dividends paid (financing activities), for the residual income payout.
+    # The tag for the parent's own shareholders first: the general tag can
+    # also hold dividends paid by subsidiaries to their minority holders.
+    _dv = _exact(f, "DividendsPaidToEquityHoldersOfParentClassifiedAsFinancingActivities",
+                 "DividendsPaidClassifiedAsFinancingActivities", "DividendsPaid")
+    div_paid = abs(_dv) if _dv is not None else None
 
     return {
         # P&L
@@ -884,6 +890,7 @@ def extract_financials_from_xbrl(xml_bytes: bytes, period_end: date) -> dict:
         "operating_cash_flow":   ocf,
         "capex":                 abs(capex) if capex is not None else None,
         "lease_payments":        lease_pay,
+        "dividends_paid":        div_paid,
         # Diagnostics
         "_facts_found": len(f),
     }
@@ -1129,7 +1136,14 @@ KNOWN_YEAR_END_CHANGES = {
 }
 
 
-def ingest_india_own(ticker: str) -> bool:
+def ingest_india_own(ticker: str, basis_override: str = None, save=None) -> bool:
+    """Ingest one company from NSE filings into the store.
+
+    basis_override="standalone" with save=<function> is the sum-of-the-parts
+    path (28 Dec 2026): every year on the parent's standalone filing, no
+    Yahoo or PDF figures (those are consolidated), and the result handed to
+    save(store_ticker, info, yearly, meta, source) instead of the main
+    tables, so the consolidated record the rest of the app uses is untouched."""
     from data_store import upsert_company, upsert_statements, delete_statement_years
     import pandas as pd
 
@@ -1146,6 +1160,8 @@ def ingest_india_own(ticker: str) -> bool:
             print(f"  year end changed: FY{first_fy} onward only; left out FY{_dropped}")
     years = sorted(all_filings.keys(), reverse=True)[:6]
     basis, basis_note = choose_basis(all_filings, years)
+    if basis_override:
+        basis, basis_note = basis_override, f"{basis_override} requested (sum of the parts)"
     if not years:
         print(f"  ⚠ {symbol}: no NSE annual filings (new listing?), trying yfinance only")
     else:
@@ -1195,7 +1211,7 @@ def ingest_india_own(ticker: str) -> bool:
     #    would mix bases), unless NSE has nothing at all. ──────────────────
     needs_years = len(yearly) < 5
     needs_bs = any(not y.get("current_assets") for y in yearly.values())
-    yf_allowed = (basis == "consolidated") or not yearly
+    yf_allowed = ((basis == "consolidated") or not yearly) and not basis_override
     if yf_allowed and (needs_years or needs_bs):
         try:
             yfy = _yfinance_years(store_ticker)
@@ -1241,7 +1257,10 @@ def ingest_india_own(ticker: str) -> bool:
     latest = got_years[0]
 
     # If the latest year lacks balance-sheet facts, try the PDF+Groq fallback
-    if not yearly[latest].get("current_assets"):
+    if not yearly[latest].get("current_assets") and basis_override:
+        print(f"  {symbol}: latest {basis} filing lacks a balance sheet; PDF fallback "
+              f"not used (it reads the consolidated results)")
+    elif not yearly[latest].get("current_assets"):
         print(f"  {symbol}: latest filing lacks a balance sheet, trying PDF fallback...")
         bs = _pdf_groq_balance_sheet(symbol)
         if bs:
@@ -1318,6 +1337,7 @@ def ingest_india_own(ticker: str) -> bool:
         "Capital Expenditure":       row("capex"),
         "Operating Cash Flow":       row("operating_cash_flow"),
         "Lease Payments":            row("lease_payments"),
+        "Dividends Paid":            row("dividends_paid"),
     }, index=cols).T
 
     # ── 4) Company info ─────────────────────────────────────────────────────
@@ -1403,6 +1423,11 @@ def ingest_india_own(ticker: str) -> bool:
         src = "nse_xbrl+yfinance"
     else:
         src = "yfinance (no NSE XBRL yet)"
+    if save is not None:
+        save(store_ticker, info, {y: yearly[y] for y in got_years}, meta, src)
+        print(f"  ✅ {symbol}: saved {len(got_years)} yrs ({basis}; {xbrl_years} from NSE XBRL) "
+              f"to the standalone table")
+        return True
     upsert_company(info, store_ticker, "india", src)
     upsert_statements(store_ticker, income_df, balance_df, cashflow_df, meta=meta)
     # Years this run deliberately rejected (short changeover years, years
