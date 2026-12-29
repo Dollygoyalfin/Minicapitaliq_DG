@@ -7446,7 +7446,10 @@ def get_technicals(
         return {"error": f"Technicals failed: {e}"}
         
 # ── RESIDUAL INCOME MODEL AND JUSTIFIED PRICE TO BOOK ────────────────────────
-RIM_BUILD = ("2026-12-28a (justified price to book and market-implied ROE alongside; "
+RIM_BUILD = ("2026-12-29a (banks valued on adjusted book value, book less net NPAs, "
+             "as Indian brokers do: residual income and justified P/B start from it, "
+             "market P/ABV shown next to P/B; plain book, labelled, when no NPA is filed; "
+             "justified price to book and market-implied ROE alongside; "
              "beta by the shared rule; ROE paired by fiscal year; payout from stored "
              "dividends, 25% shown as assumed when none are stored)")
 #
@@ -7517,6 +7520,13 @@ def _by_year(df, exact, *kw):
         if v == v:
             out[y] = v
     return out, idx
+
+
+def _is_bank_like(info):
+    """True for a bank by its industry label (Yahoo 'Banks - Regional' /
+    'Banks - Diversified'); used only to explain a missing adjusted book."""
+    ind = str(info.get("industryYahoo") or info.get("industry") or "").lower()
+    return "bank" in ind and "investment bank" not in ind
 
 
 def _justified_pb(roe, ke, g, bvps, price):
@@ -7608,6 +7618,32 @@ def get_residual_income(
         if not bv0 or bv0 <= 0:
             return {"error": "Book value is zero or negative. A residual income model "
                              "cannot value a company with no equity base."}
+
+        # ── Adjusted book value (decided with Yllod, 29 Dec 2026) ────────────
+        # Indian brokers value banks on book value less net NPAs: the bad
+        # loans still carried after provisions are treated as a full loss.
+        # The value starts from it; ROE history stays on reported book.
+        # Only banks file NPAs; NBFCs and insurers stay on reported book.
+        reported_bv0 = bv0
+        npa_by_year, _npa_row = _by_year(balance_df, ("Net NPA",))
+        net_npa = npa_by_year.get(y_bv)
+        _npa_basis = (info.get("_npa_basis") or {}).get(str(y_bv))
+        if net_npa is not None and 0 <= net_npa < bv0:
+            bv0 = reported_bv0 - net_npa
+            _amt = ((lambda v: f"Rs {v/1e7:,.0f} cr") if market.lower() == "india"
+                    else (lambda v: f"${v/1e9:,.2f}B"))
+            book_basis = (f"adjusted book value: book {_amt(reported_bv0)} less net NPAs "
+                          f"{_amt(net_npa)} ({net_npa/reported_bv0*100:.1f}% of book, FY{y_bv}"
+                          + (f", {_npa_basis}" if _npa_basis else "") + ")")
+        elif net_npa is not None:
+            return {"error": f"Net NPAs FY{y_bv} ({net_npa:,.0f}) are negative or at least "
+                             f"the whole book value ({reported_bv0:,.0f}): a data error, "
+                             f"no value is given."}
+        elif market.lower() == "india" and _is_bank_like(info):
+            book_basis = (f"reported book value FY{y_bv}: no NPA figures are filed for "
+                          f"this year, so adjusted book value cannot be built")
+        else:
+            book_basis = f"reported book value FY{y_bv}"
 
         # ── ROE history ──────────────────────────────────────────────────────
         # Profit of year y over equity at the end of year y-1 (opening equity:
@@ -7724,6 +7760,9 @@ def get_residual_income(
         if g_capped:
             g = risk_free_rate
         jpb = _justified_pb(roe_start, coe, g, bvps, price)
+        jpb["book_basis"] = "adjusted book value" if bv0 != reported_bv0 else "reported book value"
+        jpb["market_pb_reported"] = (round(price / (reported_bv0 / shares), 3)
+                                     if price and reported_bv0 > 0 else None)
         jpb["growth_source"] = (("given" if stable_growth is not None else
                                  "rates table stable growth")
                                 + (", capped at the risk-free rate" if g_capped else ""))
@@ -7754,7 +7793,8 @@ def get_residual_income(
                    f"between the two is what that fade is worth."
                    if jpb.get("status") == "ok" else
                    f"Justified price to book is {jpb.get('status')}.")
-        mkt_line = (f"At today's price the market pays {jpb['market_pb']:.2f}x book, which "
+        _bk = "adjusted book" if bv0 != reported_bv0 else "book"
+        mkt_line = (f"At today's price the market pays {jpb['market_pb']:.2f}x {_bk}, which "
                     f"implies a lasting ROE of {jpb['market_implied_roe']*100:.1f}% "
                     f"(g + P/B x (Ke - g)), against {roe_start*100:.1f}% measured."
                     if jpb.get("market_implied_roe") is not None else None)
@@ -7769,6 +7809,10 @@ def get_residual_income(
 
             "book_value_per_share":       round(bvps, 2),
             "book_value_year":            y_bv,
+            "book_basis":                 book_basis,
+            "reported_book_value_per_share": round(reported_bv0 / shares, 2),
+            "net_npa":                    (round(net_npa, 2) if net_npa is not None else None),
+            "net_npa_basis":              _npa_basis,
             "intrinsic_value_per_share":  round(value_ps, 2),
             "value_with_margin_of_safety": round(value_mos, 2),
             "upside_downside_pct":        round(upside, 2) if upside is not None else None,
@@ -7802,6 +7846,8 @@ def get_residual_income(
 
             "bridge": {
                 "opening_book_value":     round(bv0, 2),
+                "reported_book_value":    round(reported_bv0, 2),
+                "less_net_npa":           (round(reported_bv0 - bv0, 2) if bv0 != reported_bv0 else 0.0),
                 "pv_residual_income":     round(pv_total, 2),
                 "pv_terminal":            round(pv_terminal, 2),
                 "equity_value":           round(equity_value, 2),
@@ -7825,22 +7871,32 @@ def get_residual_income(
                 mkt_line,
             ] if x],
 
-            "caveats": [
+            "caveats": [x for x in [
                 "This model is only as good as the book value, and for a lender "
                 "that is where the risk hides. Book value depends on loan-loss "
                 "provisioning: a lender under-provisioning against bad loans has "
                 "an overstated book value, and this model inherits that in full.",
-                "Asset quality (non-performing assets, restructured loans, sector "
-                "concentration) is not modelled here. It is the single most "
-                "important thing to check separately.",
+                ("Net NPAs are deducted from book value (adjusted book value), so "
+                 "the bad loans already recognised are treated as a full loss. "
+                 "Restructured loans, stressed accounts not yet classified as NPA "
+                 "and sector concentration are not; check them separately."
+                 if bv0 != reported_bv0 else
+                 "Asset quality (non-performing assets, restructured loans, sector "
+                 "concentration) is not modelled here. It is the single most "
+                 "important thing to check separately."),
                 "Regulatory capital requirements can force a rights issue or "
                 "dilution that this model does not anticipate.",
                 "For an insurer, embedded value is the more standard measure; "
                 "residual income is a reasonable cross-check, not a replacement.",
-                "Justified price to book uses reported book value. Analysts often "
-                "use adjusted book value (net of net non-performing assets), which "
-                "is not in the store.",
-            ],
+                (None if bv0 != reported_bv0 else
+                 "Justified price to book uses reported book value: no NPA figures "
+                 "are filed for this company (NBFC and insurer filings carry none), "
+                 "so adjusted book value cannot be built."
+                 if market.lower() == "india" else
+                 "Justified price to book uses reported book value. US analysts often "
+                 "use tangible book value (less goodwill and intangibles), which is "
+                 "not in the store."),
+            ] if x],
         }
 
     except Exception as e:
