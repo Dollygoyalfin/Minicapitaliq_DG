@@ -19,7 +19,7 @@ Requirements: httpx, pdfplumber (fallback only)
 Env: GROQ_API_KEY (fallback only)
 """
 
-INDIA_PIPELINE_BUILD = "2026-12-28f (SIEMENS from FY2026 and ASTERDM from FY2024, first years of today's business; owners' profit checked against EPS x shares, swapped tags corrected; whole-filing scale errors rescaled when EPS proves them; Yahoo share count when the filings have none; basis rule: consolidated when it covers the latest year and 3+ years; years on the other basis deleted; negative owners' equity not flagged as a data error; old unsourced years deleted after a successful run; bank and insurer book value, profit and revenue tags; no PDF fallback for banks, NBFCs and insurers; parent profit of 0 replaced by total less minority; insurers' 0 dividends stored as not reported; standalone statements for the sum of the parts, kept apart from the main store; dividends paid stored from the cash flow statement; lease payments stored from the cash flow statement; rejected years deleted from the store; UTF-8 output; known year-end changes: ACC and Ambuja from FY2024; no Yahoo fill for a year left out as a short period; year-end month confirmed from the filing; earlier filing used when the latest is missing or empty; parts check only when every part is reported; NSE quote 403 stops after first; integrated filing FY2025+, exact XBRL tags, line-by-line balance sheet, one reporting basis, detailed industry)"
+INDIA_PIPELINE_BUILD = "2026-12-29a (net revenue for banks and lender NBFCs, interest paid out of revenue and expenses; bank NPAs stored, standalone filing when the consolidated one reports none; bank profit before tax and interest expended stored; no Yahoo years for lenders; SIEMENS from FY2026 and ASTERDM from FY2024, first years of today's business; owners' profit checked against EPS x shares, swapped tags corrected; whole-filing scale errors rescaled when EPS proves them; Yahoo share count when the filings have none; basis rule: consolidated when it covers the latest year and 3+ years; years on the other basis deleted; negative owners' equity not flagged as a data error; old unsourced years deleted after a successful run; bank and insurer book value, profit and revenue tags; no PDF fallback for banks, NBFCs and insurers; parent profit of 0 replaced by total less minority; insurers' 0 dividends stored as not reported; standalone statements for the sum of the parts, kept apart from the main store; dividends paid stored from the cash flow statement; lease payments stored from the cash flow statement; rejected years deleted from the store; UTF-8 output; known year-end changes: ACC and Ambuja from FY2024; no Yahoo fill for a year left out as a short period; year-end month confirmed from the filing; earlier filing used when the latest is missing or empty; parts check only when every part is reported; NSE quote 403 stops after first; integrated filing FY2025+, exact XBRL tags, line-by-line balance sheet, one reporting basis, detailed industry)"
 
 import os
 import io
@@ -798,7 +798,11 @@ def extract_financials_from_xbrl(xml_bytes: bytes, period_end: date) -> dict:
             revenue = _sum_parts(_exact(f, "PremiumEarned"), _exact(f, "IncomeFromInvestmentsNet"))
         expenses = _exact(f, "Expenses", "TotalExpenses")
 
-    pbt       = _exact(f, "ProfitBeforeTax", "ProfitLossBeforeTax", "ProfitOrLossBeforeTax")
+    # Banks file profit before tax as "...FromOrdinaryActivitiesBeforeTax"
+    # (HDFC Bank FY2026: 98,947.96 cr = PAT 76,025.97 + tax 22,921.99);
+    # before 29 Dec 2026 no bank's profit before tax was stored.
+    pbt       = _exact(f, "ProfitBeforeTax", "ProfitLossBeforeTax", "ProfitOrLossBeforeTax",
+                       "ProfitLossFromOrdinaryActivitiesBeforeTax")
     tax       = _exact(f, "TaxExpense", "TotalTaxExpenses")
     pat_total = _exact(f, "ProfitLossForPeriod", "ProfitLossForThePeriod",
                        "NetProfitLossForThePeriod",
@@ -823,6 +827,19 @@ def extract_financials_from_xbrl(xml_bytes: bytes, period_end: date) -> dict:
     depr      = _exact(f, "DepreciationDepletionAndAmortisationExpense",
                        "DepreciationAndAmortisationExpense")
     fincost   = _exact(f, "FinanceCosts")
+    # A bank's interest paid is "interest expended" (banks file no finance
+    # costs line). Stored as its interest expense from 29 Dec 2026 and taken
+    # out of revenue and expenses at ingest (net revenue, decided with Yllod).
+    bank_filing = "interestexpended" in f
+    if fincost is None and bank_filing:
+        fincost = _exact(f, "InterestExpended")
+    # Non-performing assets (banks only; NBFC filings carry no such line).
+    # Both 0 means not reported: HDFC Bank, SBI and IDFC First file 0 on
+    # every NPA line of the consolidated filing (probe 29 Dec 2026).
+    gross_npa = _exact(f, "GrossNonPerformingAssets")
+    net_npa   = _exact(f, "NonPerformingAssets")
+    if not gross_npa and not net_npa:
+        gross_npa = net_npa = None
     if tax is None and pbt is not None and pat_cont is not None:
         tax = pbt - pat_cont
 
@@ -953,6 +970,10 @@ def extract_financials_from_xbrl(xml_bytes: bytes, period_end: date) -> dict:
         "capex":                 abs(capex) if capex is not None else None,
         "lease_payments":        lease_pay,
         "dividends_paid":        div_paid,
+        # Banks: non-performing assets (for adjusted book value)
+        "gross_npa":             gross_npa,
+        "net_npa":               net_npa,
+        "_bank_filing":          bank_filing,
         # Diagnostics
         "_format":               ("bank" if is_bank else "insurer" if is_insurer
                                   else "nbfc" if is_nbfc else "corporate"),
@@ -1376,6 +1397,37 @@ FIRST_YEAR_REASON = {
 }
 
 
+# Share of total income that finance costs must reach for an NBFC-format
+# filer to count as a lender: the same 20% the DCF's lender test uses.
+LENDER_FINANCE_COST_SHARE = 0.20
+
+
+def _lender_net_mode(yearly: dict):
+    """("bank" | "lender" | None, note) for a company's NSE years, judged on
+    the latest filing and applied to every year, so one company stays on one
+    revenue definition. Banks (filings with interest expended) always;
+    NBFC-format filers when finance costs are at least 20% of total income
+    (Bajaj Finance 35%, PFC 60%, IRFC 73%), not AMCs, brokers or holding
+    companies that use the same format (HDFC AMC 0.3%, Angel One 8%, Bajaj
+    Holdings 0.1%, Bajaj Finserv 19%)."""
+    nse = [y for y in yearly if yearly[y].get("_facts_found")]
+    if not nse:
+        return None, None
+    L = yearly[max(nse)]
+    if L.get("_bank_filing"):
+        return "bank", "net of interest expended (bank), every year"
+    if "NBFC" in str(L.get("_file", "")).upper():
+        fc, inc = L.get("interest_expense"), L.get("revenue")
+        share = (fc / inc) if (fc is not None and inc) else None
+        if share is not None and share >= LENDER_FINANCE_COST_SHARE:
+            return "lender", (f"net of finance costs (lender: {share*100:.0f}% of total income "
+                              f"in FY{max(nse)}), every year")
+        return None, (f"NBFC-format filer, finance costs "
+                      + (f"{share*100:.1f}%" if share is not None else "not found")
+                      + " of total income: not a lender, revenue kept as filed")
+    return None, None
+
+
 def ingest_india_own(ticker: str, basis_override: str = None, save=None) -> bool:
     """Ingest one company from NSE filings into the store.
 
@@ -1436,6 +1488,9 @@ def ingest_india_own(ticker: str, basis_override: str = None, save=None) -> bool
                 if data.get("revenue"):
                     data["_source"] = cand["source"]
                     data["_basis"] = basis
+                    data["_file"] = str(cand["xbrl"])
+                    if data.get("net_npa") is not None:
+                        data["npa_basis"] = f"{basis} filing"
                     yearly[fy] = data
                     if data.get("_format", "corporate") != "corporate":
                         # Banks, NBFCs and insurers do not split current and
@@ -1468,6 +1523,61 @@ def ingest_india_own(ticker: str, basis_override: str = None, save=None) -> bool
         if fy not in yearly:
             short_years.add(fy)       # rejected: deleted from the store below
 
+    # Banks whose consolidated filing reports no NPAs: the same year's
+    # standalone filing (bank-level NPAs, as brokers use them; decided with
+    # Yllod, 29 Dec 2026).
+    if basis == "consolidated" and not basis_override:
+        from_sa = []
+        for fy in sorted(yearly, reverse=True):
+            d = yearly[fy]
+            if not d.get("_bank_filing") or d.get("net_npa") is not None:
+                continue
+            sa = (all_filings.get(fy) or {}).get("standalone")
+            if not sa:
+                continue
+            try:
+                sresp = _nse_get(sa["xbrl"])
+                sd = extract_financials_from_xbrl(sresp.content, _parse_date(sa["to_date"]))
+                if sd.get("net_npa") is not None:
+                    d["net_npa"], d["gross_npa"] = sd["net_npa"], sd.get("gross_npa")
+                    d["npa_basis"] = "standalone filing"
+                    from_sa.append(fy)
+            except Exception as e:
+                print(f"  FY{fy}: standalone filing for NPAs failed ({str(e)[:80]})")
+            finally:
+                if _nse_cache_read(sa["xbrl"], immutable=True) is None:
+                    time.sleep(1.0)
+        if from_sa:
+            print(f"  NPAs: consolidated filing reports none; standalone filing used for FY{from_sa}")
+
+    # Net revenue for lenders (decided with Yllod, 28-29 Dec 2026): interest
+    # paid comes out of revenue and expenses, so revenue is net interest
+    # income + other income, as Indian brokers and the banks themselves
+    # report it, and profit is unchanged.
+    net_mode, net_note = _lender_net_mode(yearly)
+    if net_note:
+        print(f"  revenue: {net_note}")
+    if net_mode:
+        no_interest = []
+        for fy in sorted(yearly, reverse=True):
+            d = yearly[fy]
+            paid = d.get("interest_expense")
+            if paid is None:
+                no_interest.append(fy)
+                continue
+            d["revenue"] = d["revenue"] - paid
+            if d.get("total_expenses") is not None:
+                d["total_expenses"] = d["total_expenses"] - paid
+            d["_source"] = d.get("_source", "") + "; revenue net of interest paid"
+        for fy in no_interest:
+            # Without the interest paid the year cannot be put on the same
+            # definition: left out (and deleted from the store below).
+            del yearly[fy]
+            short_years.add(fy)
+        if no_interest:
+            print(f"  ⚠ FY{no_interest}: no interest paid in the filing, so the year cannot be "
+                  f"put on net revenue; left out")
+
     # ── 2) yfinance: only for years no NSE filing covers, or to fill a
     #    balance sheet an NSE year lacks. yfinance reports consolidated
     #    figures, so it is not used for standalone-basis companies (that
@@ -1487,6 +1597,11 @@ def ingest_india_own(ticker: str, basis_override: str = None, save=None) -> bool
                     # for it would not be a comparable 12-month year.
                     refused.append(fy)
                     continue
+                if fy not in yearly and net_mode:
+                    # Yahoo's revenue definition for a lender cannot be matched
+                    # to net revenue, so it would mix definitions.
+                    refused.append(fy)
+                    continue
                 if fy not in yearly:
                     if len(yearly) < 6 and d.get("revenue"):
                         d["_source"] = "yfinance"
@@ -1503,7 +1618,8 @@ def ingest_india_own(ticker: str, basis_override: str = None, save=None) -> bool
                 print(f"  yfinance: added FY{sorted(added, reverse=True)}")
             if refused:
                 print(f"  yfinance: not used for FY{sorted(refused, reverse=True)} "
-                      f"(short or pre-change year)")
+                      + ("(lender: Yahoo's revenue is not on the net definition)" if net_mode
+                         else "(short or pre-change year)"))
             if filled:
                 print(f"  yfinance: balance sheet filled for FY{sorted(filled, reverse=True)}")
         except Exception as e:
@@ -1543,7 +1659,8 @@ def ingest_india_own(ticker: str, basis_override: str = None, save=None) -> bool
         chk = balance_sheet_checks(yearly[y])
         meta[y] = {"filing_basis": yearly[y].get("_basis"),
                    "source": yearly[y].get("_source"),
-                   "data_checks": chk}
+                   "data_checks": chk,
+                   "npa_basis": yearly[y].get("npa_basis")}
         if "DIFFER" in chk or "data error" in chk:
             print(f"  ⚠ FY{y} checks: {chk}")
 
@@ -1595,6 +1712,8 @@ def ingest_india_own(ticker: str, basis_override: str = None, save=None) -> bool
         "Deferred Tax Assets":               row("deferred_tax_assets"),
         "Deferred Tax Liabilities":          row("deferred_tax_liabilities"),
         "Non Current Trade Payables":        row("trade_payables_noncurrent"),
+        "Gross NPA":                         row("gross_npa"),
+        "Net NPA":                           row("net_npa"),
     }, index=cols).T
 
     cashflow_df = pd.DataFrame({
