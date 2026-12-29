@@ -20,7 +20,7 @@ Usage:
     info, income_df, balance_df, cashflow_df = get_sec_company_data("AAPL")
 """
 
-SEC_LAYER_BUILD = "2026-12-28d (revenue tag chosen by coverage of the recent years, gap-fill nearest year first; no SEC revenue for the latest year raises so the fallback source is used; years ending in the first week of January belong to the year before; SYY read from its predecessor CIK until the new parent files a 10-K; bank revenue needs both interest and non-interest income; dividends paid stored; current marketable securities as current investments, out of working capital; Yahoo detailed industry stored at ingest; per-year tag merge; pretax-based expense fallback; debt double count fixed)"
+SEC_LAYER_BUILD = "2026-12-28g (a bank's Revenues line judged as a whole against the net series, so real growth is kept: Robinhood, Schwab 2020, VICI; bank revenue on one definition, net interest income + non-interest income: the reported net revenue line first, then the net components, a Revenues line only when it is not the gross sum; gap-fill nearest year first; industry revenue preferred when the standard series misses recent years; no SEC revenue for the latest year raises so the fallback source is used; years ending in the first week of January belong to the year before; SYY read from its predecessor CIK until the new parent files a 10-K; bank revenue needs both interest and non-interest income; dividends paid stored; current marketable securities as current investments, out of working capital; Yahoo detailed industry stored at ingest; per-year tag merge; pretax-based expense fallback; debt double count fixed)"
 
 
 import time
@@ -496,6 +496,10 @@ def _compose_revenue(facts: dict, profile: str):
                 return alt, alt_basis
         return std, std_basis
 
+    if profile == "bank":
+        _b, _bb = _bank_revenue(facts)
+        if _b:
+            return _b, _bb
     ind, ind_basis = _revenue_by_rules(
         facts, REVENUE_RULES.get(profile, REVENUE_RULES["standard"]))
 
@@ -503,29 +507,28 @@ def _compose_revenue(facts: dict, profile: str):
                               "DepreciationAndAmortization") or {}
     iex = _get_concept_annual(facts, "InterestExpense") or {}
 
-    recent = _recent_years(facts)
-
     def violation_rate(series):
-        """Share of the filer's recent years where the series is missing or
-        impossible (below depreciation or interest). Missing recent years
-        count since 28 Dec 2026: on a tie the standard series won even when
-        it stopped in 2018 (Xcel, DTE)."""
         if not series:
             return 1.0
-        yrs = sorted(recent) if recent else sorted(series)
         bad = 0
-        for y in yrs:
-            v = series.get(y)
+        for y, v in series.items():
             if v is None or v <= 0:
                 bad += 1
                 continue
             d, x = dep.get(y), iex.get(y)
             if (d and v < d) or (x and v < x):
                 bad += 1
-        return bad / len(yrs)
+        return bad / len(series)
 
     vs, vi = violation_rate(std), violation_rate(ind)
-    if vi < vs:                    # industry series is structurally sounder
+    recent = _recent_years(facts)
+    latest = max(recent) if recent else None
+    if latest is not None and latest not in std and latest in ind:
+        # The standard series stops before the filer's latest year and the
+        # industry one does not (Xcel, DTE: Revenues ends 2017-18, regulated
+        # and unregulated operating revenue runs to 2025). 28 Dec 2026.
+        out, out_basis = ind, ind_basis
+    elif vi < vs:                  # industry series is structurally sounder
         out, out_basis = ind, ind_basis
     elif std:
         out, out_basis = std, std_basis
@@ -543,7 +546,7 @@ def _compose_revenue(facts: dict, profile: str):
             ref = out.get(nearest)
             if ref and 0.33 <= v / ref <= 3.0:
                 out[y] = v
-                out_basis[y] = "fill_sum:gross interest income+NoninterestIncome"
+                out_basis[y] = "fill_sum:net interest income+NoninterestIncome"
         keys = sorted(out, reverse=True)
         out, out_basis = {y: out[y] for y in keys}, {y: out_basis[y] for y in keys}
     return out, out_basis
@@ -653,23 +656,87 @@ def _compose_instant(facts: dict, tags: list):
     return out
 
 
-def _bank_revenue_parts(facts: dict) -> dict:
-    """Bank revenue from its components, {year: value}, only for years with
-    BOTH (28 Dec 2026). Synchrony files no gross interest income line, so its
-    revenue was non-interest income alone ($0.5B against $18.5B net interest
-    income), depreciation looked like 99% of revenue and growth swung +426%.
-    Gross interest income comes from its own tag, or as net interest income
-    plus interest expense. Gross, not net, so the lender test (interest as a
-    share of revenue) reads the same as for banks that file the gross line."""
+def _bank_net_interest_income(facts: dict) -> dict:
+    """Net interest income, {year: value}: its own tag, or gross interest
+    income less interest expense."""
+    nii, _ = _compose_annual(facts, ["InterestIncomeExpenseNet"])
     gross, _ = _compose_annual(facts, ["InterestAndDividendIncomeOperating",
                                        "InterestIncomeOperating"])
-    net, _ = _compose_annual(facts, ["InterestIncomeExpenseNet"])
     iexp, _ = _compose_annual(facts, ["InterestExpense", "InterestExpenseOperating"])
-    for y, v in net.items():
+    for y, g in gross.items():
+        if y not in nii and iexp.get(y) is not None:
+            nii[y] = g - iexp[y]
+    return nii
+
+
+def _bank_gross_parts(facts: dict) -> dict:
+    """Gross interest income + non-interest income, {year: value}. Used only
+    to recognise a Revenues line that is the gross sum (rejected for banks)."""
+    gross, _ = _compose_annual(facts, ["InterestAndDividendIncomeOperating",
+                                       "InterestIncomeOperating"])
+    nii, _ = _compose_annual(facts, ["InterestIncomeExpenseNet"])
+    iexp, _ = _compose_annual(facts, ["InterestExpense", "InterestExpenseOperating"])
+    for y, v in nii.items():
         if y not in gross and iexp.get(y) is not None:
             gross[y] = v + iexp[y]
     nonint, _ = _compose_annual(facts, ["NoninterestIncome"])
-    return {y: gross[y] + nonint[y] for y in sorted(set(gross) & set(nonint), reverse=True)}
+    return {y: gross[y] + nonint[y] for y in set(gross) & set(nonint)}
+
+
+def _bank_revenue_parts(facts: dict) -> dict:
+    """Bank revenue from its components on the NET definition, {year: value},
+    only for years with BOTH net interest income and non-interest income.
+
+    Decided with Yllod, 28 Dec 2026: every bank on one definition, net
+    interest income + non-interest income (the "total revenue" banks report
+    and brokers use). Before (28b-28e) the components were summed GROSS while
+    banks that file a total line were stored NET, so US banks sat on three
+    definitions: Wells Fargo net, Synchrony gross, and M&T net to FY2023 then
+    gross (a false +39% in FY2024). Net revenue is never larger than gross,
+    so the lender test (interest expense as a share of revenue) can only read
+    higher, never lower."""
+    nii = _bank_net_interest_income(facts)
+    nonint, _ = _compose_annual(facts, ["NoninterestIncome"])
+    return {y: nii[y] + nonint[y] for y in sorted(set(nii) & set(nonint), reverse=True)}
+
+
+def _bank_revenue(facts: dict):
+    """One net revenue series for a bank, ({year: value}, {year: basis}).
+    Per year: the bank's reported net revenue line (RevenuesNetOfInterestExpense),
+    else net interest income + non-interest income, else a Revenues line,
+    used only when, on the years it shares with the net series, it is the
+    same figure (median within 5%), and never for a year where it equals the
+    gross sum (within 3%)."""
+    rep, _ = _compose_annual(facts, ["RevenuesNetOfInterestExpense"])
+    parts = _bank_revenue_parts(facts)
+    out, basis = {}, {}
+    for y in set(rep) | set(parts):
+        if rep.get(y) is not None and rep[y] > 0:
+            out[y], basis[y] = rep[y], "total:RevenuesNetOfInterestExpense"
+        elif parts.get(y) is not None and parts[y] > 0:
+            out[y], basis[y] = parts[y], "sum:net interest income+NoninterestIncome"
+    revs, _ = _compose_annual(facts, ["Revenues"])
+    gp = _bank_gross_parts(facts)
+    # Classify the Revenues line as a whole on the years it shares with the
+    # net series: used only when it is the same figure (median within 5%).
+    # A ratio test against the NEAREST year (28f) rejected real growth:
+    # Robinhood, Schwab 2020 (TD Ameritrade) and VICI lost years in the 28f
+    # comparison. With no shared year it is used, except a year equal to
+    # the gross sum.
+    shared = [y for y in revs if y in out and revs[y] and out[y]]
+    use_revs = True
+    if out and shared:
+        ratios = sorted(revs[y] / out[y] for y in shared)
+        use_revs = abs(ratios[len(ratios) // 2] - 1) <= 0.05
+    for y, v in sorted(revs.items(), reverse=True):
+        if not use_revs or y in out or v is None or v <= 0:
+            continue
+        g = gp.get(y)
+        if g and abs(v / g - 1) <= 0.03:
+            continue                       # the gross sum, not net revenue
+        out[y], basis[y] = v, "total:Revenues"
+    keys = sorted(out, reverse=True)
+    return {y: out[y] for y in keys}, {y: basis[y] for y in keys}
 
 
 def _recent_years(facts: dict, n: int = 6) -> set:
@@ -703,22 +770,17 @@ def _revenue_by_rules(facts: dict, rules: dict):
 
     best_tag, best_data, best_cov = None, {}, 0
     if _cands:
-        # Coverage of the RECENT years first (28 Dec 2026): counting all
-        # history let a tag that stopped years ago win. L3Harris: SalesRevenueNet
-        # (10 years, ends 2017) beat contract revenue (8 years, to 2024), so
-        # the newest years could only be gap-filled, against a 2017 anchor a
-        # third of today's size, and were refused. Xcel and DTE: Revenues
-        # (ends 2017-18) beat RegulatedAndUnregulatedOperatingRevenue (to 2025).
-        _recent = _recent_years(facts)
-        def _cov(d):
-            return (len(set(d) & _recent) if _recent else 0, len(d))
-        _top = max(_cov(d) for _, d in _cands)
-        _finalists = [(t, d) for t, d in _cands
-                      if _cov(d)[0] >= _top[0] - 1 and (_recent or _cov(d)[1] >= _top[1] - 1)]
+        # Most years of history, then the larger median (unchanged). On
+        # 28 Dec 2026 a recent-years rule was tried here and reverted: on all
+        # 517 US companies it swapped total revenue for contract revenue only
+        # (Walmart without membership income, Centene, Molson Coors gross of
+        # excise, Snap-on without financial services). L3Harris is fixed by
+        # the nearest-year gap-fill below instead.
+        _top_cov = max(len(d) for _, d in _cands)
+        _finalists = [(t, d) for t, d in _cands if len(d) >= _top_cov - 1]
         best_tag, best_data = max(
             _finalists,
-            key=lambda td: (_cov(td[1])[0] >= _top[0],
-                            _stats.median([v for v in td[1].values() if v is not None] or [0])))
+            key=lambda td: _stats.median([v for v in td[1].values() if v is not None] or [0]))
         best_cov = len(best_data)
 
     if best_cov:
@@ -736,19 +798,16 @@ def _revenue_by_rules(facts: dict, rules: dict):
             if tag == best_tag:
                 continue
             for y, v in (_get_concept_annual(facts, tag) or {}).items():
-                if v is not None and v > 0 and y not in _pool:
-                    _pool[y] = (v, tag)
-        while True:
-            _todo = [y for y in _pool if y not in result]
-            if not _todo:
-                break
-            y = min(_todo, key=lambda yy: min(abs(yy - k) for k in result))
-            v, tag = _pool.pop(y)
-            nearest = min(result.keys(), key=lambda yy: abs(yy - y))
-            ref = result[nearest]
-            if ref and 0.33 <= v / ref <= 3.0:
-                result[y] = v
-                basis[y]  = f"fill:{tag}"
+                if v is not None and v > 0 and y not in result:
+                    _pool.setdefault(y, []).append((v, tag))   # tags in rule order
+        while _pool and result:
+            y = min(_pool, key=lambda yy: min(abs(yy - k) for k in result))
+            ref = result[min(result.keys(), key=lambda yy: abs(yy - y))]
+            for v, tag in _pool.pop(y):
+                if ref and 0.33 <= v / ref <= 3.0:
+                    result[y] = v
+                    basis[y]  = f"fill:{tag}"
+                    break
 
         # Still-missing years: compose from this industry's COMPONENTS.
         # Banks in particular often stop publishing a single Revenues line
@@ -764,7 +823,7 @@ def _revenue_by_rules(facts: dict, rules: dict):
                 ref = result.get(nearest) if nearest is not None else None
                 if ref and 0.33 <= v / ref <= 3.0:
                     result[y] = v
-                    basis[y] = "fill_sum:gross interest income+NoninterestIncome"
+                    basis[y] = "fill_sum:net interest income+NoninterestIncome"
             parts = []          # never a partial sum of components
         if parts:
             pdata = [(t, _get_concept_annual(facts, t) or {}) for t in parts]
@@ -797,7 +856,7 @@ def _revenue_by_rules(facts: dict, rules: dict):
         return {}, {}
     if rules.get("compose") == "bank":
         comp = _bank_revenue_parts(facts)
-        return dict(comp), {y: "sum:gross interest income+NoninterestIncome" for y in comp}
+        return dict(comp), {y: "sum:net interest income+NoninterestIncome" for y in comp}
     part_data = [(t, _get_concept_annual(facts, t) or {}) for t in parts]
     part_data = [(t, d) for t, d in part_data if d]
     if not part_data:
