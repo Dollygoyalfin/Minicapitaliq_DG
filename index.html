@@ -1961,8 +1961,9 @@
         <div class="result-card">
           <div style="display:flex;gap:18px;flex-wrap:wrap;margin-bottom:14px">
             <div style="flex:1;min-width:120px">
-              <div style="font-size:0.7rem;opacity:0.6">Book value / share</div>
+              <div style="font-size:0.7rem;opacity:0.6">${(B.less_net_npa || 0) > 0 ? "Adjusted book / share" : "Book value / share"}</div>
               <div class="mono" style="font-size:1.3rem;font-weight:700">${cur}${d.book_value_per_share}</div>
+              ${(B.less_net_npa || 0) > 0 ? `<div style="font-size:0.68rem;opacity:0.6">reported ${cur}${d.reported_book_value_per_share} less net NPAs</div>` : ""}
             </div>
             <div style="flex:1;min-width:120px">
               <div style="font-size:0.7rem;opacity:0.6">Intrinsic value</div>
@@ -1995,17 +1996,20 @@
             const J = d.justified_pb;
             if (!J) return "";
             const pct = v => v == null ? "-" : (v*100).toFixed(1) + "%";
+            const adj = J.book_basis === "adjusted book value";
+            const bk = adj ? "adjusted book" : "book";
+            const pbRep = (adj && J.market_pb_reported != null) ? ` (${J.market_pb_reported.toFixed(2)}x reported book)` : "";
             if (J.status !== "ok") return `
             <div style="margin-top:10px;padding:10px 12px;background:rgba(255,255,255,0.05);border-radius:4px;font-size:0.8rem">
               <strong>Justified price to book</strong>: ${J.status}.
-              ${J.market_implied_roe != null ? `<div style="font-size:0.72rem;opacity:0.7;margin-top:4px">Market pays ${J.market_pb.toFixed(2)}x book, implying a lasting ROE of ${pct(J.market_implied_roe)}.</div>` : ""}
+              ${J.market_implied_roe != null ? `<div style="font-size:0.72rem;opacity:0.7;margin-top:4px">Market pays ${J.market_pb.toFixed(2)}x ${bk}, implying a lasting ROE of ${pct(J.market_implied_roe)}.</div>` : ""}
             </div>`;
             const jUp = J.upside_pct, jCol = jUp == null ? "inherit" : jUp > 0 ? "#22c55e" : "#ef4444";
             return `
             <div style="margin-top:10px;padding:10px 12px;background:rgba(255,255,255,0.05);border-radius:4px">
               <div style="display:flex;justify-content:space-between;align-items:baseline;gap:10px;flex-wrap:wrap">
                 <div style="font-weight:600;font-size:0.86rem">Justified price to book</div>
-                <div class="mono" style="font-size:0.86rem">${J.justified_pb.toFixed(2)}x book = ${cur}${J.value_per_share.toLocaleString("en-IN")}
+                <div class="mono" style="font-size:0.86rem">${J.justified_pb.toFixed(2)}x ${bk} = ${cur}${J.value_per_share.toLocaleString("en-IN")}
                   <span style="color:${jCol}">${jUp == null ? "" : "(" + (jUp>0?"+":"") + jUp + "%)"}</span></div>
               </div>
               <div style="font-size:0.72rem;opacity:0.7;margin-top:4px">
@@ -2015,9 +2019,11 @@
                 ${J.gap_to_residual_income_pct != null ? `&middot; ${J.gap_to_residual_income_pct>0?"+":""}${J.gap_to_residual_income_pct}% vs residual income (the value of the ROE fade)` : ""}
               </div>
               ${J.market_implied_roe != null ? `<div style="font-size:0.72rem;opacity:0.7;margin-top:2px">
-                Market pays ${J.market_pb.toFixed(2)}x book, implying a lasting ROE of <strong>${pct(J.market_implied_roe)}</strong> against ${pct(J.roe)} measured.</div>` : ""}
+                Market pays ${J.market_pb.toFixed(2)}x ${bk}${pbRep}, implying a lasting ROE of <strong>${pct(J.market_implied_roe)}</strong> against ${pct(J.roe)} measured.</div>` : ""}
             </div>`;
           })()}
+
+          ${d.book_basis ? `<div style="margin-top:8px;font-size:0.72rem;opacity:0.65">Book basis: ${d.book_basis}.</div>` : ""}
 
           ${d.reliability_warning ? `
             <div style="margin-top:10px;padding:10px 12px;background:rgba(234,179,8,0.10);
@@ -2027,8 +2033,13 @@
  
           <div style="margin-top:16px;font-weight:600;font-size:0.9rem">Value bridge</div>
           <div style="font-size:0.84rem;margin-top:4px">
+            ${(B.less_net_npa || 0) > 0 ? `
             <div style="display:flex;justify-content:space-between;padding:4px 0">
-              <span>Opening book value</span><span class="mono">${cur}${(B.opening_book_value/1e9).toFixed(2)}B</span></div>
+              <span>Reported book value</span><span class="mono">${cur}${(B.reported_book_value/1e9).toFixed(2)}B</span></div>
+            <div style="display:flex;justify-content:space-between;padding:4px 0">
+              <span>- Net NPAs</span><span class="mono">${cur}${(B.less_net_npa/1e9).toFixed(2)}B</span></div>` : ""}
+            <div style="display:flex;justify-content:space-between;padding:4px 0">
+              <span>${(B.less_net_npa || 0) > 0 ? "= Adjusted book value" : "Opening book value"}</span><span class="mono">${cur}${(B.opening_book_value/1e9).toFixed(2)}B</span></div>
             <div style="display:flex;justify-content:space-between;padding:4px 0">
               <span>+ PV of residual income</span><span class="mono">${cur}${(B.pv_residual_income/1e9).toFixed(2)}B</span></div>
             <div style="display:flex;justify-content:space-between;padding:4px 0">
