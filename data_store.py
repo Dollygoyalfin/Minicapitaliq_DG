@@ -133,6 +133,9 @@ def init_db():
     ALTER TABLE balance_sheets ADD COLUMN IF NOT EXISTS filing_basis TEXT;
     ALTER TABLE balance_sheets ADD COLUMN IF NOT EXISTS source TEXT;
     ALTER TABLE balance_sheets ADD COLUMN IF NOT EXISTS data_checks TEXT;
+    ALTER TABLE balance_sheets ADD COLUMN IF NOT EXISTS gross_npa DOUBLE PRECISION;
+    ALTER TABLE balance_sheets ADD COLUMN IF NOT EXISTS net_npa DOUBLE PRECISION;
+    ALTER TABLE balance_sheets ADD COLUMN IF NOT EXISTS npa_basis TEXT;
     ALTER TABLE income_statements ADD COLUMN IF NOT EXISTS net_income_total DOUBLE PRECISION;
     ALTER TABLE income_statements ADD COLUMN IF NOT EXISTS net_income_continuing DOUBLE PRECISION;
     ALTER TABLE income_statements ADD COLUMN IF NOT EXISTS filing_basis TEXT;
@@ -218,6 +221,9 @@ ALTER TABLE balance_sheets ADD COLUMN IF NOT EXISTS trade_payables_noncurrent DO
 ALTER TABLE balance_sheets ADD COLUMN IF NOT EXISTS filing_basis TEXT;
 ALTER TABLE balance_sheets ADD COLUMN IF NOT EXISTS source TEXT;
 ALTER TABLE balance_sheets ADD COLUMN IF NOT EXISTS data_checks TEXT;
+ALTER TABLE balance_sheets ADD COLUMN IF NOT EXISTS gross_npa DOUBLE PRECISION;
+ALTER TABLE balance_sheets ADD COLUMN IF NOT EXISTS net_npa DOUBLE PRECISION;
+ALTER TABLE balance_sheets ADD COLUMN IF NOT EXISTS npa_basis TEXT;
 ALTER TABLE income_statements ADD COLUMN IF NOT EXISTS net_income_total DOUBLE PRECISION;
 ALTER TABLE income_statements ADD COLUMN IF NOT EXISTS net_income_continuing DOUBLE PRECISION;
 ALTER TABLE income_statements ADD COLUMN IF NOT EXISTS filing_basis TEXT;
@@ -569,8 +575,8 @@ def _upsert_statements_inner(ticker: str, income_df: pd.DataFrame,
                          cash, cpltd, net_ppe, long_term_investments,
                          minority_interest, total_debt, total_equity,
                          accounts_receivable, inventory, accounts_payable,
-                         total_equity_incl_nci, other_bank_balances, current_investments, cwip, loans_current, other_current_financial_assets, other_current_assets, current_tax_assets, other_current_financial_liabilities, other_current_liabilities, provisions_current, current_tax_liabilities, deferred_tax_assets, deferred_tax_liabilities, trade_payables_noncurrent, filing_basis, source, data_checks)
-                    VALUES (%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s)
+                         total_equity_incl_nci, other_bank_balances, current_investments, cwip, loans_current, other_current_financial_assets, other_current_assets, current_tax_assets, other_current_financial_liabilities, other_current_liabilities, provisions_current, current_tax_liabilities, deferred_tax_assets, deferred_tax_liabilities, trade_payables_noncurrent, filing_basis, source, data_checks, gross_npa, net_npa, npa_basis)
+                    VALUES (%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s)
                     ON CONFLICT (ticker, fiscal_year) DO UPDATE SET
                         current_assets = EXCLUDED.current_assets,
                         current_liabilities = EXCLUDED.current_liabilities,
@@ -601,7 +607,10 @@ def _upsert_statements_inner(ticker: str, income_df: pd.DataFrame,
                         trade_payables_noncurrent = EXCLUDED.trade_payables_noncurrent,
                         filing_basis = EXCLUDED.filing_basis,
                         source = EXCLUDED.source,
-                        data_checks = EXCLUDED.data_checks;
+                        data_checks = EXCLUDED.data_checks,
+                        gross_npa = EXCLUDED.gross_npa,
+                        net_npa = EXCLUDED.net_npa,
+                        npa_basis = EXCLUDED.npa_basis;
                 """, (
                     ticker, fy,
                     gv(balance_df, "Total Current Assets", i),
@@ -634,6 +643,9 @@ def _upsert_statements_inner(ticker: str, income_df: pd.DataFrame,
                     (meta.get(fy) or {}).get("filing_basis"),
                     (meta.get(fy) or {}).get("source"),
                     (meta.get(fy) or {}).get("data_checks"),
+                    gx(balance_df, "Gross NPA", i),
+                    gx(balance_df, "Net NPA", i),
+                    (meta.get(fy) or {}).get("npa_basis"),
                 ))
 
                 # Cash flow
@@ -758,6 +770,9 @@ def _frames_from_rows(company, income_rows, balance_rows, cashflow_rows):
         "Deferred Tax Assets": "deferred_tax_assets",
         "Deferred Tax Liabilities": "deferred_tax_liabilities",
         "Non Current Trade Payables": "trade_payables_noncurrent",
+        # Banks (29 Dec 2026): non-performing assets, for adjusted book value
+        "Gross NPA": "gross_npa",
+        "Net NPA": "net_npa",
     }) if balance_rows else pd.DataFrame()
 
     cashflow_df = build_df(cashflow_rows, {
@@ -797,6 +812,7 @@ def _frames_from_rows(company, income_rows, balance_rows, cashflow_rows):
         "_filing_basis":      {str(r["fiscal_year"]): r.get("filing_basis") for r in balance_rows},
         "_year_sources":      {str(r["fiscal_year"]): r.get("source") for r in balance_rows},
         "_data_checks":       {str(r["fiscal_year"]): r.get("data_checks") for r in balance_rows},
+        "_npa_basis":         {str(r["fiscal_year"]): r.get("npa_basis") for r in balance_rows},
     }
 
     return info, income_df, balance_df, cashflow_df
@@ -837,7 +853,7 @@ def save_standalone(ticker: str, info: dict, yearly: dict, meta: dict,
         row = {k: _num(v) for k, v in rec.items()
                if not str(k).startswith("_") and _num(v) is not None}
         row.update({k: (meta.get(fy) or {}).get(k)
-                    for k in ("filing_basis", "source", "data_checks")})
+                    for k in ("filing_basis", "source", "data_checks", "npa_basis")})
         years[str(int(fy))] = row
     payload = {"company": company, "years": years}
     latest = max(int(y) for y in years) if years else None
