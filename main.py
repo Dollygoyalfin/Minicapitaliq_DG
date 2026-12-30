@@ -1981,7 +1981,7 @@ def get_convergence(
 # ─────────────────────────────────────────────────────────────────────────────
 
 # Requires: from fmp_data_layer import get_company_data   (add this import to main.py)
-DCF_BUILD = "2026-12-28b (under 2 years of revenue history: Not Meaningful unless a broker forecast for Years 1-2 or a given growth rate is used; documented lease figures from lease_inputs.csv; credit rating on borrowings only, lease-adjusted rating when lease-adjusted cover is below 1.5x; undocumented lease rate = government yield + 1 point; leases and borrowings each at their own rate; tax saving on debt at the marginal rate; India lease liabilities estimated from finance costs, bounded by lease payments, deducted as debt and in WACC; all 144 Yahoo industry labels mapped to Damodaran industries; cost of equity = risk-free + beta x mature-market premium + lambda x country risk premium, lambda 1 unless a documented override; actual cost of debt only up to the synthetic rate + 2 points and not below the risk-free rate; waste companies on Environmental & Waste Services; missing interest flagged; terminal value bands: capex-heavy exception only up to 100% of EV and with positive final-year FCFF; 100-115% forecast window too short; above 115% model breakdown; capex on producing assets: CWIP commissioned over 2 years, asset turnover fades to the historical median; terminal reinvestment = g / return on new capital, = WACC unless the ROIC moat test passes (then a 10-year fade to WACC); terminal sensitivity grid; broker forecast for Years 1-2 from forecasts.csv; cost of equity vs cost of debt and WACC-growth spread checks; terminal-value check against the steady-state share; terminal growth defaults to the rates table: India 5%, US 3%; working-capital check by industry; all three tabs take the DCF tab's inputs; one DCF engine for /dcf, /convergence and /reverse-dcf; sanity checks; missing years annualised; levered industry beta for financial firms; line-by-line working capital; maintenance + growth capex; industry beta on detailed industry, no floor on industry betas; synthetic cost of debt; no assumed debt; no MI cap; data-error gate)"
+DCF_BUILD = "2026-12-30a (capex-heavy exception compares terminal and historical ROIC on producing assets, CWIP left out; minority holders of listed subsidiaries in holdings.csv at market value, the rest of the filed minority interest at book; under 2 years of revenue history: Not Meaningful unless a broker forecast for Years 1-2 or a given growth rate is used; documented lease figures from lease_inputs.csv; credit rating on borrowings only, lease-adjusted rating when lease-adjusted cover is below 1.5x; undocumented lease rate = government yield + 1 point; leases and borrowings each at their own rate; tax saving on debt at the marginal rate; India lease liabilities estimated from finance costs, bounded by lease payments, deducted as debt and in WACC; all 144 Yahoo industry labels mapped to Damodaran industries; cost of equity = risk-free + beta x mature-market premium + lambda x country risk premium, lambda 1 unless a documented override; actual cost of debt only up to the synthetic rate + 2 points and not below the risk-free rate; waste companies on Environmental & Waste Services; missing interest flagged; terminal value bands: capex-heavy exception only up to 100% of EV and with positive final-year FCFF; 100-115% forecast window too short; above 115% model breakdown; capex on producing assets: CWIP commissioned over 2 years, asset turnover fades to the historical median; terminal reinvestment = g / return on new capital, = WACC unless the ROIC moat test passes (then a 10-year fade to WACC); terminal sensitivity grid; broker forecast for Years 1-2 from forecasts.csv; cost of equity vs cost of debt and WACC-growth spread checks; terminal-value check against the steady-state share; terminal growth defaults to the rates table: India 5%, US 3%; working-capital check by industry; all three tabs take the DCF tab's inputs; one DCF engine for /dcf, /convergence and /reverse-dcf; sanity checks; missing years annualised; levered industry beta for financial firms; line-by-line working capital; maintenance + growth capex; industry beta on detailed industry, no floor on industry betas; synthetic cost of debt; no assumed debt; no MI cap; data-error gate)"
 
  
 def _json_safe(fn):
@@ -4115,6 +4115,35 @@ def get_dcf(
         if _eq_total0 and minority_interest >= _eq_total0:
             _data_errors.append(f"Minority interest ({minority_interest:,.0f}) is not below "
                                 f"total equity ({_eq_total0:,.0f}).")
+        # Listed subsidiaries' minority holders at market value (decided with
+        # Yllod, 30 Dec 2026): the consolidated cash flows include 100% of
+        # each subsidiary, so its outside holders' claim is taken off at what
+        # it is worth, not at book. Groups in holdings.csv only; never on a
+        # standalone run (the sum of the parts' parent valuation).
+        minority_interest_book = minority_interest
+        _mi_listed = None
+        _mi_basis = "filed (book value)"
+        if not str(info.get("_data_source") or "").lower().startswith("standalone"):
+            try:
+                _mi_listed = _listed_minority(ticker, market)
+            except Exception as _e:
+                _dq_warnings.append(f"Listed subsidiaries' minority holders could not be "
+                                    f"valued at market ({str(_e)[:100]}); filed figure used.")
+        if _mi_listed and _mi_listed["subs"]:
+            _mi_other = minority_interest_book - _mi_listed["book_part"]
+            if _mi_other < 0:
+                _dq_warnings.append(
+                    f"Filed minority interest ({minority_interest_book:,.0f}) is below the listed "
+                    f"subsidiaries' minority share of their own book equity "
+                    f"({_mi_listed['book_part']:,.0f}); the rest of the minority interest is "
+                    f"taken as 0. Check the filing or the stakes in holdings.csv.")
+                _mi_other = 0.0
+            minority_interest = _mi_other + _mi_listed["market_part"]
+            _mi_basis = ("listed subsidiaries at market value ((1 - group stake) x market cap), "
+                         "the rest of the filed figure at book")
+        if _mi_listed and _mi_listed["skipped"]:
+            _dq_warnings.append("Minority interest left at book for: "
+                                + "; ".join(_mi_listed["skipped"]))
         # Current loans given: a financial asset, added in the bridge
         _loans0 = loans_series[0] if loans_series else 0.0
         if _loans0 and ca_series[0] and _loans0 > 0.10 * ca_series[0]:
@@ -4270,13 +4299,23 @@ def get_dcf(
         _reinv_rate = (_reinv_sum / _nopat_sum) if _nopat_sum and _nopat_sum > 0 else None
         _capex_heavy = _reinv_rate is not None and _reinv_rate > 0.5
         _last = projection_table[-1] if projection_table else {}
-        _ic_T = (_last.get("bs_net_ppe") or 0) + (_last.get("bs_wc") or 0)
+        # Capital-heavy test on PRODUCING assets (decided with Yllod, 30 Dec
+        # 2026): CWIP is plant not yet earning, so a company in the middle of
+        # a build-out shows a depressed historical ROIC, while the forecast's
+        # final year has its CWIP commissioned. Both sides leave CWIP out.
+        # When the producing-asset projection is not used (no positive
+        # producing base), both sides keep CWIP in, as before.
+        _ex_cwip = "bs_cwip" in _last
+        _cw = (lambda r: (r.get("bs_cwip") or 0)) if _ex_cwip else (lambda r: 0)
+        _ic_T = (_last.get("bs_net_ppe") or 0) - _cw(_last) + (_last.get("bs_wc") or 0)
         _roic_T = (term_nop_at / _ic_T) if _ic_T > 0 else None
-        _hist_roic = sorted(r["nop_after_tax"] / ((r.get("bs_net_ppe") or 0) + r["bs_wc"])
+        _hist_roic = sorted(r["nop_after_tax"] / ((r.get("bs_net_ppe") or 0) - _cw(r) + r["bs_wc"])
                             for r in historical_table
                             if r.get("bs_wc") is not None and r.get("bs_net_ppe") is not None
                             and r.get("nop_after_tax") is not None
-                            and (r["bs_net_ppe"] + r["bs_wc"]) > 0)
+                            and (r["bs_net_ppe"] - _cw(r) + r["bs_wc"]) > 0)
+        _roic_basis = ("producing assets (CWIP left out on both sides)" if _ex_cwip
+                       else "fixed assets incl. CWIP + working capital")
         _roic_med = (_hist_roic[len(_hist_roic) // 2] if len(_hist_roic) % 2
                      else (_hist_roic[len(_hist_roic) // 2 - 1] + _hist_roic[len(_hist_roic) // 2]) / 2) \
             if len(_hist_roic) >= 2 else None
@@ -4311,13 +4350,14 @@ def get_dcf(
                 _tv_note = (f"above the limit, but passed as capex-heavy: reinvestment is "
                             f"{_reinv_rate:.0%} of after-tax operating profit in the explicit "
                             f"years, and terminal ROIC {_roic_T:.1%} is no higher than the "
-                            f"company's historical median {_roic_med:.1%}")
+                            f"company's historical median {_roic_med:.1%} (both on {_roic_basis})")
             else:
                 _tv_note = (f"capex-heavy (reinvestment {_reinv_rate:.0%} of after-tax operating "
                             f"profit), but terminal ROIC "
                             f"{'n/a' if _roic_T is None else f'{_roic_T:.1%}'} is above the "
                             f"historical median "
-                            f"{'n/a' if _roic_med is None else f'{_roic_med:.1%}'}")
+                            f"{'n/a' if _roic_med is None else f'{_roic_med:.1%}'} "
+                            f"(both on {_roic_basis})")
         _sanity.append({"check": "terminal value share at most the steady-state share + 10 points",
                         "value": round(_tv_share, 4) if _tv_share is not None else None,
                         "threshold": round(_tv_limit, 4),
@@ -4330,7 +4370,8 @@ def get_dcf(
                         "final_year_fcff": round(_fcff_last, 2) if _fcff_last is not None else None,
                         "reinvestment_rate": round(_reinv_rate, 4) if _reinv_rate is not None else None,
                         "terminal_roic": round(_roic_T, 4) if _roic_T is not None else None,
-                        "historical_median_roic": round(_roic_med, 4) if _roic_med is not None else None})
+                        "historical_median_roic": round(_roic_med, 4) if _roic_med is not None else None,
+                        "roic_basis": _roic_basis})
         _y1 = projection_table[0] if projection_table else None
         _drev1 = (_y1["revenue"] - base_rev) if _y1 else None
         _dwc1 = (-_y1["delta_nwc"]) if _y1 else None
@@ -4457,6 +4498,9 @@ def get_dcf(
             "investments":        round(investments,       2),
             "total_debt":         total_debt,
             "minority_interest":  round(minority_interest, 2),
+            "minority_interest_book": round(minority_interest_book, 2),
+            "minority_interest_basis": _mi_basis,
+            "minority_listed_subsidiaries": (_mi_listed or {}).get("subs") or None,
             "shares_outstanding": shares_outstanding,
             "bridge_lines": {
                 "cash_and_equivalents":       round(cash_series[0], 2),
@@ -4477,6 +4521,7 @@ def get_dcf(
                                                       "'Non Current Trade Payables')"
                                                       if _ntp0 else None),
                 "minority_interest":          round(-minority_interest, 2),
+                "minority_interest_filed":    round(-minority_interest_book, 2),
                 "equity_value":               round(equity_value_dcf, 2),
             },
             "data_errors": _data_errors,
@@ -8015,6 +8060,68 @@ def _own_value_per_share(symbol, market):
 
 @app.get("/sotp")
 @_json_safe
+def _listed_minority(ticker, market):
+    """Minority holders' share of a group's LISTED subsidiaries, at book and
+    at market (decided with Yllod, 30 Dec 2026). A subsidiary is a row of
+    holdings.csv for this parent with a stake above 50% (consolidated, so its
+    outside holders sit in the group's minority interest). For each one:
+        at book   = (1 - stake) x the subsidiary's owners' equity
+        at market = (1 - stake) x the subsidiary's market capitalisation
+    The DCF bridge replaces the first with the second; the rest of the filed
+    minority interest (unlisted subsidiaries, and the listed subsidiary's own
+    minority holders) stays at book. Returns None when the group has no such
+    row."""
+    from fmp_data_layer import get_company_data
+    sym = str(ticker or "").upper().replace(".NS", "")
+    try:
+        holdings, _path = _load_holdings()
+    except Exception:
+        return None
+    rows = [r for r in holdings.get(sym, [])
+            if r.get("symbol") and r.get("stake_pct") is not None and r["stake_pct"] > 50]
+    if not rows:
+        return None
+    out = {"subs": [], "skipped": [], "book_part": 0.0, "market_part": 0.0}
+    for r in rows:
+        s = r["stake_pct"] / 100.0
+        try:
+            si, _si, sb, _sc, _src = _engine_memo(("data", r["symbol"], market, "auto"),
+                                                   get_company_data, ticker=r["symbol"],
+                                                   market=market, source="auto")
+        except Exception as e:
+            out["skipped"].append(f"{r['name']} ({r['symbol']}): data not read ({str(e)[:80]})")
+            continue
+        price = si.get("currentPrice") or si.get("regularMarketPrice")
+        shares = si.get("sharesOutstanding")
+        eq, eq_fy = None, None
+        if sb is not None and not sb.empty:
+            for lab in ("Total Stockholders Equity", "Stockholders Equity", "Common Stock Equity"):
+                if lab in sb.index:
+                    try:
+                        v = float(sb.loc[lab].iloc[0])
+                    except (TypeError, ValueError):
+                        v = None
+                    if v is not None and v == v:
+                        eq, eq_fy = v, str(sb.columns[0])[:10]
+                        break
+        if not price or not shares or eq is None:
+            out["skipped"].append(f"{r['name']} ({r['symbol']}): "
+                                  + ("no price or share count" if (not price or not shares)
+                                     else "owners' equity missing") + "; left at book")
+            continue
+        mcap = price * shares
+        bk, mk = (1 - s) * eq, (1 - s) * mcap
+        out["book_part"] += bk
+        out["market_part"] += mk
+        out["subs"].append({"subsidiary": r["name"], "symbol": r["symbol"],
+                            "group_stake_pct": r["stake_pct"], "stake_as_of": r["as_of"],
+                            "owners_equity": round(eq, 2), "equity_date": eq_fy,
+                            "market_cap": round(mcap, 2), "price": round(price, 2),
+                            "minority_at_book": round(bk, 2),
+                            "minority_at_market": round(mk, 2)})
+    return out
+
+
 def get_sotp(
     ticker: str = Query(...),
     market: str = Query("india"),
