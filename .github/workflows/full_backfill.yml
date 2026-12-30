@@ -1,7 +1,7 @@
 name: Full Universe Backfill
 
 # Fundamentals only. Signatures, news and shareholding are deliberately NOT
-# here — those are run locally, because they write in large batches and
+# here: those are run locally, because they write in large batches and
 # Supabase's free tier caps the connection pool at 15. Hitting that limit
 # from a GitHub runner means discovering lost batches in a log an hour later;
 # running them locally means seeing it immediately and rerunning (the upserts
@@ -18,6 +18,12 @@ on:
         options:
           - us       # S&P 500 fundamentals   (~20 min)
           - india    # Nifty 500 fundamentals (~60 min)
+
+# Shared with overnight.yml and nightly_refresh.yml: GitHub queues these jobs
+# instead of running two Supabase writers at once.
+concurrency:
+  group: supabase-writes
+  cancel-in-progress: false
 
 jobs:
   backfill:
@@ -43,7 +49,7 @@ jobs:
       - name: Install dependencies
         run: pip install -r requirements.txt
 
-      # Confirms the runner is executing the code you think it is — this
+      # Confirms the runner is executing the code you think it is; this
       # project has lost several cycles to stale files.
       - name: Show build stamps
         run: |
