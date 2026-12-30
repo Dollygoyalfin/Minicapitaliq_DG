@@ -1981,7 +1981,7 @@ def get_convergence(
 # ─────────────────────────────────────────────────────────────────────────────
 
 # Requires: from fmp_data_layer import get_company_data   (add this import to main.py)
-DCF_BUILD = "2026-12-30a (capex-heavy exception compares terminal and historical ROIC on producing assets, CWIP left out; minority holders of listed subsidiaries in holdings.csv at market value, the rest of the filed minority interest at book; under 2 years of revenue history: Not Meaningful unless a broker forecast for Years 1-2 or a given growth rate is used; documented lease figures from lease_inputs.csv; credit rating on borrowings only, lease-adjusted rating when lease-adjusted cover is below 1.5x; undocumented lease rate = government yield + 1 point; leases and borrowings each at their own rate; tax saving on debt at the marginal rate; India lease liabilities estimated from finance costs, bounded by lease payments, deducted as debt and in WACC; all 144 Yahoo industry labels mapped to Damodaran industries; cost of equity = risk-free + beta x mature-market premium + lambda x country risk premium, lambda 1 unless a documented override; actual cost of debt only up to the synthetic rate + 2 points and not below the risk-free rate; waste companies on Environmental & Waste Services; missing interest flagged; terminal value bands: capex-heavy exception only up to 100% of EV and with positive final-year FCFF; 100-115% forecast window too short; above 115% model breakdown; capex on producing assets: CWIP commissioned over 2 years, asset turnover fades to the historical median; terminal reinvestment = g / return on new capital, = WACC unless the ROIC moat test passes (then a 10-year fade to WACC); terminal sensitivity grid; broker forecast for Years 1-2 from forecasts.csv; cost of equity vs cost of debt and WACC-growth spread checks; terminal-value check against the steady-state share; terminal growth defaults to the rates table: India 5%, US 3%; working-capital check by industry; all three tabs take the DCF tab's inputs; one DCF engine for /dcf, /convergence and /reverse-dcf; sanity checks; missing years annualised; levered industry beta for financial firms; line-by-line working capital; maintenance + growth capex; industry beta on detailed industry, no floor on industry betas; synthetic cost of debt; no assumed debt; no MI cap; data-error gate)"
+DCF_BUILD = "2026-12-30c (listed stakes and listed subsidiaries' minority holders on shares held when entered, stake % otherwise; ROIC for the moat test and the capex-heavy exception on operating capital: CWIP left out except CWIP provably over 2 years old, strict ROIC shown alongside; minority holders of listed subsidiaries in holdings.csv at market value, the rest of the filed minority interest at book; under 2 years of revenue history: Not Meaningful unless a broker forecast for Years 1-2 or a given growth rate is used; documented lease figures from lease_inputs.csv; credit rating on borrowings only, lease-adjusted rating when lease-adjusted cover is below 1.5x; undocumented lease rate = government yield + 1 point; leases and borrowings each at their own rate; tax saving on debt at the marginal rate; India lease liabilities estimated from finance costs, bounded by lease payments, deducted as debt and in WACC; all 144 Yahoo industry labels mapped to Damodaran industries; cost of equity = risk-free + beta x mature-market premium + lambda x country risk premium, lambda 1 unless a documented override; actual cost of debt only up to the synthetic rate + 2 points and not below the risk-free rate; waste companies on Environmental & Waste Services; missing interest flagged; terminal value bands: capex-heavy exception only up to 100% of EV and with positive final-year FCFF; 100-115% forecast window too short; above 115% model breakdown; capex on producing assets: CWIP commissioned over 2 years, asset turnover fades to the historical median; terminal reinvestment = g / return on new capital, = WACC unless the ROIC moat test passes (then a 10-year fade to WACC); terminal sensitivity grid; broker forecast for Years 1-2 from forecasts.csv; cost of equity vs cost of debt and WACC-growth spread checks; terminal-value check against the steady-state share; terminal growth defaults to the rates table: India 5%, US 3%; working-capital check by industry; all three tabs take the DCF tab's inputs; one DCF engine for /dcf, /convergence and /reverse-dcf; sanity checks; missing years annualised; levered industry beta for financial firms; line-by-line working capital; maintenance + growth capex; industry beta on detailed industry, no floor on industry betas; synthetic cost of debt; no assumed debt; no MI cap; data-error gate)"
 
  
 def _json_safe(fn):
@@ -3074,6 +3074,21 @@ def get_dcf(
 
             depr   = depr_series[i] if i < len(depr_series) else 0.0
 
+            # Lower bound on CWIP older than 2 years (30 Dec 2026, Yllod's
+            # guardrail on leaving CWIP out of ROIC): what is left of CWIP
+            # after this year's and last year's capex, since CWIP cannot be
+            # younger than the spending that built it. None when either capex
+            # figure is missing (the age cannot be shown).
+            _cw_i = cwip_series[i] or 0.0
+            if _cw_i <= 0:
+                _cwip_aged = 0.0
+            elif (i + 1 < len(capex_series) and capex_series[i] is not None
+                  and capex_series[i + 1] is not None):
+                _cwip_aged = round(max(0.0, _cw_i - max(capex_series[i], 0.0)
+                                       - max(capex_series[i + 1], 0.0)), 2)
+            else:
+                _cwip_aged = None
+
             # Total Expenses INCLUDES depreciation - in Ind-AS the tag
             # "Expenses" sums employee benefit + D&A + other expenses, and the
             # SEC "Total Expenses" line behaves the same way. So NOP here is
@@ -3123,6 +3138,7 @@ def get_dcf(
                 "bs_inventory":       round(inv_series[i],     2),
                 "bs_payables":        round(ap_series[i],      2),
                 "bs_cwip":            round(cwip_series[i],    2),
+                "cwip_over_2y_min":   _cwip_aged,
                 "bs_net_ppe":         round(net_ppe_series[i], 2),
                 "bs_depreciation":    round(depr_series[i],    2),
                 "bs_wc":              round(wc_series[i],      2),
@@ -3976,25 +3992,45 @@ def get_dcf(
         # 3 years) and a median at least WACC + 5 points. Then it fades
         # linearly from the historical median to WACC over 10 years, after
         # which the perpetuity runs at ROIC = WACC (value = NOPAT / WACC).
-        # ROIC = NOPAT / (fixed assets incl. CWIP + working capital); brands
-        # and goodwill are not in it.
+        # ROIC = NOPAT / operating invested capital (30 Dec 2026, Yllod):
+        # fixed assets + working capital, with CWIP left out (plant not yet
+        # earning) EXCEPT the part of it that is provably over 2 years old,
+        # which stays in (stalled or bloated capex is not let off). When the
+        # age cannot be shown (capex missing), all CWIP stays in. The strict
+        # ROIC (all CWIP in) is shown alongside. Brands and goodwill are not
+        # in either.
         _MOAT_FADE_YEARS = 10
+
+        def _ic_operating(r):
+            _cw = r.get("bs_cwip") or 0.0
+            _aged = r.get("cwip_over_2y_min")
+            _kept = _cw if _aged is None else min(_aged, _cw)
+            return (r.get("bs_net_ppe") or 0.0) - _cw + _kept + (r.get("bs_wc") or 0.0)
+
+        def _median(vals):
+            v = sorted(vals)
+            if not v:
+                return None
+            m = len(v) // 2
+            return v[m] if len(v) % 2 else (v[m - 1] + v[m]) / 2
+
         _roic_rows = []
         for _r in historical_table:
             _nop_h, _ppe_h, _wc_h = (_r.get("nop_after_tax"), _r.get("bs_net_ppe"), _r.get("bs_wc"))
             if _nop_h is None or _ppe_h is None or _wc_h is None:
                 continue
-            _ic_h = _ppe_h + _wc_h
+            _ic_h = _ic_operating(_r)
+            _ic_s = _ppe_h + _wc_h
             _roic_rows.append({"year": _r.get("year"),
                                "roic": (_nop_h / _ic_h) if _ic_h > 0 else None,
+                               "roic_strict": (_nop_h / _ic_s) if _ic_s > 0 else None,
+                               "cwip_left_out": round((_ppe_h + _wc_h) - _ic_h, 2),
+                               "cwip_kept_over_2y": round(_ic_h - (_ppe_h - (_r.get("bs_cwip") or 0.0) + _wc_h), 2),
                                "nopat": _nop_h, "invested_capital": _ic_h,
                                "above_wacc": (_nop_h / _ic_h > wacc) if _ic_h > 0 else (_nop_h > 0)})
-        _rv = sorted(x["roic"] for x in _roic_rows if x["roic"] is not None)
-        if _rv:
-            _m = len(_rv) // 2
-            _roic_hist_med = _rv[_m] if len(_rv) % 2 else (_rv[_m - 1] + _rv[_m]) / 2
-        else:
-            _roic_hist_med = None
+        _roic_hist_med = _median([x["roic"] for x in _roic_rows if x["roic"] is not None])
+        _roic_hist_med_strict = _median([x["roic_strict"] for x in _roic_rows
+                                         if x["roic_strict"] is not None])
         _moat = (len(_roic_rows) >= 3 and all(x["above_wacc"] for x in _roic_rows)
                  and _roic_hist_med is not None and _roic_hist_med >= wacc + 0.05)
 
@@ -4305,16 +4341,21 @@ def get_dcf(
         # final year has its CWIP commissioned. Both sides leave CWIP out.
         # When the producing-asset projection is not used (no positive
         # producing base), both sides keep CWIP in, as before.
+        # Historical side: the moat test's operating invested capital (CWIP
+        # out, except CWIP provably over 2 years old). Terminal side: the
+        # final projected year, whose CWIP has been commissioned into
+        # producing assets (any CWIP still unfinished there is left out).
         _ex_cwip = "bs_cwip" in _last
-        _cw = (lambda r: (r.get("bs_cwip") or 0)) if _ex_cwip else (lambda r: 0)
-        _ic_T = (_last.get("bs_net_ppe") or 0) - _cw(_last) + (_last.get("bs_wc") or 0)
+        _ic_T = ((_last.get("bs_net_ppe") or 0) - ((_last.get("bs_cwip") or 0) if _ex_cwip else 0)
+                 + (_last.get("bs_wc") or 0))
         _roic_T = (term_nop_at / _ic_T) if _ic_T > 0 else None
-        _hist_roic = sorted(r["nop_after_tax"] / ((r.get("bs_net_ppe") or 0) - _cw(r) + r["bs_wc"])
+        _ic_hist = _ic_operating if _ex_cwip else (
+            lambda r: (r.get("bs_net_ppe") or 0) + (r.get("bs_wc") or 0))
+        _hist_roic = sorted(r["nop_after_tax"] / _ic_hist(r)
                             for r in historical_table
                             if r.get("bs_wc") is not None and r.get("bs_net_ppe") is not None
-                            and r.get("nop_after_tax") is not None
-                            and (r["bs_net_ppe"] - _cw(r) + r["bs_wc"]) > 0)
-        _roic_basis = ("producing assets (CWIP left out on both sides)" if _ex_cwip
+                            and r.get("nop_after_tax") is not None and _ic_hist(r) > 0)
+        _roic_basis = ("producing assets: CWIP left out except CWIP over 2 years old" if _ex_cwip
                        else "fixed assets incl. CWIP + working capital")
         _roic_med = (_hist_roic[len(_hist_roic) // 2] if len(_hist_roic) % 2
                      else (_hist_roic[len(_hist_roic) // 2 - 1] + _hist_roic[len(_hist_roic) // 2]) / 2) \
@@ -4621,13 +4662,22 @@ def get_dcf(
                              "moat test passes; then it fades from the historical median ROIC to "
                              f"WACC over {_MOAT_FADE_YEARS} years, then ROIC = WACC for ever"),
                     "moat_test": ("ROIC above WACC in every historical year (at least 3 years) "
-                                  "and median ROIC at least WACC + 5 points"),
+                                  "and median ROIC at least WACC + 5 points; ROIC on operating "
+                                  "capital: CWIP left out except CWIP provably over 2 years old "
+                                  "(left after the last 2 years' capex), all CWIP kept when capex "
+                                  "is missing"),
                     "moat": _moat,
                     "historical_roic": [{"year": x["year"],
                                          "roic": round(x["roic"], 4) if x["roic"] is not None else None,
+                                         "roic_strict": (round(x["roic_strict"], 4)
+                                                         if x["roic_strict"] is not None else None),
+                                         "cwip_left_out": x["cwip_left_out"],
+                                         "cwip_kept_over_2y": x["cwip_kept_over_2y"],
                                          "above_wacc": x["above_wacc"]} for x in _roic_rows],
                     "historical_median_roic": (round(_roic_hist_med, 4)
                                                if _roic_hist_med is not None else None),
+                    "historical_median_roic_strict": (round(_roic_hist_med_strict, 4)
+                                                      if _roic_hist_med_strict is not None else None),
                     "wacc": round(wacc, 4),
                     "return_on_new_capital_terminal_year": round(_ronic_1, 4),
                     "reinvestment_rate_terminal_year": (round(terminal_growth_rate / _ronic_1, 4)
@@ -7948,7 +7998,7 @@ def get_residual_income(
         return {"error": f"Residual income model failed: {e}"}
 
 # ── SUM OF THE PARTS (holding companies and groups) ──────────────────────────
-SOTP_BUILD = ("2026-12-28a (listed stakes at market value with our own value alongside; "
+SOTP_BUILD = ("2026-12-30b (holding company discount rule avg3y: the group's own 3-year average market-implied discount, net_assets parents; listed stakes valued on shares held x price when the count is entered, stake % x shares outstanding otherwise; listed stakes at market value with our own value alongside; "
               "parent business on its standalone statements; holding company discount "
               "required with a source; no tax on stakes)")
 #
@@ -8009,6 +8059,10 @@ def _load_holdings():
                 "source": (r.get("source") or "").strip(),
                 "source_url": (r.get("source_url") or "").strip(),
                 "discount_pct": _f(r.get("holdco_discount_pct")),
+                # "avg3y": the group's own 3-year average market-implied
+                # discount, computed at request time (Yllod, 30 Dec 2026)
+                "discount_rule": ("avg3y" if (r.get("holdco_discount_pct") or "").strip().lower()
+                                  in ("avg3y", "avg 3y", "3y average") else None),
                 "discount_source": (r.get("discount_source") or "").strip(),
                 "cost_cr": _f(r.get("cost_in_parent_books_cr")),
                 "cost_source": (r.get("cost_source") or "").strip(),
@@ -8058,8 +8112,6 @@ def _own_value_per_share(symbol, market):
     return None, "DCF", err[:120] or "no value"
 
 
-@app.get("/sotp")
-@_json_safe
 def _listed_minority(ticker, market):
     """Minority holders' share of a group's LISTED subsidiaries, at book and
     at market (decided with Yllod, 30 Dec 2026). A subsidiary is a row of
@@ -8110,18 +8162,147 @@ def _listed_minority(ticker, market):
                                      else "owners' equity missing") + "; left at book")
             continue
         mcap = price * shares
+        # Group's fraction from shares held when entered (same rule as the
+        # sum of the parts); stake % only without a count, or when the count
+        # exceeds the stored shares outstanding (stale share count).
+        _held = (r.get("shares_held_cr") or 0) * 1e7
+        _basis = "stake %"
+        if 0 < _held <= shares:
+            s, _basis = _held / shares, "shares held"
+        elif _held > shares:
+            out["skipped"].append(f"{r['name']} ({r['symbol']}): shares held exceed the stored "
+                                  f"share count; stake % used")
         bk, mk = (1 - s) * eq, (1 - s) * mcap
         out["book_part"] += bk
         out["market_part"] += mk
         out["subs"].append({"subsidiary": r["name"], "symbol": r["symbol"],
-                            "group_stake_pct": r["stake_pct"], "stake_as_of": r["as_of"],
+                            "group_stake_pct": round(s * 100, 4), "stake_basis": _basis,
+                            "stake_as_of": r["as_of"],
                             "owners_equity": round(eq, 2), "equity_date": eq_fy,
                             "market_cap": round(mcap, 2), "price": round(price, 2),
                             "minority_at_book": round(bk, 2),
                             "minority_at_market": round(mk, 2)})
     return out
 
+def _split_fix(series):
+    """Stored closes are adjusted when fetched, so a later split or bonus can
+    leave older rows on the old basis: a one-day jump close to 1/k (k = 2, 3,
+    4, 5, 10) or k. Rescale the rows before such a jump. Returns (series,
+    notes)."""
+    out, notes = [list(x) for x in series], []
+    for i in range(1, len(out)):
+        a, b = out[i - 1][1], out[i][1]
+        if not a or not b:
+            continue
+        ratio = b / a
+        for k in (2, 3, 4, 5, 10):
+            for target in (1 / k, k):
+                if abs(ratio / target - 1) < 0.03:
+                    for j in range(i):
+                        out[j][1] = out[j][1] * target
+                    notes.append(f"{out[i][0]}: one-day move x{ratio:.3f} read as a 1:{k} "
+                                 f"{'split or bonus' if target < 1 else 'consolidation'}; "
+                                 f"earlier closes rescaled")
+                    break
+            else:
+                continue
+            break
+    return out, notes
 
+
+def _sotp_history_discount(sym, market, rows, shares, months=36, min_months=24):
+    """The group's own market-implied holding company discount at each of the
+    last `months` month-ends (rule avg3y, decided with Yllod, 30 Dec 2026):
+        discount = 1 - parent market cap / (listed stakes at market + other net assets)
+    Today's holdings (shares held, else stake % x today's share count) and
+    today's other net assets (standalone book equity less the carrying amount
+    of the listed stakes) are used for every month: past purchases and sales
+    are not reflected, which the result says."""
+    import datetime as _dt
+    from data_store import get_price_history, get_standalone
+    from fmp_data_layer import get_company_data
+    CR = 1e7
+    try:
+        sa = get_standalone(sym, market)
+    except Exception as e:
+        return {"status": f"standalone statements could not be read ({e})"}
+    if sa is None:
+        return {"status": f"standalone statements not fetched yet (run python ingest_standalone.py {sym})"}
+    s_bal = sa[2]
+    bv = None
+    if "Total Stockholders Equity" in s_bal.index:
+        vals = [v for v in s_bal.loc["Total Stockholders Equity"].tolist() if v == v and v is not None]
+        bv = vals[0] if vals else None
+    if not bv:
+        return {"status": "standalone book equity missing"}
+    if any(r["cost_cr"] is None for r in rows if r["symbol"]):
+        return {"status": "carrying amount of a listed stake missing"}
+    ona = bv - sum(r["cost_cr"] for r in rows if r["symbol"]) * CR
+
+    def monthly(ticker):
+        ph = get_price_history(ticker, market, days=int(months * 31 + 40))
+        fixed, notes = _split_fix([(d, float(c)) for d, c in ph if c])
+        m = {}
+        for d, c in fixed:
+            m[(d.year, d.month)] = (d, c)          # last close of each month
+        return m, notes
+
+    p_m, notes = monthly(sym)
+    legs, missing = [], []
+    for r in rows:
+        if not r["symbol"]:
+            continue
+        held = (r.get("shares_held_cr") or 0) * CR
+        if not held:
+            try:
+                si = get_company_data(ticker=r["symbol"], market=market, source="auto")[0]
+                held = (r["stake_pct"] or 0) / 100 * (si.get("sharesOutstanding") or 0)
+            except Exception:
+                held = 0
+        if not held:
+            missing.append(r["symbol"])
+            continue
+        m, n = monthly(r["symbol"])
+        notes += [f"{r['symbol']} {x}" for x in n]
+        legs.append((r["symbol"], held, m))
+    if missing:
+        return {"status": "no share count for " + ", ".join(missing)}
+    today = _dt.date.today()
+    keys = []
+    y, mo = today.year, today.month
+    for _ in range(months):                         # completed months only
+        mo -= 1
+        if mo == 0:
+            y, mo = y - 1, 12
+        keys.append((y, mo))
+    series = []
+    for k in sorted(keys):
+        if k not in p_m or any(k not in m for _s, _h, m in legs):
+            continue
+        listed = sum(h * m[k][1] for _s, h, m in legs)
+        gross = listed + ona
+        if gross <= 0:
+            continue
+        mcap = p_m[k][1] * shares
+        series.append({"month": f"{k[0]}-{k[1]:02d}", "discount_pct": round((1 - mcap / gross) * 100, 2)})
+    if len(series) < min_months:
+        return {"status": f"only {len(series)} month-ends with prices for the parent and every stake "
+                          f"(need {min_months})", "notes": notes}
+    vals = [x["discount_pct"] for x in series]
+    srt = sorted(vals)
+    med = srt[len(srt) // 2] if len(srt) % 2 else (srt[len(srt) // 2 - 1] + srt[len(srt) // 2]) / 2
+    return {"status": "ok", "average_pct": round(sum(vals) / len(vals), 2),
+            "median_pct": round(med, 2), "min_pct": min(vals), "max_pct": max(vals),
+            "latest_month_pct": vals[-1], "months": len(series),
+            "from": series[0]["month"], "to": series[-1]["month"],
+            "other_net_assets_cr": round(ona / CR, 2), "series": series, "notes": notes,
+            "caveat": ("today's holdings and today's other net assets are used for every month; "
+                       "past purchases and sales are not reflected, and stored closes are "
+                       "dividend-adjusted as of the day they were fetched")}
+
+
+@app.get("/sotp")
+@_json_safe
 def get_sotp(
     ticker: str = Query(...),
     market: str = Query("india"),
@@ -8133,7 +8314,9 @@ def get_sotp(
     CR = 1e7
     sym = ticker.upper().replace(".NS", "")
     holdings, path = _load_holdings()
-    rows = holdings.get(sym)
+    # Copies: the discount steps below fill in values per request, and the
+    # cached rows must not keep them (a computed discount would go stale).
+    rows = [dict(r) for r in (holdings.get(sym) or [])]
     if not rows:
         return {"error": f"{sym} has no rows in holdings.csv ({path}). Add the group's listed "
                          f"stakes there to value it on a sum of the parts."}
@@ -8155,6 +8338,22 @@ def get_sotp(
     if method not in SOTP_METHODS:
         return {"error": f"Set parent_method for {sym} in holdings.csv to one of "
                          f"{', '.join(SOTP_METHODS)} (same value on each of its rows)."}
+
+    # ── Own 3-year average discount (rule "avg3y", net_assets parents) ───────
+    hist_disc = None
+    if any(r.get("discount_rule") == "avg3y" for r in rows):
+        if method != "net_assets" or not all(r.get("discount_rule") == "avg3y" for r in rows):
+            problems.append("the avg3y discount rule needs a net_assets parent and every row on it")
+        else:
+            hist_disc = _sotp_history_discount(sym, market, rows, shares)
+            if hist_disc.get("status") != "ok":
+                problems.append(f"3-year average discount not computed: {hist_disc.get('status')}")
+            else:
+                for r in rows:
+                    r["discount_pct"] = hist_disc["average_pct"]
+                    r["discount_source"] = (f"own 3-year average market-implied discount, "
+                                            f"{hist_disc['months']} month-ends {hist_disc['from']} to "
+                                            f"{hist_disc['to']} (rule avg3y, decided with Yllod 30 Dec 2026)")
 
     # ── Holding company discount: per row, or the group's single value ───────
     given = {(r["discount_pct"], r["discount_source"]) for r in rows
@@ -8195,7 +8394,11 @@ def get_sotp(
             continue
         mv_stake = (r["stake_pct"] / 100 * s_sh * sp) if (r["stake_pct"] and s_sh) else None
         mv_held = (r["shares_held_cr"] * CR * sp) if r["shares_held_cr"] else None
-        mv = mv_stake if mv_stake is not None else mv_held
+        # Shares held first (Yllod, 30 Dec 2026): an exact count does not
+        # drift when the subsidiary issues shares (conversions, allotments,
+        # warrants) while the stated % lags or is rounded. Stake % x shares
+        # outstanding only when no share count is entered.
+        mv = mv_held if mv_held is not None else mv_stake
         if mv is None:
             s["status"] = "not priced: neither stake % with a share count nor shares held"
             problems.append(f"{r['name']}: no stake size")
@@ -8203,13 +8406,13 @@ def get_sotp(
             continue
         if mv_stake and mv_held and abs(mv_held / mv_stake - 1) > 0.05:
             warnings.append(f"{r['name']}: shares held x price differs from stake % x shares "
-                            f"by {abs(mv_held / mv_stake - 1) * 100:.0f}% (split, bonus or a "
-                            f"stale share count); stake % used")
+                            f"by {abs(mv_held / mv_stake - 1) * 100:.0f}% (split, bonus, new "
+                            f"issue or a stale share count); shares held used, check the row")
         s.update({"status": "ok", "price": round(sp, 2),
                   "subsidiary_shares": s_sh,
                   "market_value_cr": round(mv / CR, 2),
-                  "basis": ("stake % x shares outstanding x price" if mv_stake is not None
-                            else "shares held x price")})
+                  "basis": ("shares held x price" if mv_held is not None
+                            else "stake % x shares outstanding x price")})
         if r["discount_pct"] is not None:
             s["after_discount_cr"] = round(mv * (1 - r["discount_pct"] / 100) / CR, 2)
             listed_after += mv * (1 - r["discount_pct"] / 100)
@@ -8306,6 +8509,7 @@ def get_sotp(
 
     # ── Total ────────────────────────────────────────────────────────────────
     out = {"sotp_build": SOTP_BUILD, "ticker": sym, "market": market,
+           "history_discount": hist_disc,
            "parent_name": rows[0]["parent_name"] or sym, "current_price": price,
            "shares_outstanding": shares, "market_cap_cr": round(mcap / CR, 2),
            "holdings_file": path, "parent": parent, "listed_stakes": stakes,
