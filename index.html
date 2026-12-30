@@ -2548,7 +2548,12 @@
                  ? `annual report: ${L.source || ""}${L.page ? ", p. " + L.page : ""}; lease rate ${(L.rate * 100).toFixed(2)}%`
                  : `lease interest ${fmt(L.lease_interest_estimated)} ÷ ${(L.rate * 100).toFixed(2)}%${L.bounded_by_lease_payments ? " (bounded by lease payments)" : ""}`) : ""],
               ["− Non-current trade payables", -(b.non_current_trade_payables || 0), false],
-              ["− Minority interest", -(b.minority_interest || 0), true],
+              [d.minority_listed_subsidiaries ? "− Minority interest (listed subsidiaries at market)" : "− Minority interest",
+               -(b.minority_interest || 0), true,
+               d.minority_listed_subsidiaries
+                 ? `filed (book) ${fmt(d.minority_interest_book)}; at market: ` + d.minority_listed_subsidiaries.map(m =>
+                     `${m.symbol} ${(100 - m.group_stake_pct).toFixed(2)}% x market cap ${fmt(m.market_cap)} = ${fmt(m.minority_at_market)} (book ${fmt(m.minority_at_book)})`).join("; ")
+                 : ""],
             ];
             return rows.filter(r => r[2] || (r[1] && Math.abs(r[1]) > 0)).map(r =>
               `<div class="metric"><div class="m-label">${r[0]}</div><div class="m-value ${r[0][0] === "+" ? "nu" : "nd"}">${fmt(r[1])}</div>${r[3] ? `<div style="font-size:0.65rem;color:var(--muted)">${r[3]}</div>` : ""}</div>`).join("");
