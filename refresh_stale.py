@@ -19,6 +19,15 @@ delete or keep.
     python refresh_stale.py > refresh.txt      # both markets
     python refresh_stale.py india > refresh.txt
     python refresh_stale.py us > refresh.txt
+    python refresh_stale.py india --before 2026-12-28e > refresh2.txt
+
+--before BUILD (30 Dec 2026): refresh only companies stored on a build
+older than BUILD (or none), plus India companies stored from Yahoo alone
+("yfinance (no NSE XBRL yet)": NSE feed failures, BSE-only companies) and
+holdings.csv symbols not in the store. Builds compare as text
+(YYYY-MM-DDx). Use it when the newer builds only changed a group that was
+already refreshed: 28e -> 29b changed lenders only (refresh_financials.py
+did them) and two named companies (SIEMENS, ASTERDM, re-ingested).
 """
 import os
 import sys
@@ -57,16 +66,17 @@ def holdings_symbols() -> set:
     return out
 
 
-def stale_companies(current: dict) -> dict:
+def stale_companies(current: dict, before: str = None) -> dict:
     """{market: [ticker, ...]} for companies whose stored build differs
-    from the current build of their market's pipeline."""
+    from the current build of their market's pipeline (with `before`: is
+    older than it, or the company is stored from Yahoo alone)."""
     with _conn() as conn:
         with conn.cursor() as cur:
-            cur.execute("SELECT ticker, market, pipeline_build FROM companies ORDER BY ticker")
+            cur.execute("SELECT ticker, market, pipeline_build, data_source FROM companies ORDER BY ticker")
             rows = cur.fetchall()
     out = {"india": [], "us": [], "renamed": []}
     stored = set()
-    for tkr, mkt, build in rows:
+    for tkr, mkt, build, src in rows:
         if mkt not in ("india", "us"):
             continue
         sym = tkr.upper().replace(".NS", "")
@@ -75,7 +85,13 @@ def stale_companies(current: dict) -> dict:
             if sym in RENAMED:
                 out["renamed"].append((tkr, RENAMED[sym]))
                 continue
-        if (build or "")[:11] != current[mkt]:
+        b11 = (build or "")[:11]
+        if before:
+            if b11 < before:
+                out[mkt].append((tkr, "stored build " + (b11 or "none")))
+            elif mkt == "india" and (src or "").startswith("yfinance"):
+                out[mkt].append((tkr, f"stored from Yahoo alone (build {b11})"))
+        elif b11 != current[mkt]:
             out[mkt].append((tkr, "stored build " + (build or "none")[:11]))
     for sym in sorted(holdings_symbols() - stored):
         out["india"].append((sym + ".NS", "not in store (holdings.csv)"))
@@ -84,6 +100,13 @@ def stale_companies(current: dict) -> dict:
 
 def main():
     args = [a.lower() for a in sys.argv[1:]]
+    before = None
+    if "--before" in args:
+        i = args.index("--before")
+        before = args[i + 1] if i + 1 < len(args) else ""
+        if len(before) != 11 or before[4] != "-" or before[7] != "-":
+            raise SystemExit("--before needs a build like 2026-12-28e")
+        del args[i:i + 2]
     dry = "--dry-run" in args
     markets = [m for m in ("india", "us") if m in args] or ["india", "us"]
 
@@ -91,7 +114,10 @@ def main():
     import sec_edgar_layer as S
     current = {"india": P.INDIA_PIPELINE_BUILD[:11], "us": S.SEC_LAYER_BUILD[:11]}
     print(f"refresh_stale 2026-12-28 | current builds: india {current['india']}, us {current['us']}")
-    todo = stale_companies(current)
+    if before:
+        print(f"--before {before}: only builds older than {before}, Yahoo-only India rows "
+              f"and new holdings.csv symbols")
+    todo = stale_companies(current, before)
 
     if todo["renamed"]:
         print("\nOld symbols of renamed companies (not refreshed; the new symbol is):")
@@ -118,7 +144,8 @@ def main():
     ok, failed = 0, []
     for mkt in markets:
         lst = todo[mkt]
-        print(f"\n{mkt}: {len(lst)} compan{'y' if len(lst) == 1 else 'ies'} not on {current[mkt]}")
+        print(f"\n{mkt}: {len(lst)} compan{'y' if len(lst) == 1 else 'ies'} "
+              + (f"to refresh (--before {before})" if before else f"not on {current[mkt]}"))
         for i, (tkr, old) in enumerate(lst, 1):
             print(f"[{i}/{len(lst)}] {tkr} ({old})")
             if dry:
