@@ -19,7 +19,7 @@ Requirements: httpx, pdfplumber (fallback only)
 Env: GROQ_API_KEY (fallback only)
 """
 
-INDIA_PIPELINE_BUILD = "2026-12-29a (net revenue for banks and lender NBFCs, interest paid out of revenue and expenses; bank NPAs stored, standalone filing when the consolidated one reports none; bank profit before tax and interest expended stored; no Yahoo years for lenders; SIEMENS from FY2026 and ASTERDM from FY2024, first years of today's business; owners' profit checked against EPS x shares, swapped tags corrected; whole-filing scale errors rescaled when EPS proves them; Yahoo share count when the filings have none; basis rule: consolidated when it covers the latest year and 3+ years; years on the other basis deleted; negative owners' equity not flagged as a data error; old unsourced years deleted after a successful run; bank and insurer book value, profit and revenue tags; no PDF fallback for banks, NBFCs and insurers; parent profit of 0 replaced by total less minority; insurers' 0 dividends stored as not reported; standalone statements for the sum of the parts, kept apart from the main store; dividends paid stored from the cash flow statement; lease payments stored from the cash flow statement; rejected years deleted from the store; UTF-8 output; known year-end changes: ACC and Ambuja from FY2024; no Yahoo fill for a year left out as a short period; year-end month confirmed from the filing; earlier filing used when the latest is missing or empty; parts check only when every part is reported; NSE quote 403 stops after first; integrated filing FY2025+, exact XBRL tags, line-by-line balance sheet, one reporting basis, detailed industry)"
+INDIA_PIPELINE_BUILD = "2026-12-29b (NBFC-format filers labelled Credit Services or Mortgage Finance are lenders whatever the finance-cost share (SBI Card, IFCI); NSE feed failure stores nothing instead of Yahoo-only data; net revenue for banks and lender NBFCs, interest paid out of revenue and expenses; bank NPAs stored, standalone filing when the consolidated one reports none; bank profit before tax and interest expended stored; no Yahoo years for lenders; SIEMENS from FY2026 and ASTERDM from FY2024, first years of today's business; owners' profit checked against EPS x shares, swapped tags corrected; whole-filing scale errors rescaled when EPS proves them; Yahoo share count when the filings have none; basis rule: consolidated when it covers the latest year and 3+ years; years on the other basis deleted; negative owners' equity not flagged as a data error; old unsourced years deleted after a successful run; bank and insurer book value, profit and revenue tags; no PDF fallback for banks, NBFCs and insurers; parent profit of 0 replaced by total less minority; insurers' 0 dividends stored as not reported; standalone statements for the sum of the parts, kept apart from the main store; dividends paid stored from the cash flow statement; lease payments stored from the cash flow statement; rejected years deleted from the store; UTF-8 output; known year-end changes: ACC and Ambuja from FY2024; no Yahoo fill for a year left out as a short period; year-end month confirmed from the filing; earlier filing used when the latest is missing or empty; parts check only when every part is reported; NSE quote 403 stops after first; integrated filing FY2025+, exact XBRL tags, line-by-line balance sheet, one reporting basis, detailed industry)"
 
 import os
 import io
@@ -373,12 +373,24 @@ def fetch_integrated_annual_filings(symbol: str, fy_end_month: int = 3) -> dict:
     return out
 
 
+class NSEFeedUnavailable(RuntimeError):
+    """The NSE feeds failed (network, block page) and gave no filings: not
+    the same as a company with no NSE filings."""
+
+
 def fetch_all_annual_filings(symbol: str) -> dict:
-    """Both NSE feeds merged. The integrated feed wins for any year it has."""
-    old = {}
+    """Both NSE feeds merged. The integrated feed wins for any year it has.
+
+    Raises NSEFeedUnavailable when no filings came back and a feed failed
+    (decided with Yllod, 29 Dec 2026): a DNS failure on both feeds was read
+    as "no filings" and Paytm's NSE years were overwritten with Yahoo-only
+    data. Companies with genuinely no NSE filings (BSE-only, new listings)
+    get answers from both feeds without an error and still go to Yahoo."""
+    old, errors = {}, []
     try:
         old = fetch_annual_filings_all(symbol)
     except Exception as e:
+        errors.append(f"old results feed: {e}")
         print(f"  old results feed failed ({e})")
     months = [_parse_date(v["to_date"]).month
               for slot in old.values() for v in slot.values()
@@ -388,7 +400,10 @@ def fetch_all_annual_filings(symbol: str) -> dict:
     try:
         new = fetch_integrated_annual_filings(symbol, fy_end_month)
     except Exception as e:
+        errors.append(f"integrated feed: {e}")
         print(f"  integrated filing feed failed ({e})")
+    if not old and not new and errors:
+        raise NSEFeedUnavailable("; ".join(str(x)[:160] for x in errors))
     merged = {fy: dict(slot) for fy, slot in old.items()}
     for fy, slot in new.items():
         m = merged.setdefault(fy, {"consolidated": None, "standalone": None})
@@ -1402,14 +1417,21 @@ FIRST_YEAR_REASON = {
 LENDER_FINANCE_COST_SHARE = 0.20
 
 
-def _lender_net_mode(yearly: dict):
+LENDER_LABELS = ("credit services", "mortgage finance")
+
+
+def _lender_net_mode(yearly: dict, industry_label: str = None):
     """("bank" | "lender" | None, note) for a company's NSE years, judged on
     the latest filing and applied to every year, so one company stays on one
     revenue definition. Banks (filings with interest expended) always;
     NBFC-format filers when finance costs are at least 20% of total income
     (Bajaj Finance 35%, PFC 60%, IRFC 73%), not AMCs, brokers or holding
     companies that use the same format (HDFC AMC 0.3%, Angel One 8%, Bajaj
-    Holdings 0.1%, Bajaj Finserv 19%)."""
+    Holdings 0.1%, Bajaj Finserv 19%). An NBFC-format filer labelled
+    'Credit Services' or 'Mortgage Finance' is a lender whatever the share
+    (decided with Yllod, 29 Dec 2026, after the refresh: SBI Card 14.8% and
+    IFCI 19.5% are lenders with large fee income), the same label the DCF's
+    India lender rule uses."""
     nse = [y for y in yearly if yearly[y].get("_facts_found")]
     if not nse:
         return None, None
@@ -1419,6 +1441,11 @@ def _lender_net_mode(yearly: dict):
     if "NBFC" in str(L.get("_file", "")).upper():
         fc, inc = L.get("interest_expense"), L.get("revenue")
         share = (fc / inc) if (fc is not None and inc) else None
+        lab = str(industry_label or "").lower()
+        if fc is not None and any(w in lab for w in LENDER_LABELS):
+            return "lender", (f"net of finance costs (lender: '{industry_label}', finance costs "
+                              + (f"{share*100:.1f}%" if share is not None else "found")
+                              + f" of total income in FY{max(nse)}), every year")
         if share is not None and share >= LENDER_FINANCE_COST_SHARE:
             return "lender", (f"net of finance costs (lender: {share*100:.0f}% of total income "
                               f"in FY{max(nse)}), every year")
@@ -1443,7 +1470,11 @@ def ingest_india_own(ticker: str, basis_override: str = None, save=None) -> bool
     store_ticker = symbol + ".NS"
 
     # ── 1) Filings from both NSE feeds, one reporting basis ─────────────────
-    all_filings = fetch_all_annual_filings(symbol)
+    try:
+        all_filings = fetch_all_annual_filings(symbol)
+    except NSEFeedUnavailable as e:
+        print(f"  ❌ {symbol}: NSE feeds unreachable, nothing stored (stored rows kept): {e}")
+        return False
     first_fy = KNOWN_YEAR_END_CHANGES.get(symbol)
     if first_fy:
         _dropped = sorted((y for y in all_filings if y < first_fy), reverse=True)
@@ -1554,7 +1585,24 @@ def ingest_india_own(ticker: str, basis_override: str = None, save=None) -> bool
     # paid comes out of revenue and expenses, so revenue is net interest
     # income + other income, as Indian brokers and the banks themselves
     # report it, and profit is unchanged.
-    net_mode, net_note = _lender_net_mode(yearly)
+    # Detailed industry for the DCF's industry beta. Industries rarely
+    # change, so the stored labels are reused for 90 days instead of calling
+    # NSE and Yahoo on every nightly run.
+    ind_yahoo = ind_nse_basic = None
+    try:
+        from data_store import get_industry_details
+        cached = get_industry_details(store_ticker)
+    except Exception:
+        cached = None
+    if cached and (cached.get("yahoo") or cached.get("nse_basic")) and cached.get("fresh"):
+        ind_yahoo, ind_nse_basic = cached.get("yahoo"), cached.get("nse_basic")
+        print(f"  industry (stored): yahoo={ind_yahoo!r} nse={ind_nse_basic!r}")
+    else:
+        det = fetch_industry_details(symbol)
+        ind_yahoo, ind_nse_basic = det["yahoo"], det["nse_basic"]
+        print(f"  industry (fetched): yahoo={ind_yahoo!r} nse={ind_nse_basic!r}"
+              + (f" | not found: {det['errors']}" if det["errors"] else ""))
+    net_mode, net_note = _lender_net_mode(yearly, ind_yahoo)
     if net_note:
         print(f"  revenue: {net_note}")
     if net_mode:
@@ -1772,23 +1820,6 @@ def ingest_india_own(ticker: str, basis_override: str = None, save=None) -> bool
 
     sector, industry = fetch_nse_sector(symbol)
 
-    # Detailed industry for the DCF's industry beta. Industries rarely
-    # change, so the stored labels are reused for 90 days instead of calling
-    # NSE and Yahoo on every nightly run.
-    ind_yahoo = ind_nse_basic = None
-    try:
-        from data_store import get_industry_details
-        cached = get_industry_details(store_ticker)
-    except Exception:
-        cached = None
-    if cached and (cached.get("yahoo") or cached.get("nse_basic")) and cached.get("fresh"):
-        ind_yahoo, ind_nse_basic = cached.get("yahoo"), cached.get("nse_basic")
-        print(f"  industry (stored): yahoo={ind_yahoo!r} nse={ind_nse_basic!r}")
-    else:
-        det = fetch_industry_details(symbol)
-        ind_yahoo, ind_nse_basic = det["yahoo"], det["nse_basic"]
-        print(f"  industry (fetched): yahoo={ind_yahoo!r} nse={ind_nse_basic!r}"
-              + (f" | not found: {det['errors']}" if det["errors"] else ""))
     info = {
         "longName":          symbol,
         "sector":            sector,
