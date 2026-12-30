@@ -1,0 +1,65 @@
+name: Overnight Steps
+
+# Runs overnight.py on a GitHub runner, so the laptop can be closed
+# (30 Dec 2026). Every step runs one after another; the outputs come back as
+# one artifact. The concurrency group is shared with the nightly refresh and
+# the full backfill, so GitHub queues them instead of letting two jobs write
+# to Supabase at once (the cause of the 29 Dec statement timeouts).
+
+on:
+  workflow_dispatch: {}
+
+concurrency:
+  group: supabase-writes
+  cancel-in-progress: false
+
+jobs:
+  overnight:
+    runs-on: ubuntu-latest
+    timeout-minutes: 355
+
+    env:
+      DATABASE_URL:   ${{ secrets.DATABASE_URL }}
+      GROQ_API_KEY:   ${{ secrets.GROQ_API_KEY }}
+      FMP_API_KEY:    ${{ secrets.FMP_API_KEY }}
+      SEC_CACHE_DAYS: "0"
+      NSE_CACHE_DAYS: "0"
+
+    steps:
+      - uses: actions/checkout@v5
+
+      - uses: actions/setup-python@v6
+        with:
+          python-version: "3.12"
+
+      - name: Install dependencies
+        run: pip install -r requirements.txt
+
+      - name: Run every remaining step
+        run: python overnight.py
+
+      - name: Upload outputs
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: overnight-outputs
+          path: |
+            overnight_log.txt
+            refresh2.txt
+            refresh_us.txt
+            standalone.txt
+            banks.txt
+            xom.txt
+            tsf_merge_dryrun.txt
+            audit_all.txt
+            reports.txt
+            report_comparison.csv
+            forecasts_proposed.csv
+            snapshot.txt
+            compare.txt
+            compare_defaults_sample.csv
+            compare_full.txt
+            compare_defaults.csv
+            sotp_*.json
+          if-no-files-found: warn
+          retention-days: 30
