@@ -10,8 +10,9 @@ insurers), and prints it on the "revenue:" line.
 
     python refresh_financials.py --list            # show who would be refreshed
     python refresh_financials.py > fin_refresh.txt # refresh them
+    python refresh_financials.py SBICARD IFCI      # refresh only these
 
-Needs india_data_pipeline 2026-12-29a and the matching data_store.
+Needs india_data_pipeline 2026-12-29b and the matching data_store.
 """
 import sys
 import time
@@ -45,11 +46,16 @@ def targets():
 def main():
     build = getattr(P, "INDIA_PIPELINE_BUILD", "?")
     print(f"refresh_financials 2026-12-29 | pipeline {build[:12]}")
-    if not build.startswith("2026-12-29"):
-        print("  stop: india_data_pipeline.py is not build 2026-12-29a or later")
+    if not build.startswith("2026-12-29b"):
+        print("  stop: india_data_pipeline.py is not build 2026-12-29b")
         return
-    tg = targets()
-    print(f"  {len(tg)} Indian financial companies in the store")
+    names = [a.upper() for a in sys.argv[1:] if not a.startswith("--")]
+    if names:
+        tg = [(n if n.endswith(".NS") else n + ".NS", "named") for n in names]
+        print(f"  {len(tg)} companies named on the command line")
+    else:
+        tg = targets()
+        print(f"  {len(tg)} Indian financial companies in the store")
     if "--list" in sys.argv:
         for t, lab in tg:
             print(f"    {t:18} {lab}")
