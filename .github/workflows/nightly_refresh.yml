@@ -130,12 +130,14 @@ jobs:
 
       # Fills yesterday's orders at the next price, marks the book to market,
       # and rebalances once a week. Runs after the DCF snapshot so it trades
-      # the same shortlist the digest shows tonight.
+      # the same shortlist the digest shows tonight. --all runs every book
+      # (shortlist-v1 and, from 3 Jan 2027, shortlist-v2), each on its own
+      # frozen rules.
       - name: Paper portfolio
         if: always()
         env:
           DATABASE_URL: ${{ secrets.DATABASE_URL }}
-        run: python paper_portfolio.py run
+        run: python paper_portfolio.py run --all
 
       # Portfolio monitor runs LAST, so it sees the fresh events, quality
       # snapshots and shareholding written by the steps above.
