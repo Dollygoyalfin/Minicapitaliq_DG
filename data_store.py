@@ -130,6 +130,7 @@ def init_db():
     ALTER TABLE balance_sheets ADD COLUMN IF NOT EXISTS deferred_tax_assets DOUBLE PRECISION;
     ALTER TABLE balance_sheets ADD COLUMN IF NOT EXISTS deferred_tax_liabilities DOUBLE PRECISION;
     ALTER TABLE balance_sheets ADD COLUMN IF NOT EXISTS trade_payables_noncurrent DOUBLE PRECISION;
+    ALTER TABLE balance_sheets ADD COLUMN IF NOT EXISTS equity_method_investments DOUBLE PRECISION;
     ALTER TABLE balance_sheets ADD COLUMN IF NOT EXISTS filing_basis TEXT;
     ALTER TABLE balance_sheets ADD COLUMN IF NOT EXISTS source TEXT;
     ALTER TABLE balance_sheets ADD COLUMN IF NOT EXISTS data_checks TEXT;
@@ -218,6 +219,7 @@ ALTER TABLE balance_sheets ADD COLUMN IF NOT EXISTS current_tax_liabilities DOUB
 ALTER TABLE balance_sheets ADD COLUMN IF NOT EXISTS deferred_tax_assets DOUBLE PRECISION;
 ALTER TABLE balance_sheets ADD COLUMN IF NOT EXISTS deferred_tax_liabilities DOUBLE PRECISION;
 ALTER TABLE balance_sheets ADD COLUMN IF NOT EXISTS trade_payables_noncurrent DOUBLE PRECISION;
+ALTER TABLE balance_sheets ADD COLUMN IF NOT EXISTS equity_method_investments DOUBLE PRECISION;
 ALTER TABLE balance_sheets ADD COLUMN IF NOT EXISTS filing_basis TEXT;
 ALTER TABLE balance_sheets ADD COLUMN IF NOT EXISTS source TEXT;
 ALTER TABLE balance_sheets ADD COLUMN IF NOT EXISTS data_checks TEXT;
@@ -575,8 +577,8 @@ def _upsert_statements_inner(ticker: str, income_df: pd.DataFrame,
                          cash, cpltd, net_ppe, long_term_investments,
                          minority_interest, total_debt, total_equity,
                          accounts_receivable, inventory, accounts_payable,
-                         total_equity_incl_nci, other_bank_balances, current_investments, cwip, loans_current, other_current_financial_assets, other_current_assets, current_tax_assets, other_current_financial_liabilities, other_current_liabilities, provisions_current, current_tax_liabilities, deferred_tax_assets, deferred_tax_liabilities, trade_payables_noncurrent, filing_basis, source, data_checks, gross_npa, net_npa, npa_basis)
-                    VALUES (%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s)
+                         total_equity_incl_nci, other_bank_balances, current_investments, cwip, loans_current, other_current_financial_assets, other_current_assets, current_tax_assets, other_current_financial_liabilities, other_current_liabilities, provisions_current, current_tax_liabilities, deferred_tax_assets, deferred_tax_liabilities, trade_payables_noncurrent, filing_basis, source, data_checks, gross_npa, net_npa, npa_basis, equity_method_investments)
+                    VALUES (%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s)
                     ON CONFLICT (ticker, fiscal_year) DO UPDATE SET
                         current_assets = EXCLUDED.current_assets,
                         current_liabilities = EXCLUDED.current_liabilities,
@@ -610,7 +612,8 @@ def _upsert_statements_inner(ticker: str, income_df: pd.DataFrame,
                         data_checks = EXCLUDED.data_checks,
                         gross_npa = EXCLUDED.gross_npa,
                         net_npa = EXCLUDED.net_npa,
-                        npa_basis = EXCLUDED.npa_basis;
+                        npa_basis = EXCLUDED.npa_basis,
+                        equity_method_investments = EXCLUDED.equity_method_investments;
                 """, (
                     ticker, fy,
                     gv(balance_df, "Total Current Assets", i),
@@ -646,6 +649,7 @@ def _upsert_statements_inner(ticker: str, income_df: pd.DataFrame,
                     gx(balance_df, "Gross NPA", i),
                     gx(balance_df, "Net NPA", i),
                     (meta.get(fy) or {}).get("npa_basis"),
+                    gx(balance_df, "Equity Accounted Holdings", i),
                 ))
 
                 # Cash flow
@@ -773,6 +777,11 @@ def _frames_from_rows(company, income_rows, balance_rows, cashflow_rows):
         # Banks (29 Dec 2026): non-performing assets, for adjusted book value
         "Gross NPA": "gross_npa",
         "Net NPA": "net_npa",
+        # 31 Dec 2026: investments accounted for using the equity method
+        # (subsidiaries at cost in standalone statements). The label has no
+        # word "investments", so endpoints that look for "investments" by
+        # name never pick it up by accident.
+        "Equity Accounted Holdings": "equity_method_investments",
     }) if balance_rows else pd.DataFrame()
 
     cashflow_df = build_df(cashflow_rows, {
