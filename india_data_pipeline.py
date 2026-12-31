@@ -19,7 +19,7 @@ Requirements: httpx, pdfplumber (fallback only)
 Env: GROQ_API_KEY (fallback only)
 """
 
-INDIA_PIPELINE_BUILD = "2026-12-29b (NBFC-format filers labelled Credit Services or Mortgage Finance are lenders whatever the finance-cost share (SBI Card, IFCI); NSE feed failure stores nothing instead of Yahoo-only data; net revenue for banks and lender NBFCs, interest paid out of revenue and expenses; bank NPAs stored, standalone filing when the consolidated one reports none; bank profit before tax and interest expended stored; no Yahoo years for lenders; SIEMENS from FY2026 and ASTERDM from FY2024, first years of today's business; owners' profit checked against EPS x shares, swapped tags corrected; whole-filing scale errors rescaled when EPS proves them; Yahoo share count when the filings have none; basis rule: consolidated when it covers the latest year and 3+ years; years on the other basis deleted; negative owners' equity not flagged as a data error; old unsourced years deleted after a successful run; bank and insurer book value, profit and revenue tags; no PDF fallback for banks, NBFCs and insurers; parent profit of 0 replaced by total less minority; insurers' 0 dividends stored as not reported; standalone statements for the sum of the parts, kept apart from the main store; dividends paid stored from the cash flow statement; lease payments stored from the cash flow statement; rejected years deleted from the store; UTF-8 output; known year-end changes: ACC and Ambuja from FY2024; no Yahoo fill for a year left out as a short period; year-end month confirmed from the filing; earlier filing used when the latest is missing or empty; parts check only when every part is reported; NSE quote 403 stops after first; integrated filing FY2025+, exact XBRL tags, line-by-line balance sheet, one reporting basis, detailed industry)"
+INDIA_PIPELINE_BUILD = "2026-12-31a (investments accounted for using the equity method stored: associates and joint ventures, and subsidiaries at cost in standalone statements; asset managers filing in the NBFC format: revenue = fee income, balance sheet built from the filing (all investments to the bridge, operating lines as working capital, no Yahoo balance sheet or years); NBFC-format filers labelled Credit Services or Mortgage Finance are lenders whatever the finance-cost share (SBI Card, IFCI); NSE feed failure stores nothing instead of Yahoo-only data; net revenue for banks and lender NBFCs, interest paid out of revenue and expenses; bank NPAs stored, standalone filing when the consolidated one reports none; bank profit before tax and interest expended stored; no Yahoo years for lenders; SIEMENS from FY2026 and ASTERDM from FY2024, first years of today's business; owners' profit checked against EPS x shares, swapped tags corrected; whole-filing scale errors rescaled when EPS proves them; Yahoo share count when the filings have none; basis rule: consolidated when it covers the latest year and 3+ years; years on the other basis deleted; negative owners' equity not flagged as a data error; old unsourced years deleted after a successful run; bank and insurer book value, profit and revenue tags; no PDF fallback for banks, NBFCs and insurers; parent profit of 0 replaced by total less minority; insurers' 0 dividends stored as not reported; standalone statements for the sum of the parts, kept apart from the main store; dividends paid stored from the cash flow statement; lease payments stored from the cash flow statement; rejected years deleted from the store; UTF-8 output; known year-end changes: ACC and Ambuja from FY2024; no Yahoo fill for a year left out as a short period; year-end month confirmed from the filing; earlier filing used when the latest is missing or empty; parts check only when every part is reported; NSE quote 403 stops after first; integrated filing FY2025+, exact XBRL tags, line-by-line balance sheet, one reporting basis, detailed industry)"
 
 import os
 import io
@@ -957,6 +957,13 @@ def extract_financials_from_xbrl(xml_bytes: bytes, period_end: date) -> dict:
         "cpltd":                 borrow_cur,       # current borrowings
         "total_debt":            total_debt,       # borrowings; leases are not tagged
         "long_term_investments": investments,
+        # Investments accounted for using the equity method (31 Dec 2026):
+        # associates and joint ventures in consolidated statements; in
+        # standalone statements this is where subsidiaries carried at cost
+        # sit (Grasim: UltraTech, Aditya Birla Capital), on a line of their
+        # own, apart from "Non-current investments". Never stored before, so
+        # the equity bridge left these holdings out.
+        "equity_method_investments": _exact(f, "InvestmentsAccountedForUsingEquityMethod"),
         "accounts_receivable":   receivables,
         "inventory":             inventories,
         "accounts_payable":      payables,
@@ -989,6 +996,25 @@ def extract_financials_from_xbrl(xml_bytes: bytes, period_end: date) -> dict:
         "gross_npa":             gross_npa,
         "net_npa":               net_npa,
         "_bank_filing":          bank_filing,
+        # Asset managers filing in the NBFC (Division III) format (31 Dec
+        # 2026): the lines needed to put revenue on fee income and to build
+        # the balance sheet from the filing. Applied in ingest_india_own only
+        # when the company is an asset manager (_fee_business_mode).
+        "_rev_ops":              _exact(f, "RevenueFromOperations"),
+        "_fee_lines":            _sum_parts(_exact(f, "FeesAndCommissionIncome"),
+                                            _exact(f, "RevenueFromSaleOfServices")),
+        "_nonfee_ops":           _sum_parts(_exact(f, "InterestIncome"),
+                                            _exact(f, "DividendIncome"),
+                                            _exact(f, "RentalIncome"),
+                                            _exact(f, "NetGainOnFairValueChanges"),
+                                            _exact(f, "NetGainOnDerecognitionOfFinancialInstrumentsUnderAmortisedCostCategory")),
+        "_fv_loss":              _exact(f, "NetLossOnFairValueChanges"),
+        "_investments_all":      _exact(f, "Investments"),
+        "_other_fin_assets":     _exact(f, "OtherFinancialAssets"),
+        "_other_nonfin_assets":  _exact(f, "OtherNonFinancialAssets"),
+        "_other_fin_liab":       _exact(f, "OtherFinancialLiabilities"),
+        "_other_nonfin_liab":    _exact(f, "OtherNonFinancialLiabilities"),
+        "_provisions":           _exact(f, "Provisions"),
         # Diagnostics
         "_format":               ("bank" if is_bank else "insurer" if is_insurer
                                   else "nbfc" if is_nbfc else "corporate"),
@@ -1455,6 +1481,89 @@ def _lender_net_mode(yearly: dict, industry_label: str = None):
     return None, None
 
 
+FEE_SHARE_MIN = 0.50       # fee income / revenue from operations, latest year
+
+
+def _fee_revenue(d: dict):
+    """(fee income, how) for one year of an NBFC-format filer: the explicit
+    fee lines (fees and commission, sale of services) when reported, else
+    revenue from operations less its investment lines (interest, dividends,
+    rent, fair value gains). (None, reason) when neither can be built."""
+    fee = d.get("_fee_lines")
+    if fee:
+        return fee, "fees and commission + sale of services"
+    ro, nf = d.get("_rev_ops"), d.get("_nonfee_ops")
+    if ro:
+        return ro - (nf or 0), "revenue from operations less interest, dividends, rent and fair value gains"
+    return None, "no fee or revenue-from-operations line"
+
+
+def _fee_business_mode(yearly: dict, industry_labels) -> tuple:
+    """(True, note) for an asset manager filing in the NBFC format (decided
+    with Yllod, 31 Dec 2026): revenue is fee income only, because the
+    investments that earn the other income are added in the equity bridge;
+    and the balance sheet is built from the filing, since this format has
+    no current / non-current split (Yahoo's current assets had been mixed in,
+    and only Yahoo's short-term slice of the investments reached the bridge:
+    HDFC AMC 2,530 of 9,362 cr). Holding companies with the same label fail
+    the fee-share test (their income is dividends and gains)."""
+    nse = [y for y in yearly if yearly[y].get("_facts_found")]
+    if not nse:
+        return False, None
+    L = yearly[max(nse)]
+    if "NBFC" not in str(L.get("_file", "")).upper():
+        return False, None
+    labels = " ".join(str(x or "") for x in industry_labels).lower()
+    if "asset management" not in labels:
+        return False, None
+    fee, _how = _fee_revenue(L)
+    ro = L.get("_rev_ops") or L.get("revenue")
+    share = (fee / ro) if (fee and ro) else 0
+    if share < FEE_SHARE_MIN:
+        return False, (f"NBFC-format asset-management label, fee income {share*100:.0f}% of "
+                       f"revenue from operations: a holding company, revenue kept as filed")
+    return True, (f"asset manager (NBFC format): revenue = fee income ({share*100:.0f}% of revenue "
+                  f"from operations in FY{max(nse)}); balance sheet from the filing, all "
+                  f"investments to the equity bridge")
+
+
+def _apply_fee_business(d: dict) -> str:
+    """Put one NSE year of an asset manager on fee revenue and a filing-built
+    balance sheet. Working capital is the operating lines only: receivables,
+    other financial and non-financial assets, current tax; payables, other
+    non-financial liabilities, provisions, current tax. Left out: investments
+    (all to the bridge), fixed and intangible assets, right-of-use assets,
+    deferred tax, and other financial liabilities, which in this format hold
+    the lease liabilities (deducted as debt in the bridge) and unclaimed
+    dividends. Returns a note, or "" when the year cannot be converted."""
+    fee, how = _fee_revenue(d)
+    if fee is None:
+        return ""
+    d["revenue"] = fee
+    if d.get("total_expenses") is not None and d.get("_fv_loss"):
+        d["total_expenses"] = d["total_expenses"] - d["_fv_loss"]
+    if d.get("_investments_all") is not None:
+        d["long_term_investments"] = d["_investments_all"]
+        d["current_investments"] = None
+        d["other_current_financial_assets"] = d.get("_other_fin_assets")
+        d["other_current_assets"] = d.get("_other_nonfin_assets")
+        d["other_current_financial_liabilities"] = None
+        d["other_current_liabilities"] = d.get("_other_nonfin_liab")
+        d["provisions_current"] = d.get("_provisions")
+        d["loans_current"] = None
+        d["inventory"] = None
+        ca = [d.get(k) for k in ("cash", "other_bank_balances", "accounts_receivable",
+                                 "other_current_financial_assets", "other_current_assets",
+                                 "current_tax_assets")]
+        cl = [d.get(k) for k in ("accounts_payable", "other_current_liabilities",
+                                 "provisions_current", "current_tax_liabilities")]
+        d["current_assets"] = sum(v for v in ca if v is not None) if any(v is not None for v in ca) else None
+        d["current_liabilities"] = sum(v for v in cl if v is not None) if any(v is not None for v in cl) else None
+        d["cpltd"] = None
+    d["_source"] = d.get("_source", "") + f"; revenue = fee income ({how})"
+    return how
+
+
 def ingest_india_own(ticker: str, basis_override: str = None, save=None) -> bool:
     """Ingest one company from NSE filings into the store.
 
@@ -1625,6 +1734,22 @@ def ingest_india_own(ticker: str, basis_override: str = None, save=None) -> bool
         if no_interest:
             print(f"  ⚠ FY{no_interest}: no interest paid in the filing, so the year cannot be "
                   f"put on net revenue; left out")
+    fee_mode, fee_note = (False, None) if net_mode else _fee_business_mode(yearly, (ind_yahoo, ind_nse_basic))
+    if fee_note:
+        print(f"  revenue: {fee_note}")
+    if fee_mode:
+        no_fee = []
+        for fy in sorted(yearly, reverse=True):
+            if not yearly[fy].get("_facts_found"):
+                continue
+            if not _apply_fee_business(yearly[fy]):
+                no_fee.append(fy)
+        for fy in no_fee:
+            del yearly[fy]
+            short_years.add(fy)
+        if no_fee:
+            print(f"  ⚠ FY{no_fee}: no fee or revenue-from-operations line, so the year cannot be "
+                  f"put on fee revenue; left out")
 
     # ── 2) yfinance: only for years no NSE filing covers, or to fill a
     #    balance sheet an NSE year lacks. yfinance reports consolidated
@@ -1645,9 +1770,10 @@ def ingest_india_own(ticker: str, basis_override: str = None, save=None) -> bool
                     # for it would not be a comparable 12-month year.
                     refused.append(fy)
                     continue
-                if fy not in yearly and net_mode:
+                if fy not in yearly and (net_mode or fee_mode):
                     # Yahoo's revenue definition for a lender cannot be matched
-                    # to net revenue, so it would mix definitions.
+                    # to net revenue (nor an asset manager's to fee income),
+                    # so it would mix definitions.
                     refused.append(fy)
                     continue
                 if fy not in yearly:
@@ -1656,7 +1782,11 @@ def ingest_india_own(ticker: str, basis_override: str = None, save=None) -> bool
                         d["_basis"] = "consolidated (yfinance)"
                         yearly[fy] = d
                         added.append(fy)
-                elif not yearly[fy].get("current_assets") and d.get("current_assets"):
+                elif (not yearly[fy].get("current_assets") and d.get("current_assets")
+                      and not fee_mode):
+                    # never for an asset manager: Yahoo's current assets and
+                    # short-term investments do not fit its filing-built
+                    # balance sheet (31 Dec 2026)
                     for k in _BS_FIELDS:
                         if yearly[fy].get(k) is None and d.get(k) is not None:
                             yearly[fy][k] = d[k]
@@ -1667,6 +1797,7 @@ def ingest_india_own(ticker: str, basis_override: str = None, save=None) -> bool
             if refused:
                 print(f"  yfinance: not used for FY{sorted(refused, reverse=True)} "
                       + ("(lender: Yahoo's revenue is not on the net definition)" if net_mode
+                         else "(asset manager: Yahoo's revenue is not fee income)" if fee_mode
                          else "(short or pre-change year)"))
             if filled:
                 print(f"  yfinance: balance sheet filled for FY{sorted(filled, reverse=True)}")
@@ -1739,6 +1870,7 @@ def ingest_india_own(ticker: str, basis_override: str = None, save=None) -> bool
         "Current Portion Of Long Term Debt": row("cpltd"),
         "Net PPE":                           row("net_ppe"),
         "Long Term Investments":             row("long_term_investments"),
+        "Equity Accounted Holdings":         row("equity_method_investments"),
         "Minority Interest":                 row("minority_interest"),
         "Total Debt":                        row("total_debt"),
         "Total Stockholders Equity":         row("total_equity"),
