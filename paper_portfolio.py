@@ -15,17 +15,27 @@ How it stays honest - each of these closes a way paper results usually lie:
      price recorded before the signal existed - the most common way a
      backtest flatters itself.
 
-  3. Costs are charged. 0.25% per side by default: STT, exchange and SEBI
-     charges, stamp duty, GST on brokerage, and some slippage. Small per
-     trade, large over a year of weekly rebalancing.
+  3. Costs are charged. Books from 2026-12-31b on pay itemised Indian costs
+     (Yllod, 31 Dec 2026): zero brokerage on delivery; STT 0.1% each side;
+     stamp duty 0.015% on buys; NSE transaction charge 0.00297%, SEBI fee
+     Rs 10 per crore and IPFT Rs 10 per crore each side; GST 18% on those
+     fees; DP charge Rs 15.34 per stock sold; slippage 0.10% each side.
+     The rates are frozen with the book. Older books keep their flat
+     0.25% per side.
+
+  3b. Dividends are cash (Yllod, 31 Dec 2026): shares held before the
+     ex-date earn the dividend on the ex-date, from the corporate-actions
+     calendar, in every book (accounting, like bonuses). Gross, before tax,
+     the way the Nifty 50 TRI counts them.
 
   4. Rules are frozen per book. The rules are stored with the book when it
      starts. Change them and you must start a NEW book under a new name -
      the old one keeps its record. Tweaking rules on a running book until it
      looks good is how every paper trader convinces themselves.
 
-  5. Scored against the market. Every figure is shown next to an equal-weight
-     index of the same universe over the same dates, built from the mean of
+  5. Scored against the market: the Nifty 50 Total Return Index (dividends
+     reinvested) over the same dates when it is stored (tri-update), and an
+     equal-weight index of the same universe, built from the mean of
      per-stock returns.
 
   6. The valuation model is on the record (31 Dec 2026). Each trade stores
@@ -50,6 +60,7 @@ Usage:
     python paper_portfolio.py trades [--book NAME]
     python paper_portfolio.py new-book NAME       # start a book under new rules
     python paper_portfolio.py reset NAME          # only if nothing has filled yet
+    python paper_portfolio.py tri-update          # store Nifty 50 TRI closes (niftyindices.com)
 """
 
 import sys
@@ -66,13 +77,32 @@ if hasattr(sys.stdout, "reconfigure"):
 
 from data_store import _conn
 
-PAPER_BUILD = ("2026-12-31a (DCF build, upside and the exact failed test recorded "
+PAPER_BUILD = ("2026-12-31b (new books charge itemised Indian costs: zero "
+               "brokerage on delivery, STT, stamp duty, exchange, SEBI and IPFT fees, "
+               "GST, DP charge per sale, slippage; dividends credited on the ex-date "
+               "in every book; time-weighted return, XIRR of the money in trades and "
+               "the Nifty 50 TRI in the report; "
+               "2026-12-31a: DCF build, upside and the exact failed test recorded "
                "on every trade; model changes shown in the report; new books fill "
                "at the next daily close and check the stop every run; positions "
                "adjusted for bonuses and splits; invested-part and per-trade "
                "excess reported; --all runs every book; UTF-8 output)")
 
 DEFAULT_BOOK = "shortlist-v1"
+
+# Itemised Indian costs for equity delivery on NSE (31 Dec 2026). Sources:
+# NSE / broker charge sheets (STT 0.1% buy and sell; stamp duty 0.015% buy;
+# NSE transaction 0.00297%; SEBI Rs 10/crore; IPFT Rs 10/crore; GST 18% on
+# brokerage + exchange + SEBI fees); DP charge Rs 15.34 per stock per sale
+# day (CDSL + broker, GST included); brokerage 0 on delivery (Yllod's
+# choice); slippage 0.10% per side is an assumption. Percentages are of
+# trade value; rupee amounts are per order or per sale.
+INDIA_DELIVERY_COSTS = {
+    "brokerage_pct": 0.0, "brokerage_per_order": 0.0,
+    "stt_pct": 0.1, "stamp_buy_pct": 0.015, "exchange_pct": 0.00297,
+    "sebi_pct": 0.0001, "ipft_pct": 0.0001, "gst_pct": 18.0,
+    "dp_per_sale": 15.34, "slippage_pct": 0.10,
+}
 
 # The rules for a NEW book. An existing book always uses the rules it was
 # created with - changing these values does not touch a running book.
@@ -85,7 +115,8 @@ DEFAULT_RULES = {
                                       # fall out of the top 20, which stops
                                       # the book churning on small rank moves
     "stop_loss_pct":     -20,         # exit a position down 20% from entry
-    "cost_per_side_pct": 0.25,
+    "cost_per_side_pct": 0.25,        # flat rate; books with "costs" below use the itemised costs
+    "costs":             INDIA_DELIVERY_COSTS,
     "min_quality":       65,
     "min_dcf_upside":    0.0,
     "require_dcf":       True,        # buy only names with a current DCF.
@@ -157,6 +188,13 @@ def init_tables():
                 ALTER TABLE paper_positions ADD COLUMN IF NOT EXISTS exit_detail JSONB;
                 ALTER TABLE paper_positions ADD COLUMN IF NOT EXISTS adjustments JSONB;
                 ALTER TABLE paper_books ADD COLUMN IF NOT EXISTS model_at_start TEXT;
+                -- 31 Dec 2026: Nifty 50 Total Return Index closes (benchmark)
+                CREATE TABLE IF NOT EXISTS index_tri (
+                    index_name TEXT NOT NULL,
+                    date       DATE NOT NULL,
+                    tri        DOUBLE PRECISION NOT NULL,
+                    PRIMARY KEY (index_name, date)
+                );
             """)
         conn.commit()
     finally:
@@ -235,16 +273,53 @@ def _last_price(cur, ticker, source="weekly"):
 
 
 # ── Pure maths (tested without a database) ───────────────────────────────────
+def cost_spec(R):
+    """The book's cost rule: the itemised dict (books from 2026-12-31b) or
+    the flat percentage per side (older books)."""
+    c = R.get("costs")
+    return c if isinstance(c, dict) else float(R["cost_per_side_pct"])
+
+
+def _var_rate(spec, side):
+    """Costs that scale with trade value, as a fraction, for 'buy' or 'sell'."""
+    if not isinstance(spec, dict):
+        return spec / 100
+    fees = spec["exchange_pct"] + spec["sebi_pct"] + spec["ipft_pct"]
+    gst = spec["gst_pct"] / 100
+    pct = (spec["slippage_pct"] + spec["stt_pct"] + spec["brokerage_pct"] * (1 + gst)
+           + spec["exchange_pct"] * (1 + gst) + spec["sebi_pct"] * (1 + gst) + spec["ipft_pct"])
+    if side == "buy":
+        pct += spec["stamp_buy_pct"]
+    return pct / 100
+
+
+def _fixed(spec, side):
+    """Rupee costs per order: brokerage per order (+GST); DP charge per sale."""
+    if not isinstance(spec, dict):
+        return 0.0
+    f = spec["brokerage_per_order"] * (1 + spec["gst_pct"] / 100)
+    return f + (spec["dp_per_sale"] if side == "sell" else 0.0)
+
+
+def trade_costs(side, qty, price, spec):
+    """Rupees paid on one order (slippage included), for the trade record."""
+    v = qty * price
+    return v * _var_rate(spec, side) + (_fixed(spec, side) if qty else 0.0)
+
+
 def fill_buy(reserved, price, cost_pct):
     """Integer shares - Indian cash equities do not trade in fractions.
+    cost_pct is the flat % per side (older books) or the itemised dict.
     Returns (qty, cash_returned)."""
-    per_share = price * (1 + cost_pct / 100)
-    qty = int(math.floor(reserved / per_share)) if per_share > 0 else 0
-    return qty, reserved - qty * per_share
+    per_share = price * (1 + _var_rate(cost_pct, "buy"))
+    fixed = _fixed(cost_pct, "buy")
+    qty = int(math.floor((reserved - fixed) / per_share)) if per_share > 0 and reserved > fixed else 0
+    spent = qty * per_share + (fixed if qty else 0.0)
+    return qty, reserved - spent
 
 
 def fill_sell(qty, price, cost_pct):
-    return qty * price * (1 - cost_pct / 100)
+    return qty * price * (1 - _var_rate(cost_pct, "sell")) - (_fixed(cost_pct, "sell") if qty else 0.0)
 
 
 def max_drawdown(navs):
@@ -282,11 +357,65 @@ def action_factor(kind, title):
     return None
 
 
-def trade_return(entry, exit_, cost_pct):
-    """Return of one round trip after costs on both sides."""
+def trade_return(entry, exit_, cost_pct, qty=None, dividends=0.0):
+    """Return of one round trip after costs on both sides (and dividends
+    received, in rupees, when qty is given)."""
     if not entry or not exit_:
         return None
-    return (exit_ * (1 - cost_pct / 100)) / (entry * (1 + cost_pct / 100)) - 1
+    if qty:
+        paid = qty * entry * (1 + _var_rate(cost_pct, "buy")) + _fixed(cost_pct, "buy")
+        got = fill_sell(qty, exit_, cost_pct) + (dividends or 0.0)
+        return got / paid - 1 if paid else None
+    return (exit_ * (1 - _var_rate(cost_pct, "sell"))) / (entry * (1 + _var_rate(cost_pct, "buy"))) - 1
+
+
+def dividend_per_share(title):
+    """Rupees per share from an NSE dividend subject, all parts added:
+      "Dividend - Rs 11 Per Share"                              -> 11.0
+      "Final Dividend - Rs 2.50 Per Share"                      -> 2.5
+      "Interim Dividend - Re 0.50 Per Share"                    -> 0.5
+      "Special Dividend - Rs 20 Per Share And Final Dividend - Rs 10 Per Share" -> 30.0
+      "Bonus 1:1 And Dividend - Rs 2 Per Share"                 -> 2.0
+    Only the parts that say "dividend" are read, so the face values in
+    "Face Value Split - From Rs 10/- Per Share To Rs 2/- Per Share" never count.
+    None when no amount per share can be read."""
+    t = (title or "").lower().replace(",", "")
+    vals = []
+    for part in re.split(r"\band\b|;|/(?!-)", t):
+        if "dividend" not in part:
+            continue
+        m = re.search(r"(?:rs\.?|re\.?|₹|inr)\s*(\d+(?:\.\d+)?)\s*(?:/-)?\s*(?:per|/)\s*(?:equity\s*)?share", part)
+        if m:
+            vals.append(float(m.group(1)))
+    return sum(vals) if vals and sum(vals) > 0 else None
+
+
+def xirr(flows, guess=0.1):
+    """Annualised internal rate of return of dated cash flows [(date, amount)]
+    (money put in negative, money taken out positive). None if it cannot be
+    solved (no sign change, or under 30 days)."""
+    flows = [(d, a) for d, a in flows if a]
+    if len(flows) < 2 or not (any(a < 0 for _, a in flows) and any(a > 0 for _, a in flows)):
+        return None
+    d0 = min(d for d, _ in flows)
+    if (max(d for d, _ in flows) - d0).days < 30:
+        return None
+    def npv(r):
+        return sum(a / (1 + r) ** ((d - d0).days / 365.0) for d, a in flows)
+    lo, hi = -0.99, 10.0
+    f_lo, f_hi = npv(lo), npv(hi)
+    if f_lo * f_hi > 0:
+        return None
+    for _ in range(200):
+        mid = (lo + hi) / 2
+        f_mid = npv(mid)
+        if abs(f_mid) < 1e-7:
+            break
+        if f_lo * f_mid < 0:
+            hi, f_hi = mid, f_mid
+        else:
+            lo, f_lo = mid, f_mid
+    return (lo + hi) / 2
 
 
 # ── Bonuses and splits ───────────────────────────────────────────────────────
@@ -310,7 +439,7 @@ def adjust_corporate_actions(cur, book, today, log):
     suspicious = set()
     for pid, tkr, ed, ep, qty, adj in positions:
         adj = adj if isinstance(adj, list) else (json.loads(adj) if adj else [])
-        done = {a.get("event_date") for a in adj}
+        done = {a.get("event_date") for a in adj if a.get("kind") in ("bonus", "split")}
         events = []
         if have_calendar:
             cur.execute("""SELECT event_date, kind, title FROM event_calendar
@@ -357,6 +486,70 @@ def adjust_corporate_actions(cur, book, today, log):
                                f"back until it is checked")
                     break
     return suspicious
+
+
+# ── Dividends (31 Dec 2026, Yllod: on the ex-date, every book) ───────────────
+def _qty_on(qty_now, adj, day):
+    """Shares entitled to a dividend with ex-date `day`: today's quantity with
+    bonuses/splits on or after that day undone (bonus shares are allotted after
+    the record date, so a bonus on the same ex-date does not get the dividend)."""
+    q = qty_now
+    for a in sorted((a for a in adj if a.get("kind") in ("bonus", "split") and a.get("applied")),
+                    key=lambda a: a["event_date"], reverse=True):
+        if a["event_date"] >= str(day):
+            q = a.get("qty_before", q)
+    return q
+
+
+def credit_dividends(cur, book, today, log):
+    """Cash for every ex-dividend date a position was held through: bought
+    before the ex-date, still held on it (a sale on or after the ex-date
+    keeps the dividend). Each (position, ex-date) is credited once and
+    recorded in `adjustments`; dividends whose amount cannot be read are
+    logged, not guessed. Returns the rupees credited this run."""
+    cur.execute("SELECT to_regclass('event_calendar') IS NOT NULL")
+    if not cur.fetchone()[0]:
+        return 0.0
+    cur.execute("""SELECT id, ticker, entry_date, qty, exit_date, adjustments
+                   FROM paper_positions
+                   WHERE book=%s AND entry_date IS NOT NULL AND qty > 0
+                     AND status IN ('open','pending_sell','closed')""", (book,))
+    total = 0.0
+    for pid, tkr, ed, qty, xd, adj in cur.fetchall():
+        adj = adj if isinstance(adj, list) else (json.loads(adj) if adj else [])
+        done = {a.get("event_date") for a in adj if a.get("kind") == "dividend"}
+        last = min(xd, today) if xd else today
+        cur.execute("""SELECT event_date, title FROM event_calendar
+                       WHERE ticker=%s
+                         AND (kind='ex_dividend' OR (kind IN ('bonus','split','rights','buyback')
+                                                     AND title ILIKE '%%dividend%%'))
+                         AND event_date > %s AND event_date <= %s
+                       ORDER BY event_date""", (tkr, ed, last))
+        changed = False
+        for evd, title in cur.fetchall():
+            if str(evd) in done:
+                continue
+            short = tkr.replace(".NS", "")
+            dps = dividend_per_share(title)
+            if not dps:
+                adj.append({"event_date": str(evd), "kind": "dividend", "title": title,
+                            "applied": False, "why": "amount per share could not be read"})
+                log.append(f"⚠ {short}: dividend on {evd} ('{title}'): amount not read, "
+                           f"not credited; check it by hand")
+                changed = True
+                continue
+            q = _qty_on(qty, adj, evd)
+            amt = round(q * dps, 2)
+            adj.append({"event_date": str(evd), "kind": "dividend", "title": title,
+                        "dps": dps, "qty": q, "amount": amt, "credited_on": str(today),
+                        "applied": True})
+            total += amt
+            changed = True
+            log.append(f"💰 {short}: dividend ₹{dps:g} x {q} = ₹{amt:,.2f} (ex-date {evd})")
+        if changed:
+            cur.execute("UPDATE paper_positions SET adjustments=%s WHERE id=%s",
+                        (json.dumps(adj), pid))
+    return total
 
 
 # ── Why a stock is or is not on the shortlist ────────────────────────────────
@@ -446,12 +639,14 @@ def run(book: str = DEFAULT_BOOK, force: bool = False, dry_run: bool = False):
             cur.execute("SET statement_timeout = '120s'")
             b = _get_book(cur, book)
             R = b["rules"]
-            cost = R["cost_per_side_pct"]
+            cost = cost_spec(R)
             src = _rule(R, "fill_prices")
             cash = float(b["cash"])
 
             # 0. Bonuses and splits (every book: accounting, not a rule)
             suspicious = adjust_corporate_actions(cur, book, today, log)
+            # 0b. Dividends on the ex-date (every book: accounting)
+            cash += credit_dividends(cur, book, today, log)
 
             # 1. Fill pending orders at the next bar after the order date
             cur.execute("""SELECT id, ticker, status, order_date, reserved, qty,
@@ -658,6 +853,143 @@ def all_books():
         conn.close()
 
 
+# ── Nifty 50 Total Return Index (31 Dec 2026) ────────────────────────────────
+TRI_INDEX = "NIFTY 50"
+TRI_URL = "https://www.niftyindices.com/Backpage.aspx/getTotalReturnIndexString"
+TRI_HEADERS = {
+    "User-Agent": ("Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 "
+                   "(KHTML, like Gecko) Chrome/124.0 Safari/537.36"),
+    "Content-Type": "application/json; charset=UTF-8",
+    "Accept": "application/json, text/javascript, */*; q=0.01",
+    "Origin": "https://www.niftyindices.com",
+    "Referer": "https://www.niftyindices.com/reports/historical-data",
+    "X-Requested-With": "XMLHttpRequest",
+}
+
+
+def parse_tri_rows(payload):
+    """Pure function. niftyindices' answer {"d": "<json list>"} -> [(date, tri)].
+    Accepts the date as 'Date' or 'HistoricalDate' ('01 Apr 2026' or
+    '01-Apr-2026') and the value as 'TotalReturnsIndex' or 'TRI'."""
+    from datetime import datetime
+    raw = payload.get("d") if isinstance(payload, dict) else payload
+    rows = json.loads(raw) if isinstance(raw, str) else (raw or [])
+    out = []
+    for r in rows:
+        ds = (r.get("Date") or r.get("HistoricalDate") or "").strip()
+        v = r.get("TotalReturnsIndex") or r.get("TRI") or r.get("TotalReturnIndex")
+        d = None
+        for fmt in ("%d %b %Y", "%d-%b-%Y", "%d %b %y", "%Y-%m-%d"):
+            try:
+                d = datetime.strptime(ds, fmt).date()
+                break
+            except ValueError:
+                continue
+        try:
+            v = float(str(v).replace(",", ""))
+        except (TypeError, ValueError):
+            v = None
+        if d and v and v > 0:
+            out.append((d, v))
+    return out
+
+
+def _parse_or_explain(payload):
+    rows = parse_tri_rows(payload)
+    if not rows:
+        raw = payload.get("d") if isinstance(payload, dict) else payload
+        try:
+            got = json.loads(raw) if isinstance(raw, str) else (raw or [])
+        except Exception:
+            got = []
+        if got:
+            keys = list(got[0].keys()) if isinstance(got[0], dict) else type(got[0]).__name__
+            raise RuntimeError(f"answer had {len(got)} rows but none could be read; "
+                               f"first row's fields: {keys}")
+    return rows
+
+
+def _tri_post(start, end):
+    body = {"cinfo": json.dumps({"name": TRI_INDEX, "startDate": f"{start:%d-%b-%Y}",
+                                 "endDate": f"{end:%d-%b-%Y}", "indexName": TRI_INDEX})}
+    errors = []
+    try:
+        import httpx
+        with httpx.Client(headers=TRI_HEADERS, timeout=60, follow_redirects=True) as c:
+            c.get("https://www.niftyindices.com/reports/historical-data")
+            r = c.post(TRI_URL, json=body)
+            r.raise_for_status()
+            return _parse_or_explain(r.json())
+    except Exception as e:
+        errors.append(f"httpx: {str(e)[:120]}")
+    try:
+        import cloudscraper                     # optional: Cloudflare challenge
+        sc = cloudscraper.create_scraper()
+        sc.get("https://www.niftyindices.com/reports/historical-data", headers=TRI_HEADERS)
+        r = sc.post(TRI_URL, json=body, headers=TRI_HEADERS, timeout=60)
+        r.raise_for_status()
+        return _parse_or_explain(r.json())
+    except ImportError:
+        errors.append("cloudscraper not installed")
+    except Exception as e:
+        errors.append(f"cloudscraper: {str(e)[:120]}")
+    raise RuntimeError("; ".join(errors))
+
+
+def update_tri():
+    """Store Nifty 50 TRI closes from 14 days before the oldest book to today,
+    in chunks of under a year. Failure is reported, never fatal: the report
+    then falls back to the equal-weight index alone."""
+    init_tables()
+    conn = _conn()
+    try:
+        with conn.cursor() as cur:
+            cur.execute("SELECT MIN(start_date) FROM paper_books")
+            first = cur.fetchone()[0] or date.today() - timedelta(days=365)
+            cur.execute("SELECT MAX(date) FROM index_tri WHERE index_name=%s", (TRI_INDEX,))
+            have = cur.fetchone()[0]
+            start = (have + timedelta(days=1)) if have else first - timedelta(days=14)
+            end_all = date.today()
+            n = 0
+            while start <= end_all:
+                end = min(start + timedelta(days=360), end_all)
+                try:
+                    rows = _tri_post(start, end)
+                except Exception as e:
+                    print(f"  Nifty 50 TRI: fetch failed for {start} to {end} ({e}); "
+                          f"the report uses the equal-weight index only")
+                    break
+                for d, v in rows:
+                    cur.execute("""INSERT INTO index_tri (index_name, date, tri) VALUES (%s,%s,%s)
+                                   ON CONFLICT (index_name, date) DO UPDATE SET tri=EXCLUDED.tri""",
+                                (TRI_INDEX, d, v))
+                n += len(rows)
+                start = end + timedelta(days=1)
+        conn.commit()
+    finally:
+        conn.close()
+    print(f"  Nifty 50 TRI: {n} closes stored")
+    return n
+
+
+def tri_return(cur, start, end, max_gap_days=7):
+    """Nifty 50 TRI return from the close on/before `start` to the close
+    on/before `end`; None when either close is missing or more than a week
+    away from its date."""
+    cur.execute("SELECT to_regclass('index_tri') IS NOT NULL")
+    if not cur.fetchone()[0]:
+        return None
+    levels = []
+    for d in (start, end):
+        cur.execute("""SELECT date, tri FROM index_tri WHERE index_name=%s AND date <= %s
+                       ORDER BY date DESC LIMIT 1""", (TRI_INDEX, d))
+        r = cur.fetchone()
+        if not r or (d - r[0]).days > max_gap_days:
+            return None
+        levels.append(r[1])
+    return levels[1] / levels[0] - 1
+
+
 # ── Reporting ────────────────────────────────────────────────────────────────
 def _benchmark(cur, market, start, end):
     """Equal-weight index of the universe from `start` to `end`, from the mean
@@ -725,7 +1057,8 @@ def picks_vs_market(trades, index, cost_pct):
     the book held does not dilute it."""
     rows = []
     for t in trades:
-        r = trade_return(t["entry_price"], t["exit_price"], cost_pct)
+        r = trade_return(t["entry_price"], t["exit_price"], cost_pct,
+                         qty=t.get("qty"), dividends=t.get("dividends", 0.0))
         a, b = _level_on(index, t["entry_date"]), _level_on(index, t["exit_date"])
         m = (b / a - 1) if (a and b) else None
         rows.append(dict(t, return_pct=round(r * 100, 2) if r is not None else None,
@@ -769,20 +1102,29 @@ def report_data(book: str = DEFAULT_BOOK):
                                  "Run `python paper_portfolio.py run` to start one."}
             R = b["rules"]
             src = _rule(R, "fill_prices")
-            cost = R["cost_per_side_pct"]
+            cost = cost_spec(R)
             cur.execute("""SELECT date, nav, cash FROM paper_nav WHERE book=%s
                            ORDER BY date""", (book,))
             nav_rows = cur.fetchall()
             navs = [(d, n) for d, n, _c in nav_rows]
             cur.execute("""SELECT ticker, status, entry_date, entry_price, qty,
                                   exit_date, exit_price, entry_reason, exit_reason,
-                                  reserved, order_date
+                                  reserved, order_date, adjustments
                            FROM paper_positions WHERE book=%s
                            ORDER BY COALESCE(entry_date, order_date)""", (book,))
             pos = cur.fetchall()
 
             open_rows, closed, for_picks = [], [], []
-            for (tkr, st, ed, ep, q, xd, xp, er, xr, res, od) in pos:
+            flows = []          # money into and out of trades, for XIRR
+            div_total = 0.0
+            for (tkr, st, ed, ep, q, xd, xp, er, xr, res, od, adj) in pos:
+                adj = adj if isinstance(adj, list) else (json.loads(adj) if adj else [])
+                divs = [a for a in adj if a.get("kind") == "dividend" and a.get("applied")]
+                div_amt = sum(a["amount"] for a in divs)
+                div_total += div_amt
+                if ed and ep and q and st in ("open", "pending_sell", "closed"):
+                    flows.append((ed, -(q * ep * (1 + _var_rate(cost, "buy")) + _fixed(cost, "buy"))))
+                    flows += [(date.fromisoformat(a["event_date"]), a["amount"]) for a in divs]
                 if st in ("open", "pending_sell"):
                     lp = _last_price(cur, tkr, src)
                     px = lp[1] if lp else ep
@@ -794,18 +1136,25 @@ def report_data(book: str = DEFAULT_BOOK):
                         "exit_reason": xr if st == "pending_sell" else None})
                     if ep and lp:
                         for_picks.append({"ticker": tkr, "entry_date": ed, "exit_date": lp[0],
-                                          "entry_price": ep, "exit_price": px, "open": True})
+                                          "entry_price": ep, "exit_price": px, "open": True,
+                                          "qty": q, "dividends": div_amt})
+                        flows.append((lp[0], fill_sell(q, px, cost)))
                 elif st == "pending_buy":
                     open_rows.append({
                         "ticker": tkr, "status": st, "reserved": round(res),
                         "order_date": str(od), "why_bought": er})
                 elif st == "closed" and ep and xp:
+                    _r = trade_return(ep, xp, cost, qty=q, dividends=div_amt)
                     closed.append({
                         "ticker": tkr, "entry_date": str(ed), "exit_date": str(xd),
                         "return_pct": round((xp / ep - 1) * 100, 1),
+                        "return_after_costs_pct": round(_r * 100, 2) if _r is not None else None,
+                        "dividends": round(div_amt, 2),
                         "why_sold": xr})
                     for_picks.append({"ticker": tkr, "entry_date": ed, "exit_date": xd,
-                                      "entry_price": ep, "exit_price": xp, "open": False})
+                                      "entry_price": ep, "exit_price": xp, "open": False,
+                                      "qty": q, "dividends": div_amt})
+                    flows.append((xd, fill_sell(q, xp, cost)))
 
             start_cap = float(R["start_capital"])
             nav_now = navs[-1][1] if navs else start_cap
@@ -819,6 +1168,7 @@ def report_data(book: str = DEFAULT_BOOK):
             index = equal_weight_index(df_p) if df_p is not None else {}
             pick_rows, picks = picks_vs_market(for_picks, index, cost)
             models = _model_changes(cur, R["market"], b["start_date"], date.today())
+            tri = tri_return(cur, first_nav_date, last_nav_date)
     finally:
         conn.close()
 
@@ -828,16 +1178,22 @@ def report_data(book: str = DEFAULT_BOOK):
     avg_cash = round(sum(shares) / len(shares) * 100, 1) if shares else None
 
     days = (date.today() - b["start_date"]).days
+    # Time-weighted return: the NAV series has no money added or taken out,
+    # so it is the NAV's own change; annualised only after a full year.
+    twr = ret
+    twr_ann = ((1 + ret) ** (365.0 / days) - 1) if days >= 365 else None
+    trades_xirr = xirr(flows)
     wins = [c for c in closed if c["return_pct"] > 0]
     if days < 90:
         verdict = (f"Running {days} days. Too early to judge - a quarter is the "
                    "minimum, and a year is what it takes to mean something.")
-    elif bench is None:
+    elif bench is None and tri is None:
         verdict = "No benchmark available for the period."
     else:
-        ex = (ret - bench) * 100
+        _b, _name = (tri, "the Nifty 50 TRI") if tri is not None else (bench, "the equal-weight market")
+        ex = (ret - _b) * 100
         verdict = (f"After {days} days the book is "
-                   f"{'AHEAD of' if ex > 0 else 'BEHIND'} the market by "
+                   f"{'AHEAD of' if ex > 0 else 'BEHIND'} {_name} by "
                    f"{abs(ex):.1f} points, after costs.")
     model_note = None
     if len(models) > 1:
@@ -857,6 +1213,13 @@ def report_data(book: str = DEFAULT_BOOK):
         "cash": round(cash_now), "cash_share_pct": cash_share,
         "avg_cash_share_pct": avg_cash,
         "return_pct": round(ret * 100, 2),
+        "time_weighted_return_pct": round(twr * 100, 2),
+        "time_weighted_return_annualised_pct": round(twr_ann * 100, 2) if twr_ann is not None else None,
+        "trades_xirr_pct": round(trades_xirr * 100, 2) if trades_xirr is not None else None,
+        "dividends_received": round(div_total, 2),
+        "nifty50_tri_return_pct": round(tri * 100, 2) if tri is not None else None,
+        "excess_vs_nifty50_tri_pct": round((ret - tri) * 100, 2) if tri is not None else None,
+        "costs": (cost if isinstance(cost, dict) else {"flat_pct_per_side": cost}),
         "benchmark_return_pct": round(bench * 100, 2) if bench is not None else None,
         "excess_pct": round((ret - bench) * 100, 2) if bench is not None else None,
         "picks_vs_market": picks,
@@ -879,10 +1242,16 @@ def report_data(book: str = DEFAULT_BOOK):
              if src == "daily" else
              "Orders fill at the next weekly price after the order")
             + " - never at a price recorded before the signal existed.",
-            f"{R['cost_per_side_pct']}% charged on every buy and every sell.",
+            ("Itemised Indian costs on every trade: zero brokerage, STT 0.1% each side, "
+             "stamp duty 0.015% on buys, exchange, SEBI and IPFT fees with GST, DP charge "
+             "on each sale, 0.10% slippage each side."
+             if isinstance(cost, dict) else
+             f"{R['cost_per_side_pct']}% charged on every buy and every sell."),
+            "Dividends credited on the ex-date (gross, before tax).",
             "Rules are frozen when the book starts; changing them means a new book.",
-            "Compared with an equal-weight index of the same universe, same dates; "
-            "each trade is also scored against the market over its own dates.",
+            "Compared with the Nifty 50 TRI (when stored) and an equal-weight index of "
+            "the same universe, same dates; each trade is also scored against the "
+            "market over its own dates.",
             "Every trade records the DCF build it was bought and sold on.",
         ],
     }
@@ -915,7 +1284,17 @@ def print_report(book: str = DEFAULT_BOOK):
           f"{'every run' if rf['stop_check'] == 'every_run' else 'at the weekly rebalance'}"
           f"; model at start {d['model_at_start'] or 'not recorded'}")
     print(f"NAV            ₹{d['nav']:,}   (start ₹{d['start_capital']:,.0f})")
-    print(f"Return         {d['return_pct']:+.2f}%   after costs")
+    print(f"Return         {d['return_pct']:+.2f}%   after costs, time-weighted"
+          + (f" ({d['time_weighted_return_annualised_pct']:+.2f}% a year)"
+             if d["time_weighted_return_annualised_pct"] is not None else " (not annualised before a year)"))
+    if d["trades_xirr_pct"] is not None:
+        print(f"Trades XIRR    {d['trades_xirr_pct']:+.2f}% a year on the money actually in trades")
+    print(f"Dividends      ₹{d['dividends_received']:,.2f} received (gross)")
+    if d["nifty50_tri_return_pct"] is not None:
+        print(f"Nifty 50 TRI   {d['nifty50_tri_return_pct']:+.2f}%   (excess "
+              f"{d['excess_vs_nifty50_tri_pct']:+.2f} points)")
+    else:
+        print("Nifty 50 TRI   not stored for these dates (run tri-update)")
     if d["benchmark_return_pct"] is not None:
         print(f"Market (EW)    {d['benchmark_return_pct']:+.2f}%")
         print(f"Excess         {d['excess_pct']:+.2f} points")
@@ -1015,6 +1394,12 @@ def print_trades(book: str = DEFAULT_BOOK):
                   f"(build {xdet['dcf_build']}, {xdet.get('dcf_date')}), quality "
                   f"{xdet.get('quality')}, rank {xdet.get('rank')}")
         for a in _j(adj) or []:
+            if a.get("kind") == "dividend":
+                print(f"      {'dividend' if a.get('applied') else 'dividend NOT credited'} "
+                      f"{a.get('event_date')}"
+                      + (f": ₹{a['dps']:g} x {a['qty']} = ₹{a['amount']:,.2f}"
+                         if a.get("applied") else f" ({a.get('why')})"))
+                continue
             print(f"      {'adjusted' if a.get('applied') else 'NOT adjusted'}: {a.get('kind')} "
                   f"{a.get('event_date')}"
                   + (f" x{a['factor']:g}, {a['qty_before']} -> {a['qty_after']} shares"
@@ -1032,6 +1417,8 @@ if __name__ == "__main__":
         books = all_books() if "--all" in a else [book]
         for bk in books or [book]:
             run(bk, force="--force" in a, dry_run="--dry-run" in a)
+    elif cmd == "tri-update":
+        update_tri()
     elif cmd == "report":
         print_report(book)
     elif cmd == "trades":
