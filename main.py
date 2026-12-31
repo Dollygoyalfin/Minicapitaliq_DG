@@ -1414,7 +1414,7 @@ def get_convergence(
     terminal_growth_rate: Optional[float] = Query(None, description="Default: rates table stable growth (India 5%, US 3%)"),
     margin_of_safety: float = Query(0.25),
     # The DCF tab's other inputs, so Convergence's DCF is the DCF tab's value
-    projection_years: int = Query(5),
+    projection_years: int = Query(10),
     beta_floor: float = Query(0.50),
     beta_ceiling: float = Query(2.50),
     margin_basis: str = Query("current"),
@@ -1981,7 +1981,7 @@ def get_convergence(
 # ─────────────────────────────────────────────────────────────────────────────
 
 # Requires: from fmp_data_layer import get_company_data   (add this import to main.py)
-DCF_BUILD = "2026-12-30c (listed stakes and listed subsidiaries' minority holders on shares held when entered, stake % otherwise; ROIC for the moat test and the capex-heavy exception on operating capital: CWIP left out except CWIP provably over 2 years old, strict ROIC shown alongside; minority holders of listed subsidiaries in holdings.csv at market value, the rest of the filed minority interest at book; under 2 years of revenue history: Not Meaningful unless a broker forecast for Years 1-2 or a given growth rate is used; documented lease figures from lease_inputs.csv; credit rating on borrowings only, lease-adjusted rating when lease-adjusted cover is below 1.5x; undocumented lease rate = government yield + 1 point; leases and borrowings each at their own rate; tax saving on debt at the marginal rate; India lease liabilities estimated from finance costs, bounded by lease payments, deducted as debt and in WACC; all 144 Yahoo industry labels mapped to Damodaran industries; cost of equity = risk-free + beta x mature-market premium + lambda x country risk premium, lambda 1 unless a documented override; actual cost of debt only up to the synthetic rate + 2 points and not below the risk-free rate; waste companies on Environmental & Waste Services; missing interest flagged; terminal value bands: capex-heavy exception only up to 100% of EV and with positive final-year FCFF; 100-115% forecast window too short; above 115% model breakdown; capex on producing assets: CWIP commissioned over 2 years, asset turnover fades to the historical median; terminal reinvestment = g / return on new capital, = WACC unless the ROIC moat test passes (then a 10-year fade to WACC); terminal sensitivity grid; broker forecast for Years 1-2 from forecasts.csv; cost of equity vs cost of debt and WACC-growth spread checks; terminal-value check against the steady-state share; terminal growth defaults to the rates table: India 5%, US 3%; working-capital check by industry; all three tabs take the DCF tab's inputs; one DCF engine for /dcf, /convergence and /reverse-dcf; sanity checks; missing years annualised; levered industry beta for financial firms; line-by-line working capital; maintenance + growth capex; industry beta on detailed industry, no floor on industry betas; synthetic cost of debt; no assumed debt; no MI cap; data-error gate)"
+DCF_BUILD = "2026-12-31a (investments accounted for using the equity method added in the equity bridge; minority interest at or above total equity is not a data error when owners' equity is negative and the lines agree; default horizon 10 years (calibration of 31 Dec 2026: lowest median and 90th-percentile gap to price in both markets); listed stakes and listed subsidiaries' minority holders on shares held when entered, stake % otherwise; ROIC for the moat test and the capex-heavy exception on operating capital: CWIP left out except CWIP provably over 2 years old, strict ROIC shown alongside; minority holders of listed subsidiaries in holdings.csv at market value, the rest of the filed minority interest at book; under 2 years of revenue history: Not Meaningful unless a broker forecast for Years 1-2 or a given growth rate is used; documented lease figures from lease_inputs.csv; credit rating on borrowings only, lease-adjusted rating when lease-adjusted cover is below 1.5x; undocumented lease rate = government yield + 1 point; leases and borrowings each at their own rate; tax saving on debt at the marginal rate; India lease liabilities estimated from finance costs, bounded by lease payments, deducted as debt and in WACC; all 144 Yahoo industry labels mapped to Damodaran industries; cost of equity = risk-free + beta x mature-market premium + lambda x country risk premium, lambda 1 unless a documented override; actual cost of debt only up to the synthetic rate + 2 points and not below the risk-free rate; waste companies on Environmental & Waste Services; missing interest flagged; terminal value bands: capex-heavy exception only up to 100% of EV and with positive final-year FCFF; 100-115% forecast window too short; above 115% model breakdown; capex on producing assets: CWIP commissioned over 2 years, asset turnover fades to the historical median; terminal reinvestment = g / return on new capital, = WACC unless the ROIC moat test passes (then a 10-year fade to WACC); terminal sensitivity grid; broker forecast for Years 1-2 from forecasts.csv; cost of equity vs cost of debt and WACC-growth spread checks; terminal-value check against the steady-state share; terminal growth defaults to the rates table: India 5%, US 3%; working-capital check by industry; all three tabs take the DCF tab's inputs; one DCF engine for /dcf, /convergence and /reverse-dcf; sanity checks; missing years annualised; levered industry beta for financial firms; line-by-line working capital; maintenance + growth capex; industry beta on detailed industry, no floor on industry betas; synthetic cost of debt; no assumed debt; no MI cap; data-error gate)"
 
  
 def _json_safe(fn):
@@ -2182,7 +2182,7 @@ DCF_METHOD = {
                "explicit year"),
     "discount_rate": "WACC (cost of equity from CAPM; actual debt only)",
     "equity_bridge": ("enterprise value + cash, other bank balances, current investments, "
-                      "current loans given and non-current investments - borrowings - lease liabilities (India: documented or estimated) - "
+                      "current loans given, non-current investments and equity-accounted holdings - borrowings - lease liabilities (India: documented or estimated) - "
                       "non-current trade payables - minority interest"),
 }
 
@@ -2216,7 +2216,7 @@ def get_dcf(
     ticker: str = Query(...),
     market: str = Query("us"),
     source: str = Query("auto", description="Data source: auto / yfinance / fmp. Auto = yfinance for India, FMP for US."),
-    projection_years: int = Query(5, description="Number of years to project FCFF"),
+    projection_years: int = Query(10, description="Number of years to project FCFF"),
     risk_free_rate: Optional[float] = Query(None, description="Override; default from MARKET_INPUTS"),
     market_return: Optional[float] = Query(None, description="Override; default risk-free + ERP from MARKET_INPUTS"),
     terminal_growth_rate: Optional[float] = Query(None, description="Terminal growth rate for perpetuity (decimal); default: rates table stable growth (India 5%, US 3%)"),
@@ -3359,8 +3359,8 @@ def get_dcf(
                         f"(capitalised interest or debt raised late in the year)")
         elif _kd_actual is not None:
             cost_of_debt = _kd_actual
-            kd_basis = (f"interest / average borrowings (last two years), within 2 points of "
-                        f"the synthetic rate {_kd_synthetic:.2%}")
+            kd_basis = (f"interest / average borrowings (last two years), not more than 2 "
+                        f"points above the synthetic rate {_kd_synthetic:.2%}")
         else:
             cost_of_debt = _kd_synthetic
             if total_debt > 0 and interest_expense <= 0:
@@ -4139,6 +4139,14 @@ def get_dcf(
         # Avoid double-counting: only add investments if different from total_cash
         # yfinance sometimes returns same value for both
         investments = 0.0 if abs(investments_raw - total_cash) < 1e6 else investments_raw
+        # Investments accounted for using the equity method (31 Dec 2026):
+        # associates and joint ventures in consolidated statements, and
+        # subsidiaries at cost in standalone ones (Grasim: UltraTech, Aditya
+        # Birla Capital). Their profits sit below operating profit, so they
+        # are not in the free cash flows; their carrying value is added here.
+        # Stored from pipeline 2026-12-31a on; 0 for rows ingested earlier.
+        _eqm_row = find_row(balance_df, "equity accounted holdings")
+        _eqm0 = safe_float(balance_df, _eqm_row, 0) or 0.0
 
         # Minority interest: the filed figure, no cap. (The cap at 20% of EV
         # hid wrong data instead of fixing it; the pipeline now stores the
@@ -4148,7 +4156,20 @@ def get_dcf(
         _bcol0 = _bal_col_for(0)
         _eq_total0 = (safe_float(balance_df, eqt_row, _bcol0)
                       if (eqt_row and _bcol0 is not None) else None)
-        if _eq_total0 and minority_interest >= _eq_total0:
+        # Owners' equity at or below zero (accumulated losses: IDEA, GMR
+        # Airports, IndiGo FY2023) makes minority interest >= total equity
+        # real, not an error; the India pipeline has treated it so since 28 Dec
+        # and this gate now agrees (31 Dec 2026). It is a data error only when
+        # owners' equity is positive or missing (BAJAJHFL, where the minority
+        # line repeated total equity).
+        _own_row0 = find_row_x(balance_df, ("Total Stockholders Equity",))
+        _own_eq0 = (safe_float(balance_df, _own_row0, _bcol0)
+                    if (_own_row0 is not None and _bcol0 is not None) else None)
+        _mi_consistent_neg = (_own_eq0 is not None and _own_eq0 <= 0 and _eq_total0 is not None
+                              and abs((_own_eq0 + minority_interest) - _eq_total0)
+                              <= 0.01 * max(abs(_eq_total0), 1))
+        if (_eq_total0 is not None and minority_interest and minority_interest >= _eq_total0
+                and not _mi_consistent_neg):
             _data_errors.append(f"Minority interest ({minority_interest:,.0f}) is not below "
                                 f"total equity ({_eq_total0:,.0f}).")
         # Listed subsidiaries' minority holders at market value (decided with
@@ -4207,6 +4228,7 @@ def get_dcf(
             + total_cash
             + _loans0
             + investments
+            + _eqm0
             - total_debt
             - _lease_liab
             - _ntp0
@@ -4554,6 +4576,11 @@ def get_dcf(
                 "inferred_cash_like":         round(_inferred_cashlike, 2),
                 "current_loans_given":        round(_loans0, 2),
                 "non_current_investments":    round(investments, 2),
+                "equity_accounted_holdings":  round(_eqm0, 2),
+                "equity_accounted_holdings_note": ("investments accounted for using the equity "
+                                                   "method, at carrying value: associates and joint "
+                                                   "ventures (consolidated) or subsidiaries at cost "
+                                                   "(standalone)" if _eqm0 else None),
                 "borrowings":                 round(-total_debt, 2),
                 "lease_liabilities": round(-_lease_liab, 2),
                 "lease_estimate":             _lease,
@@ -4964,7 +4991,7 @@ def get_reverse_dcf(
     risk_free_rate: Optional[float] = Query(None, description="Default: MARKET_INPUTS table"),
     equity_risk_premium: Optional[float] = Query(None, description="Default: MARKET_INPUTS table"),
     terminal_growth_rate: Optional[float] = Query(None, description="Default: rates table stable growth (India 5%, US 3%)"),
-    projection_years: int = Query(5),
+    projection_years: int = Query(10),
     # The DCF tab's other inputs (market_return wins over equity_risk_premium)
     market_return: Optional[float] = Query(None),
     beta_floor: float = Query(0.50),
@@ -7998,7 +8025,7 @@ def get_residual_income(
         return {"error": f"Residual income model failed: {e}"}
 
 # ── SUM OF THE PARTS (holding companies and groups) ──────────────────────────
-SOTP_BUILD = ("2026-12-30b (holding company discount rule avg3y: the group's own 3-year average market-implied discount, net_assets parents; listed stakes valued on shares held x price when the count is entered, stake % x shares outstanding otherwise; listed stakes at market value with our own value alongside; "
+SOTP_BUILD = ("2026-12-31a (parent method 'segments': each standalone business at a sourced multiple from segments.csv, plus the standalone non-operating assets less debt, less the carrying amount of the listed stakes; equity-accounted holdings in the standalone bridge; avg3y months before a stake listed take it at its carrying amount (listed_on in holdings.csv); holding company discount rule avg3y: the group's own 3-year average market-implied discount, net_assets parents; listed stakes valued on shares held x price when the count is entered, stake % x shares outstanding otherwise; listed stakes at market value with our own value alongside; "
               "parent business on its standalone statements; holding company discount "
               "required with a source; no tax on stakes)")
 #
@@ -8020,8 +8047,67 @@ SOTP_BUILD = ("2026-12-30b (holding company discount rule avg3y: the group's own
 #     investments (listed stakes, and the net assets of a net_assets parent),
 #     not to an operating business.
 #   - No capital gains tax on stakes.
+#   - 31 Dec 2026 (Yllod): parent_method "segments" for a parent whose own
+#     businesses a single standalone DCF cannot value (Grasim: paints and B2B
+#     e-commerce still loss-making). Each business is valued in
+#     segments.csv at a multiple with a source; the standalone balance
+#     sheet's non-operating assets less debt (the DCF bridge lines) are added
+#     once; the carrying amount of the listed stakes is taken out as before.
+#   - 31 Dec 2026 (Yllod): for the avg3y discount, a stake that was not yet
+#     listed in a month (listed_on in holdings.csv) counts at its carrying
+#     amount in that month (Tata Capital, listed 13 Oct 2025).
 _HOLDINGS_CACHE = {"mtime": None, "rows": {}, "path": None}
-SOTP_METHODS = ("dcf", "residual_income", "net_assets")
+_SEGMENTS_CACHE = {"mtime": None, "rows": {}, "path": None}
+SOTP_METHODS = ("dcf", "residual_income", "net_assets", "segments")
+SEGMENT_METHODS = {"ev_ebitda": "EV / EBITDA", "invested_capital": "invested capital",
+                   "sales": "sales"}
+
+
+def _load_segments():
+    """segments.csv next to main.py (or env SEGMENTS_CSV): {parent: [rows]}.
+    Columns: parent_symbol, segment, method (ev_ebitda, invested_capital,
+    sales), multiple, multiple_source, metric, metric_value_cr,
+    metric_period, metric_source, alt_label, alt_value_cr, alt_source, notes.
+    Every value is a business (enterprise) value; the parent's debt and cash
+    are taken once, from the standalone balance sheet."""
+    import csv as _csv
+    path = os.environ.get("SEGMENTS_CSV") or os.path.join(
+        os.path.dirname(os.path.abspath(__file__)), "segments.csv")
+    try:
+        mt = os.path.getmtime(path)
+    except OSError:
+        return {}, path
+    if _SEGMENTS_CACHE["mtime"] == mt and _SEGMENTS_CACHE["path"] == path:
+        return _SEGMENTS_CACHE["rows"], path
+
+    def _f(v):
+        v = (v or "").strip().replace(",", "")
+        try:
+            return float(v) if v else None
+        except ValueError:
+            return None
+    rows = {}
+    with open(path, newline="", encoding="utf-8-sig") as fh:
+        for r in _csv.DictReader(fh):
+            p_ = (r.get("parent_symbol") or "").strip().upper()
+            if not p_:
+                continue
+            rows.setdefault(p_, []).append({
+                "segment": (r.get("segment") or "").strip(),
+                "method": (r.get("method") or "").strip().lower(),
+                "multiple": _f(r.get("multiple")),
+                "multiple_source": (r.get("multiple_source") or "").strip(),
+                "metric": (r.get("metric") or "").strip(),
+                "metric_value_cr": _f(r.get("metric_value_cr")),
+                "metric_period": (r.get("metric_period") or "").strip(),
+                "metric_source": (r.get("metric_source") or "").strip(),
+                "alt_label": (r.get("alt_label") or "").strip(),
+                "alt_value_cr": _f(r.get("alt_value_cr")),
+                "alt_source": (r.get("alt_source") or "").strip(),
+                "notes": (r.get("notes") or "").strip(),
+            })
+    _SEGMENTS_CACHE.update(mtime=mt, rows=rows, path=path)
+    return rows, path
 
 
 def _load_holdings():
@@ -8066,6 +8152,7 @@ def _load_holdings():
                 "discount_source": (r.get("discount_source") or "").strip(),
                 "cost_cr": _f(r.get("cost_in_parent_books_cr")),
                 "cost_source": (r.get("cost_source") or "").strip(),
+                "listed_on": (r.get("listed_on") or "").strip(),
                 "notes": (r.get("notes") or "").strip(),
             })
     _HOLDINGS_CACHE.update(mtime=mt, rows=rows, path=path)
@@ -8264,7 +8351,15 @@ def _sotp_history_discount(sym, market, rows, shares, months=36, min_months=24):
             continue
         m, n = monthly(r["symbol"])
         notes += [f"{r['symbol']} {x}" for x in n]
-        legs.append((r["symbol"], held, m))
+        lk = None
+        if r.get("listed_on"):
+            try:
+                _ld = _dt.date.fromisoformat(r["listed_on"])
+                lk = (_ld.year, _ld.month)
+            except ValueError:
+                return {"status": f"listed_on for {r['symbol']} is not a date (YYYY-MM-DD): "
+                                  f"{r['listed_on']}"}
+        legs.append((r["symbol"], held, m, lk, (r["cost_cr"] or 0) * CR))
     if missing:
         return {"status": "no share count for " + ", ".join(missing)}
     today = _dt.date.today()
@@ -8275,11 +8370,24 @@ def _sotp_history_discount(sym, market, rows, shares, months=36, min_months=24):
         if mo == 0:
             y, mo = y - 1, 12
         keys.append((y, mo))
-    series = []
+    series, at_cost = [], {}
+
+    def _leg_value(k, h, m, lk, cost):
+        if lk is not None and k < lk:
+            return cost                      # not listed yet: carrying amount
+        return h * m[k][1] if k in m else None
+
     for k in sorted(keys):
-        if k not in p_m or any(k not in m for _s, _h, m in legs):
+        if k not in p_m:
             continue
-        listed = sum(h * m[k][1] for _s, h, m in legs)
+        vals_k = [(_s, _leg_value(k, h, m, lk, cost), lk is not None and k < lk)
+                  for _s, h, m, lk, cost in legs]
+        if any(v is None for _s, v, _c in vals_k):
+            continue
+        for _s, _v, c in vals_k:
+            if c:
+                at_cost[_s] = at_cost.get(_s, 0) + 1
+        listed = sum(v for _s, v, _c in vals_k)
         gross = listed + ona
         if gross <= 0:
             continue
@@ -8296,6 +8404,8 @@ def _sotp_history_discount(sym, market, rows, shares, months=36, min_months=24):
             "latest_month_pct": vals[-1], "months": len(series),
             "from": series[0]["month"], "to": series[-1]["month"],
             "other_net_assets_cr": round(ona / CR, 2), "series": series, "notes": notes,
+            "months_at_carrying_amount": ({s: f"{n} month-ends before listing at the carrying "
+                                              f"amount" for s, n in at_cost.items()} or None),
             "caveat": ("today's holdings and today's other net assets are used for every month; "
                        "past purchases and sales are not reflected, and stored closes are "
                        "dividend-adjusted as of the day they were fetched")}
@@ -8488,6 +8598,59 @@ def get_sotp(
                                "equity_value_standalone_cr": round(eq / CR, 2),
                                "book_value_standalone_cr": round(ri["bridge"]["opening_book_value"] / CR, 2)})
                 parent_value = eq - cost_total
+        elif method == "segments":
+            seg_all, seg_path = _load_segments()
+            segs = seg_all.get(sym) or []
+            bad = [s["segment"] or "(unnamed)" for s in segs
+                   if s["method"] not in SEGMENT_METHODS or s["multiple"] is None
+                   or s["metric_value_cr"] is None or not s["multiple_source"]
+                   or not s["metric_source"]]
+            if not segs:
+                parent["status"] = f"not valued: {sym} has no rows in segments.csv ({seg_path})"
+                problems.append("segments.csv rows missing")
+            elif bad:
+                parent["status"] = ("not valued: method, multiple, figure and both sources are "
+                                    "needed for every business; incomplete: " + ", ".join(bad))
+                problems.append("segments.csv rows incomplete")
+            else:
+                d = _dcf_engine(memo=seed, ticker=sym, market=market, source="auto")
+                if d.get("error"):
+                    parent["status"] = ("not valued: the standalone balance sheet could not be "
+                                        f"read ({d['error'][:160]})")
+                    problems.append("standalone balance sheet unreadable")
+                else:
+                    bl = d.get("bridge_lines") or {}
+                    # Non-operating assets less debt, exactly the DCF bridge:
+                    # equity value - enterprise value
+                    non_op = (d.get("equity_value_dcf") or 0) - (d.get("enterprise_value") or 0)
+                    seg_out, seg_total = [], 0.0
+                    for s in segs:
+                        v = s["multiple"] * s["metric_value_cr"] * CR
+                        seg_total += v
+                        seg_out.append({
+                            "segment": s["segment"],
+                            "basis": f"{s['multiple']:g}x {SEGMENT_METHODS[s['method']]}",
+                            "metric": s["metric"], "metric_value_cr": s["metric_value_cr"],
+                            "metric_period": s["metric_period"] or None,
+                            "metric_source": s["metric_source"],
+                            "multiple": s["multiple"], "multiple_source": s["multiple_source"],
+                            "value_cr": round(v / CR, 2),
+                            "alternative": ({"label": s["alt_label"], "value_cr": s["alt_value_cr"],
+                                             "source": s["alt_source"] or None,
+                                             "note": "shown for comparison; not in the total"}
+                                            if s["alt_value_cr"] is not None else None),
+                            "notes": s["notes"] or None})
+                    parent.update({
+                        "segments_file": seg_path,
+                        "segments": seg_out,
+                        "segments_total_cr": round(seg_total / CR, 2),
+                        "non_operating_net_cr": round(non_op / CR, 2),
+                        "non_operating_lines_cr": {k: round(v / CR, 2) for k, v in bl.items()
+                                                   if isinstance(v, (int, float)) and v
+                                                   and k not in ("equity_value",
+                                                                 "minority_interest_filed")},
+                    })
+                    parent_value = seg_total + non_op - cost_total
         else:   # net_assets
             bv = None
             for lab in ("Total Stockholders Equity",):
@@ -8505,7 +8668,9 @@ def get_sotp(
             parent["value_cr"] = round(parent_value / CR, 2)
             parent["label"] = {"dcf": "Own business (standalone DCF) less the cost of the listed stakes",
                                "residual_income": "Standalone bank (residual income) less the cost of the listed stakes",
-                               "net_assets": "Other net assets at book (standalone equity less the cost of the listed stakes)"}[method]
+                               "net_assets": "Other net assets at book (standalone equity less the cost of the listed stakes)",
+                               "segments": ("Own businesses at sourced multiples (segments.csv) plus standalone "
+                                            "non-operating assets less debt, less the cost of the listed stakes")}[method]
 
     # ── Total ────────────────────────────────────────────────────────────────
     out = {"sotp_build": SOTP_BUILD, "ticker": sym, "market": market,
@@ -8550,6 +8715,9 @@ def get_sotp(
             "alongside for comparison but does not enter the total.",
             "The parent's own business is valued on its standalone statements. Those carry the listed "
             "stakes at cost, so that cost is removed before the stakes are added at market value.",
+            "With the segments method, each of the parent's own businesses is valued at a multiple "
+            "with a source (segments.csv), and the standalone cash, investments and debt are added "
+            "once; an alternative value, where shown, is for comparison only.",
             "The holding company discount applies to the investments, not to an operating business. "
             "The market-implied discount is the one today's share price already applies.",
             "No tax is deducted on the stakes: strategic stakes are not expected to be sold.",
