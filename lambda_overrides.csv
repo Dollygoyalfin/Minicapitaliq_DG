@@ -1,4 +1,4 @@
 symbol,domestic_revenue_share,source,report_date,reviewed_on,note
 TCS,5.9%,"TCS Q4 FY26 results release, Growth by Markets table: India 5.9% of FY26 revenue (FY25 8.6%)",2026-03-31,2026-12-31,"IT services exporter; lambda floored at 0.50 (Yllod, 31 Dec 2026)"
 PERSISTENT,8.8%,"Persistent Systems Q4 FY26 fact sheet (NSE filing, 21 Apr 2026): India 8.8% of FY26 revenue",2026-03-31,2026-12-31,IT services exporter; lambda floored at 0.50
-SUNPHARMA,33.1%,"Sun Pharma Q4 FY26 press release: India formulation sales FY26 Rs 19,290.4 cr of consolidated sales Rs 58,220.1 cr",2026-03-31,2026-12-31,pharma exporter; lambda floored at 0.50symbol,domestic_revenue_share,source,report_date,reviewed_on,note
+SUNPHARMA,33.1%,"Sun Pharma Q4 FY26 press release: India formulation sales FY26 Rs 19,290.4 cr of consolidated sales Rs 58,220.1 cr",2026-03-31,2026-12-31,pharma exporter; lambda floored at 0.50
