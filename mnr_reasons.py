@@ -48,9 +48,9 @@ def trigger(d):
             elif "100-115" in band or "100–115" in band:
                 names.append("terminal value 100-115% of EV")
             elif c.get("capex_heavy"):
-                names.append("terminal value share above steady state + 10 (capex-heavy)")
+                names.append("terminal value share above the limit (capex-heavy)")
             else:
-                names.append("terminal value share above steady state + 10")
+                names.append("terminal value share above the limit")
         else:
             names.append(ch[:70])
     return " + ".join(sorted(set(names)))
