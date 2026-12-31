@@ -1,27 +1,37 @@
 symbol,fiscal_year,type,revenue_cr,eps,basis,source,report_date,note
-HINDUNILVR,2026,actual,64468.0,43.9,consolidated,ICICI Securities,2026-10-29,base year from the same report (EPS adjusted)
-HINDUNILVR,2027,estimate,72135.3,47.9,consolidated,ICICI Securities,2026-10-29,Q2FY27 result update
-HINDUNILVR,2028,estimate,78992.8,53.9,consolidated,ICICI Securities,2026-10-29,Q2FY27 result update
-BAJAJ-AUTO,2027,estimate,94840,,consolidated,derived: Anand Rathi standalone + non-standalone run rate,2026-10-28,"standalone 75,706 + KTM and other subsidiaries 19,134 (H1 FY27 consolidated minus standalone x2, held flat); revenue only, no consolidated EPS"
-BAJAJ-AUTO,2028,estimate,104438,,consolidated,derived: Anand Rathi standalone + non-standalone run rate,2026-10-28,"standalone 85,304 + KTM and other subsidiaries 19,134 (H1 FY27 consolidated minus standalone x2, held flat); revenue only, no consolidated EPS"
-BAJAJ-AUTO,2026,reference_actual,58733,351.8,standalone,Anand Rathi,2026-10-28,"standalone, kept for reference; not used by the DCF (store is consolidated)"
-BAJAJ-AUTO,2027,reference,75706,464.9,standalone,Anand Rathi,2026-10-28,"standalone, kept for reference; not used by the DCF (store is consolidated)"
-BAJAJ-AUTO,2028,reference,85304,525.3,standalone,Anand Rathi,2026-10-28,"standalone, kept for reference; not used by the DCF (store is consolidated)"
-GRASIM,2026,reference_actual,41040,5.1,standalone,ICICI Securities,2026-11-16,"standalone, kept for reference; not used by the DCF (store is consolidated); Grasim stays on historical growth (decided 25 Dec)"
-GRASIM,2027,reference,51609,35.9,standalone,ICICI Securities,2026-11-16,"standalone, kept for reference; not used by the DCF (store is consolidated); Grasim stays on historical growth (decided 25 Dec)"
-GRASIM,2028,reference,56418,46.7,standalone,ICICI Securities,2026-11-16,"standalone, kept for reference; not used by the DCF (store is consolidated); Grasim stays on historical growth (decided 25 Dec)"
-NETWEB,2026,actual,2183.6,36.3,standalone,company filing,2026-05-01,FY26 actual from the results
-NETWEB,2027,estimate,4015.2,65.3,standalone,Equirus,2026-08-02,Q1FY27 update (pre Q2); management targets 4000 cr for FY27
-NETWEB,2028,estimate,4871.4,80.0,standalone,Equirus,2026-08-02,Q1FY27 update (pre Q2)
 TCS,2026,actual,267021,146.0,consolidated,ICICI Direct,2026-10-09,Q2FY27 Result Update; basis by revenue check (+0.00% vs store)
 TCS,2027,estimate,291613,153.6,consolidated,ICICI Direct,2026-10-09,Q2FY27 Result Update; basis by revenue check (+0.00% vs store)
 TCS,2028,estimate,299934,155.8,consolidated,ICICI Direct,2026-10-09,Q2FY27 Result Update; basis by revenue check (+0.00% vs store)
-ULTRACEMCO,2026,actual,88512,282.9,consolidated,ICICI Direct,2026-04-28,Q4FY26 Result Update; basis by revenue check (-0.00% vs store)
-ULTRACEMCO,2027,estimate,99510,343.4,consolidated,ICICI Direct,2026-04-28,Q4FY26 Result Update; basis by revenue check (-0.00% vs store)
-ULTRACEMCO,2028,estimate,112348,469.3,consolidated,ICICI Direct,2026-04-28,Q4FY26 Result Update; basis by revenue check (-0.00% vs store)
 TATASTEEL,2026,actual,230293,8.7,consolidated,ICICI Direct,2026-05-18,Q4FY26 Result Update; basis by revenue check (+0.80% vs store)
 TATASTEEL,2027,estimate,270649,16.6,consolidated,ICICI Direct,2026-05-18,Q4FY26 Result Update; basis by revenue check (+0.80% vs store)
 TATASTEEL,2028,estimate,292293,19.7,consolidated,ICICI Direct,2026-05-18,Q4FY26 Result Update; basis by revenue check (+0.80% vs store)
 DATAPATTNS,2026,actual,925,48.5,standalone,ICICI Direct,2026-11-10,Q2FY27 Result Update; basis by revenue check (-0.02% vs store)
 DATAPATTNS,2027,estimate,1147,60.4,standalone,ICICI Direct,2026-11-10,Q2FY27 Result Update; basis by revenue check (-0.02% vs store)
 DATAPATTNS,2028,estimate,1433,75.7,standalone,ICICI Direct,2026-11-10,Q2FY27 Result Update; basis by revenue check (-0.02% vs store)
+ULTRACEMCO,2026,actual,88511.5,280.8,consolidated,Elara Securities,2026-10-20,Q2FY27 Result Update; basis by revenue check (-0.0% vs store)
+ULTRACEMCO,2027,estimate,100934.0,299.8,consolidated,Elara Securities,2026-10-20,Q2FY27 Result Update; basis by revenue check (-0.0% vs store)
+ULTRACEMCO,2028,estimate,113273.8,378.1,consolidated,Elara Securities,2026-10-20,Q2FY27 Result Update; basis by revenue check (-0.0% vs store)
+HDFCAMC,2026,actual,4118.6,67.8,consolidated,JM Financial,2026-10-15,2QFY27 Result Update; basis by revenue check (+0.1% vs store); revenue = investment management fees
+HDFCAMC,2027,estimate,4776.4,77.4,consolidated,JM Financial,2026-10-15,2QFY27 Result Update; basis by revenue check (+0.1% vs store); revenue = investment management fees
+HDFCAMC,2028,estimate,5800.0,96.3,consolidated,JM Financial,2026-10-15,2QFY27 Result Update; basis by revenue check (+0.1% vs store); revenue = investment management fees
+CCL,2026,actual,4457.4,29,consolidated,IDBI Capital,2026-10-16,Q2FY27 Result Review; basis by revenue check (-0.0% vs store)
+CCL,2027,estimate,4952.4,36,consolidated,IDBI Capital,2026-10-16,Q2FY27 Result Review; basis by revenue check (-0.0% vs store)
+CCL,2028,estimate,5514.9,47,consolidated,IDBI Capital,2026-10-16,Q2FY27 Result Review; basis by revenue check (-0.0% vs store)
+PAGEIND,2026,actual,5246.8,716.2,standalone,Motilal Oswal,2026-11-12,2QFY27 Results Update; basis by revenue check (-0.0% vs store)
+PAGEIND,2027,estimate,5929.6,772.4,standalone,Motilal Oswal,2026-11-12,2QFY27 Results Update; basis by revenue check (-0.0% vs store)
+PAGEIND,2028,estimate,6584.6,879.2,standalone,Motilal Oswal,2026-11-12,2QFY27 Results Update; basis by revenue check (-0.0% vs store)
+TENNIND,2026,actual,5404,15.0,consolidated,ICICI Direct,2026-12-14,Shubh Nivesh; basis by revenue check (-0.0% vs store)
+TENNIND,2027,estimate,6484,16.4,consolidated,ICICI Direct,2026-12-14,Shubh Nivesh; basis by revenue check (-0.0% vs store)
+TENNIND,2028,estimate,7470,19.7,consolidated,ICICI Direct,2026-12-14,Shubh Nivesh; basis by revenue check (-0.0% vs store)
+BSE,2026,actual,4834.0,60.3,consolidated,Prabhudas Lilladher,2026-11-05,Q2FY27 Result Update; basis by revenue check (-0.0% vs store)
+BSE,2027,estimate,5992.9,79.2,consolidated,Prabhudas Lilladher,2026-11-05,Q2FY27 Result Update; basis by revenue check (-0.0% vs store)
+BSE,2028,estimate,7195.5,96.6,consolidated,Prabhudas Lilladher,2026-11-05,Q2FY27 Result Update; basis by revenue check (-0.0% vs store)
+MCX,2026,actual,2302,52.2,consolidated,ICICI Direct,2026-05-12,Q4FY26 Result Update; basis by revenue check (+0.0% vs store); store from Yahoo (BSE-only filer)
+MCX,2027,estimate,3065,71,consolidated,ICICI Direct,2026-05-12,Q4FY26 Result Update; basis by revenue check (+0.0% vs store); store from Yahoo (BSE-only filer)
+MCX,2028,estimate,3487,80,consolidated,ICICI Direct,2026-05-12,Q4FY26 Result Update; basis by revenue check (+0.0% vs store); store from Yahoo (BSE-only filer)
+WAAREEENER,2026,actual,26536.8,129.0,consolidated,JM Financial,2026-10-28,Q2FY27 Result Update; basis by revenue check (-0.0% vs store)
+WAAREEENER,2027,estimate,38787.6,141.1,consolidated,JM Financial,2026-10-28,Q2FY27 Result Update; basis by revenue check (-0.0% vs store)
+WAAREEENER,2028,estimate,43544.5,106.4,consolidated,JM Financial,2026-10-28,Q2FY27 Result Update; basis by revenue check (-0.0% vs store)
+TORNTPHARM,2026,actual,13980.0,59.3,consolidated,Motilal Oswal,2026-07-31,1QFY27 Results Update; basis by revenue check (+0.0% vs store); FY27E-28E include JB Chemicals for a full year
+TORNTPHARM,2027,estimate,19452.1,60.3,consolidated,Motilal Oswal,2026-07-31,1QFY27 Results Update; basis by revenue check (+0.0% vs store); FY27E-28E include JB Chemicals for a full year
+TORNTPHARM,2028,estimate,22011.6,89.7,consolidated,Motilal Oswal,2026-07-31,1QFY27 Results Update; basis by revenue check (+0.0% vs store); FY27E-28E include JB Chemicals for a full year
