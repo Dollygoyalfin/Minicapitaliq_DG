@@ -19,7 +19,7 @@ Requirements: httpx, pdfplumber (fallback only)
 Env: GROQ_API_KEY (fallback only)
 """
 
-INDIA_PIPELINE_BUILD = "2026-12-31a (investments accounted for using the equity method stored: associates and joint ventures, and subsidiaries at cost in standalone statements; asset managers filing in the NBFC format: revenue = fee income, balance sheet built from the filing (all investments to the bridge, operating lines as working capital, no Yahoo balance sheet or years); NBFC-format filers labelled Credit Services or Mortgage Finance are lenders whatever the finance-cost share (SBI Card, IFCI); NSE feed failure stores nothing instead of Yahoo-only data; net revenue for banks and lender NBFCs, interest paid out of revenue and expenses; bank NPAs stored, standalone filing when the consolidated one reports none; bank profit before tax and interest expended stored; no Yahoo years for lenders; SIEMENS from FY2026 and ASTERDM from FY2024, first years of today's business; owners' profit checked against EPS x shares, swapped tags corrected; whole-filing scale errors rescaled when EPS proves them; Yahoo share count when the filings have none; basis rule: consolidated when it covers the latest year and 3+ years; years on the other basis deleted; negative owners' equity not flagged as a data error; old unsourced years deleted after a successful run; bank and insurer book value, profit and revenue tags; no PDF fallback for banks, NBFCs and insurers; parent profit of 0 replaced by total less minority; insurers' 0 dividends stored as not reported; standalone statements for the sum of the parts, kept apart from the main store; dividends paid stored from the cash flow statement; lease payments stored from the cash flow statement; rejected years deleted from the store; UTF-8 output; known year-end changes: ACC and Ambuja from FY2024; no Yahoo fill for a year left out as a short period; year-end month confirmed from the filing; earlier filing used when the latest is missing or empty; parts check only when every part is reported; NSE quote 403 stops after first; integrated filing FY2025+, exact XBRL tags, line-by-line balance sheet, one reporting basis, detailed industry)"
+INDIA_PIPELINE_BUILD = "2026-12-31b (restated prior year from the latest filing's comparative column for companies reshaped by a merger (COHANCE): used when every core line is there and the year really was restated, otherwise the latest year is the first clean year; empty NSE answer says to check the symbol; investments accounted for using the equity method stored: associates and joint ventures, and subsidiaries at cost in standalone statements; asset managers filing in the NBFC format: revenue = fee income, balance sheet built from the filing (all investments to the bridge, operating lines as working capital, no Yahoo balance sheet or years); NBFC-format filers labelled Credit Services or Mortgage Finance are lenders whatever the finance-cost share (SBI Card, IFCI); NSE feed failure stores nothing instead of Yahoo-only data; net revenue for banks and lender NBFCs, interest paid out of revenue and expenses; bank NPAs stored, standalone filing when the consolidated one reports none; bank profit before tax and interest expended stored; no Yahoo years for lenders; SIEMENS from FY2026 and ASTERDM from FY2024, first years of today's business; owners' profit checked against EPS x shares, swapped tags corrected; whole-filing scale errors rescaled when EPS proves them; Yahoo share count when the filings have none; basis rule: consolidated when it covers the latest year and 3+ years; years on the other basis deleted; negative owners' equity not flagged as a data error; old unsourced years deleted after a successful run; bank and insurer book value, profit and revenue tags; no PDF fallback for banks, NBFCs and insurers; parent profit of 0 replaced by total less minority; insurers' 0 dividends stored as not reported; standalone statements for the sum of the parts, kept apart from the main store; dividends paid stored from the cash flow statement; lease payments stored from the cash flow statement; rejected years deleted from the store; UTF-8 output; known year-end changes: ACC and Ambuja from FY2024; no Yahoo fill for a year left out as a short period; year-end month confirmed from the filing; earlier filing used when the latest is missing or empty; parts check only when every part is reported; NSE quote 403 stops after first; integrated filing FY2025+, exact XBRL tags, line-by-line balance sheet, one reporting basis, detailed industry)"
 
 import os
 import io
@@ -668,7 +668,7 @@ def _parse_date(s: str):
     return None
 
 
-def parse_xbrl(xml_bytes: bytes, period_end: date) -> dict:
+def parse_xbrl(xml_bytes: bytes, period_end: date, comparative: bool = False) -> dict:
     """
     Extract facts from an Ind-AS XBRL instance.
 
@@ -719,6 +719,14 @@ def parse_xbrl(xml_bytes: bytes, period_end: date) -> dict:
         fact_els.append(el)
 
     # ── Primary contexts: most facts among those anchored at period_end ─────
+    # comparative=True (31 Dec 2026): the PRIOR year's column of the same
+    # filing (contexts ending one year earlier), for companies whose prior
+    # year was restated in this filing (a merger). No name fallback there.
+    if comparative:
+        try:
+            period_end = period_end.replace(year=period_end.year - 1)
+        except ValueError:                       # 29 February
+            period_end = period_end.replace(year=period_end.year - 1, day=28)
     dur_candidates  = [cid for cid, (s, e, i) in contexts.items() if e == period_end]
     inst_candidates = [cid for cid, (s, e, i) in contexts.items() if i == period_end]
 
@@ -729,9 +737,9 @@ def parse_xbrl(xml_bytes: bytes, period_end: date) -> dict:
     # finds one-fact segment contexts. NSE names them consistently (FourD =
     # cumulative year, OneI = balance-sheet date), so fall back to the name
     # when the undefined named context holds more facts.
-    if "FourD" not in contexts and counts.get("FourD", 0) > counts.get(primary_dur, 0):
+    if not comparative and "FourD" not in contexts and counts.get("FourD", 0) > counts.get(primary_dur, 0):
         primary_dur = "FourD"
-    if "OneI" not in contexts and counts.get("OneI", 0) > counts.get(primary_inst, 0):
+    if not comparative and "OneI" not in contexts and counts.get("OneI", 0) > counts.get(primary_inst, 0):
         primary_inst = "OneI"
     keep = {c for c in (primary_dur, primary_inst) if c is not None}
 
@@ -777,9 +785,10 @@ def _sum_parts(*vals):
     return sum(vals) if vals else None
 
 
-def extract_financials_from_xbrl(xml_bytes: bytes, period_end: date) -> dict:
-    """Map XBRL facts to store fields (absolute rupees), exact tags only."""
-    f = parse_xbrl(xml_bytes, period_end)
+def extract_financials_from_xbrl(xml_bytes: bytes, period_end: date, comparative: bool = False) -> dict:
+    """Map XBRL facts to store fields (absolute rupees), exact tags only.
+    comparative=True reads the filing's prior-year column instead."""
+    f = parse_xbrl(xml_bytes, period_end, comparative=comparative)
 
     # Filer structure: banks/NBFCs file a different statement from corporates
     is_bank = any(k in f for k in ("interestearned", "interestexpended",
@@ -1430,6 +1439,23 @@ KNOWN_YEAR_END_CHANGES = {
                           # FY2025 was a 6-month changeover period
     "ASTERDM":   2024,    # GCC (Gulf) business separated; FY2023 and earlier include it
 }
+# Companies reshaped by a merger whose latest annual filing restates the
+# prior year (decided with Yllod, 31 Dec 2026). The prior year is taken from
+# that filing's comparative column when every core line is there and the
+# year really was restated (revenue differs from the year as first filed);
+# history then starts at that prior year. Otherwise the latest year is the
+# first clean year, as for ACC, Ambuja and Siemens. Older years are left
+# out and deleted from the store either way.
+RESTATED_COMPARATIVE = {
+    "COHANCE": (2026, "merger of Cohance Lifesciences and Casper Pharma into Suven "
+                      "Pharmaceuticals; FY2025 restated in the FY2026 filing"),
+}
+COMPARATIVE_CORE = ("revenue", "total_expenses", "pretax_income", "net_income", "depreciation",
+                    "interest_expense", "current_assets", "current_liabilities", "net_ppe",
+                    "total_equity", "accounts_receivable", "inventory", "accounts_payable",
+                    "operating_cash_flow", "capex")
+
+
 FIRST_YEAR_REASON = {
     "AMBUJACEM": "year end changed",
     "ACC":       "year end changed",
@@ -1596,7 +1622,8 @@ def ingest_india_own(ticker: str, basis_override: str = None, save=None) -> bool
     if basis_override:
         basis, basis_note = basis_override, f"{basis_override} requested (sum of the parts)"
     if not years:
-        print(f"  ⚠ {symbol}: no NSE annual filings (new listing?), trying yfinance only")
+        print(f"  ⚠ {symbol}: NSE answered with no annual filings for this symbol (check the NSE "
+              f"symbol is right; otherwise a new listing or BSE-only), trying yfinance only")
     else:
         print(f"  basis: {basis}" + (f" ({basis_note})" if basis_note else ""))
 
@@ -1662,6 +1689,42 @@ def ingest_india_own(ticker: str, basis_override: str = None, save=None) -> bool
         print(f"  ⚠ FY{fy}: {note}")
         if fy not in yearly:
             short_years.add(fy)       # rejected: deleted from the store below
+
+    # Restated prior year from the latest filing (mergers; 31 Dec 2026)
+    _rc = RESTATED_COMPARATIVE.get(symbol)
+    if _rc and not basis_override and _rc[0] in yearly:
+        _src_fy, _why = _rc
+        _prev_fy = _src_fy - 1
+        _as_filed = (yearly.get(_prev_fy) or {}).get("revenue")
+        _decision, _detail = None, ""
+        try:
+            _rec = all_filings[_src_fy][basis]
+            _cmp = extract_financials_from_xbrl(_nse_get(yearly[_src_fy]["_file"]).content,
+                                                _parse_date(_rec["to_date"]), comparative=True)
+            _missing = [k for k in COMPARATIVE_CORE if not _cmp.get(k)]
+            if _missing:
+                _decision, _detail = "first_clean", f"comparative column lacks {', '.join(_missing)}"
+            elif _as_filed and abs(_cmp["revenue"] / _as_filed - 1) < 0.01:
+                _decision, _detail = "first_clean", ("comparative revenue equals FY"
+                                                     f"{_prev_fy} as first filed: not restated")
+            else:
+                _decision = "restated"
+                _detail = (f"revenue {_cmp['revenue']:.4e}"
+                           + (f" vs {_as_filed:.4e} as first filed" if _as_filed else ""))
+        except Exception as e:
+            _decision, _detail = "first_clean", f"comparative column could not be read ({str(e)[:80]})"
+        if _decision == "restated":
+            _cmp.update({"_source": yearly[_src_fy]["_source"] + " (restated comparative)",
+                         "_basis": basis, "_file": yearly[_src_fy]["_file"] + "#prior-year"})
+            yearly[_prev_fy] = _cmp
+            first_fy = _prev_fy
+            print(f"  {_why}: FY{_prev_fy} from the FY{_src_fy} filing's restated comparative "
+                  f"column ({_detail}); FY{_prev_fy} onward only")
+        else:
+            first_fy = _src_fy
+            print(f"  {_why}: FY{_src_fy} is the first clean year ({_detail}); FY{_src_fy} onward only")
+        for _y in [y for y in yearly if y < first_fy]:
+            yearly.pop(_y)
 
     # Banks whose consolidated filing reports no NPAs: the same year's
     # standalone filing (bank-level NPAs, as brokers use them; decided with
