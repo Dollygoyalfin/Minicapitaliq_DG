@@ -8025,7 +8025,7 @@ def get_residual_income(
         return {"error": f"Residual income model failed: {e}"}
 
 # ── SUM OF THE PARTS (holding companies and groups) ──────────────────────────
-SOTP_BUILD = ("2026-12-31a (parent method 'segments': each standalone business at a sourced multiple from segments.csv, plus the standalone non-operating assets less debt, less the carrying amount of the listed stakes; equity-accounted holdings in the standalone bridge; avg3y months before a stake listed take it at its carrying amount (listed_on in holdings.csv); holding company discount rule avg3y: the group's own 3-year average market-implied discount, net_assets parents; listed stakes valued on shares held x price when the count is entered, stake % x shares outstanding otherwise; listed stakes at market value with our own value alongside; "
+SOTP_BUILD = ("2026-12-31b (holding company discount floored at 0: never valued above net assets; parent method 'segments': each standalone business at a sourced multiple from segments.csv, plus the standalone non-operating assets less debt, less the carrying amount of the listed stakes; equity-accounted holdings in the standalone bridge; avg3y months before a stake listed take it at its carrying amount (listed_on in holdings.csv); holding company discount rule avg3y: the group's own 3-year average market-implied discount, net_assets parents; listed stakes valued on shares held x price when the count is entered, stake % x shares outstanding otherwise; listed stakes at market value with our own value alongside; "
               "parent business on its standalone statements; holding company discount "
               "required with a source; no tax on stakes)")
 #
@@ -8459,11 +8459,27 @@ def get_sotp(
             if hist_disc.get("status") != "ok":
                 problems.append(f"3-year average discount not computed: {hist_disc.get('status')}")
             else:
+                avg = hist_disc["average_pct"]
+                used = max(avg, 0.0)
+                hist_disc["discount_used_pct"] = used
+                if used != avg:
+                    hist_disc["floored"] = (f"the market priced the group at a {-avg:.2f}% premium "
+                                            f"to its net assets on average; floored at 0, so the "
+                                            f"value is never above net asset value (Yllod, 31 Dec 2026)")
                 for r in rows:
-                    r["discount_pct"] = hist_disc["average_pct"]
+                    r["discount_pct"] = used
                     r["discount_source"] = (f"own 3-year average market-implied discount, "
                                             f"{hist_disc['months']} month-ends {hist_disc['from']} to "
-                                            f"{hist_disc['to']} (rule avg3y, decided with Yllod 30 Dec 2026)")
+                                            f"{hist_disc['to']} (rule avg3y, decided with Yllod 30 Dec 2026)"
+                                            + (f"; average {avg:.2f}%, floored at 0" if used != avg else ""))
+
+    # A holding company is not worth more than what it holds (Yllod, 31 Dec
+    # 2026): a negative discount (a premium) from any source is floored at 0.
+    for r in rows:
+        if r["discount_pct"] is not None and r["discount_pct"] < 0:
+            r["discount_source"] = (f"{r['discount_source'] or ''}; {r['discount_pct']:.2f}% "
+                                    f"(a premium) floored at 0").lstrip("; ")
+            r["discount_pct"] = 0.0
 
     # ── Holding company discount: per row, or the group's single value ───────
     given = {(r["discount_pct"], r["discount_source"]) for r in rows
