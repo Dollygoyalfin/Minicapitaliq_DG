@@ -594,7 +594,7 @@
     <div class="card">
       <div class="card-head">Model Parameters</div>
       <div class="param-grid">
-        <div class="param-group"><label>Projection Years</label><input type="number" id="dcf-years" value="5" min="1" max="10"/></div>
+        <div class="param-group"><label>Projection Years</label><input type="number" id="dcf-years" value="10" min="1" max="10"/></div>
         <div class="param-group"><label>Terminal Growth Rate</label><input type="number" id="dcf-terminal" value="0.03" step="0.01"/></div>
         <div class="param-group"><label>Risk-Free Rate</label><input type="number" id="dcf-rf" value="" placeholder="auto" step="0.001"/></div>
         <div class="param-group"><label>Market Return</label><input type="number" id="dcf-mr" value="" placeholder="auto" step="0.001"/></div>
@@ -1415,7 +1415,7 @@
   function dcfQuery() {
     const v = id => (document.getElementById(id) || {}).value;
     const rf = v("dcf-rf"), mr = v("dcf-mr");
-    return `&projection_years=${v("dcf-years") || 5}` +
+    return `&projection_years=${v("dcf-years") || 10}` +
            `&terminal_growth_rate=${v("dcf-terminal") || 0.03}` +
            (rf ? `&risk_free_rate=${rf}` : "") + (mr ? `&market_return=${mr}` : "") +
            `&beta_floor=${v("dcf-betamin") || 0.50}&beta_ceiling=${v("dcf-betamax") || 2.50}` +
@@ -2124,6 +2124,14 @@
               <span>${P.label || "Parent's own business"}
                 <div style="font-size:0.7rem;opacity:0.6">${P.status === "ok" ? `standalone FY${P.standalone_latest_fy}${P.dcf_verdict ? " &middot; DCF: " + P.dcf_verdict : ""}${P.residual_income_verdict ? " &middot; residual income: " + P.residual_income_verdict : ""} &middot; cost of listed stakes taken out: ${cr(P.cost_of_listed_stakes_cr)}` : P.status || ""}</div></span>
               <span class="mono">${cr(P.value_cr)}</span></div>
+            ${(P.segments || []).length ? `<div style="margin:2px 0 6px 14px;font-size:0.76rem">
+              ${P.segments.map(g => `<div style="display:flex;justify-content:space-between;gap:10px;padding:2px 0">
+                <span>${g.segment}: ${g.basis} on ${g.metric} ${cr(g.metric_value_cr)}${g.metric_period ? " (" + g.metric_period + ")" : ""}
+                  <div style="font-size:0.68rem;opacity:0.6">multiple: ${g.multiple_source} &middot; figure: ${g.metric_source}${g.alternative ? ` &middot; for comparison, not in the total: ${g.alternative.label} ${cr(g.alternative.value_cr)}${g.alternative.source ? " (" + g.alternative.source + ")" : ""}` : ""}</div></span>
+                <span class="mono">${cr(g.value_cr)}</span></div>`).join("")}
+              <div style="display:flex;justify-content:space-between;padding:2px 0"><span>+ Standalone cash, investments and equity-accounted holdings, less debt</span><span class="mono">${cr(P.non_operating_net_cr)}</span></div>
+              <div style="display:flex;justify-content:space-between;padding:2px 0"><span>- Carrying amount of the listed stakes</span><span class="mono">${cr(P.cost_of_listed_stakes_cr)}</span></div>
+            </div>` : ""}
             <div style="display:flex;justify-content:space-between;padding:4px 0">
               <span>+ Listed stakes at market value</span><span class="mono">${cr(d.listed_market_value_cr)}</span></div>
             <div style="display:flex;justify-content:space-between;padding:4px 0">
@@ -2282,7 +2290,7 @@
     switchTab("dcf", tabEl("dcf"));
     setLoading("dcf-results", `Running DCF model for ${ticker.toUpperCase()}...`);
 
-    const years    = document.getElementById("dcf-years").value    || 5;
+    const years    = document.getElementById("dcf-years").value    || 10;
     const terminal = document.getElementById("dcf-terminal").value || 0.03;
     const rf       = document.getElementById("dcf-rf").value;
     const mr       = document.getElementById("dcf-mr").value;
@@ -2472,6 +2480,10 @@
             <div><b>Terminal value:</b> ${tr.moat
               ? `moat test passed (ROIC above WACC every year, median ${p(tr.historical_median_roic)}): return on new capital fades from ${p(tr.historical_median_roic)} to WACC ${p(tr.wacc)} over ${(tr.fade_path || []).length || 10} years, then ROIC = WACC.`
               : `return on new capital = WACC ${p(tr.wacc)} (moat test not passed${tr.historical_median_roic != null ? `; historical median ROIC ${p(tr.historical_median_roic)}` : ""}), so growth adds no value after the forecast.`}
+              ${tr.historical_median_roic_strict != null && tr.historical_median_roic != null
+                && Math.abs(tr.historical_median_roic - tr.historical_median_roic_strict) >= 0.005
+                ? ` ROIC on operating capital (work in progress left out, except any over 2 years old); with all work in progress counted, the median is ${p(tr.historical_median_roic_strict)}.`
+                : ""}
               Terminal-year reinvestment ${p(tr.reinvestment_rate_terminal_year)} of after-tax operating profit.</div>
             ${grid}</div>`;
         })()}
@@ -2541,6 +2553,7 @@
               ["+ Other cash-like items", b.inferred_cash_like, false],
               ["+ Current loans given", b.current_loans_given, false],
               ["+ Non-current investments", b.non_current_investments, false],
+              ["+ Equity-accounted holdings (associates, joint ventures; subsidiaries at cost when standalone)", b.equity_accounted_holdings, false],
               ["− Borrowings", -(b.borrowings || 0), true],
               [`− Lease liabilities (${L.basis && L.basis.startsWith("documented") ? "documented" : "estimated"})`,
                -((b.lease_liabilities ?? b.lease_liabilities_estimated) || 0), false,
