@@ -384,6 +384,87 @@ def _load_lambda_overrides():
     return rows
 
 
+# ── Cost-plus volume model (decided with Yllod, 31 Dec 2026) ─────────────
+# For businesses that pass input prices through at a fixed profit per unit
+# (CCL: green coffee, cost plus a per-kg margin), revenue growth mixes
+# volume and commodity price. Extrapolating nominal growth made profit and
+# plant grow with coffee prices. With a documented row in volume_inputs.csv:
+# volume fades from the documented rate to terminal growth (same fade as
+# revenue), price is flat except where a broker forecast for Years 1-2
+# implies a change, profit grows with volume (profit per unit held at the
+# base year's), revenue and working capital grow with volume x price, and
+# new plant is needed only once volume exceeds what today's producing
+# assets carry at the utilisation cap. Same documentation rules as the
+# lambda overrides: source and report date required, 15-month expiry.
+_VOLUME_CACHE = {"mtime": None, "rows": {}}
+VOLUME_REVIEW_MONTHS = 15
+
+
+def _load_volume_inputs():
+    import csv as _csv
+    path = os.environ.get("VOLUME_INPUTS_CSV") or os.path.join(
+        os.path.dirname(os.path.abspath(__file__)), "volume_inputs.csv")
+    try:
+        mt = os.path.getmtime(path)
+    except OSError:
+        return {}
+    if _VOLUME_CACHE["mtime"] == mt:
+        return _VOLUME_CACHE["rows"]
+    rows = {}
+    try:
+        with open(path, newline="", encoding="utf-8-sig") as fh:
+            for r in _csv.DictReader(fh):
+                sym = (r.get("symbol") or "").strip().upper().replace(".NS", "")
+                if sym:
+                    rows[sym] = {k: (v or "").strip() for k, v in r.items() if k}
+    except Exception:
+        return {}
+    _VOLUME_CACHE.update(mtime=mt, rows=rows)
+    return rows
+
+
+def _pct(v):
+    v = str(v or "").strip().rstrip("%")
+    if not v:
+        return None
+    x = float(v)
+    return x / 100.0 if abs(x) > 1.0 else x
+
+
+def _volume_inputs(symbol):
+    """(row or None, reason when ignored)."""
+    from datetime import datetime
+    sym = (symbol or "").upper().replace(".NS", "")
+    row = _load_volume_inputs().get(sym)
+    if not row:
+        return None, None
+    try:
+        vg = _pct(row.get("volume_growth_y1"))
+        ut = _pct(row.get("utilisation"))
+        cap = _pct(row.get("utilisation_cap")) or 0.90
+    except ValueError:
+        return None, "volume_growth_y1, utilisation or utilisation_cap is not a number"
+    if vg is None or not -0.5 < vg < 1.0:
+        return None, "volume_growth_y1 missing or outside -50% to +100%"
+    if ut is not None and not 0.05 <= ut <= 1.2:
+        return None, "utilisation must be between 5% and 120%"
+    if not 0.5 <= cap <= 1.2:
+        return None, "utilisation_cap must be between 50% and 120%"
+    if not row.get("source"):
+        return None, "no source given"
+    try:
+        rd = datetime.strptime(row.get("report_date") or "", "%Y-%m-%d").date()
+    except ValueError:
+        return None, "report_date missing or not YYYY-MM-DD"
+    age_m = (datetime.utcnow().date() - rd).days / 30.44
+    if age_m > VOLUME_REVIEW_MONTHS:
+        return None, (f"report is {age_m:.0f} months old; rows must be refreshed within "
+                      f"{VOLUME_REVIEW_MONTHS} months")
+    return {"volume_growth_y1": vg, "utilisation": ut, "utilisation_cap": cap,
+            "source": row.get("source"), "report_date": row.get("report_date"),
+            "note": row.get("note") or None}, None
+
+
 def _country_lambda(symbol):
     """(lambda, detail) for the country risk premium. 1.0 unless a valid,
     documented, in-date override exists."""
@@ -1981,7 +2062,7 @@ def get_convergence(
 # ─────────────────────────────────────────────────────────────────────────────
 
 # Requires: from fmp_data_layer import get_company_data   (add this import to main.py)
-DCF_BUILD = "2026-12-31a (investments accounted for using the equity method added in the equity bridge; minority interest at or above total equity is not a data error when owners' equity is negative and the lines agree; default horizon 10 years (calibration of 31 Dec 2026: lowest median and 90th-percentile gap to price in both markets); listed stakes and listed subsidiaries' minority holders on shares held when entered, stake % otherwise; ROIC for the moat test and the capex-heavy exception on operating capital: CWIP left out except CWIP provably over 2 years old, strict ROIC shown alongside; minority holders of listed subsidiaries in holdings.csv at market value, the rest of the filed minority interest at book; under 2 years of revenue history: Not Meaningful unless a broker forecast for Years 1-2 or a given growth rate is used; documented lease figures from lease_inputs.csv; credit rating on borrowings only, lease-adjusted rating when lease-adjusted cover is below 1.5x; undocumented lease rate = government yield + 1 point; leases and borrowings each at their own rate; tax saving on debt at the marginal rate; India lease liabilities estimated from finance costs, bounded by lease payments, deducted as debt and in WACC; all 144 Yahoo industry labels mapped to Damodaran industries; cost of equity = risk-free + beta x mature-market premium + lambda x country risk premium, lambda 1 unless a documented override; actual cost of debt only up to the synthetic rate + 2 points and not below the risk-free rate; waste companies on Environmental & Waste Services; missing interest flagged; terminal value bands: capex-heavy exception only up to 100% of EV and with positive final-year FCFF; 100-115% forecast window too short; above 115% model breakdown; capex on producing assets: CWIP commissioned over 2 years, asset turnover fades to the historical median; terminal reinvestment = g / return on new capital, = WACC unless the ROIC moat test passes (then a 10-year fade to WACC); terminal sensitivity grid; broker forecast for Years 1-2 from forecasts.csv; cost of equity vs cost of debt and WACC-growth spread checks; terminal-value check against the steady-state share; terminal growth defaults to the rates table: India 5%, US 3%; working-capital check by industry; all three tabs take the DCF tab's inputs; one DCF engine for /dcf, /convergence and /reverse-dcf; sanity checks; missing years annualised; levered industry beta for financial firms; line-by-line working capital; maintenance + growth capex; industry beta on detailed industry, no floor on industry betas; synthetic cost of debt; no assumed debt; no MI cap; data-error gate)"
+DCF_BUILD = "2026-12-31b (terminal-value check against the share of a company with the same growth path, constant cash margin, same WACC and terminal growth, + 10 points (Yllod, 31 Dec 2026; was the steady-state share at terminal growth from Year 1); cost-plus volume model from volume_inputs.csv: profit and plant follow volume, revenue and working capital follow volume x price, new plant only above the utilisation cap; 100-115% message no longer asks for a longer window at 10 years; beta clamped flag only when a bound applied; investments accounted for using the equity method added in the equity bridge; minority interest at or above total equity is not a data error when owners' equity is negative and the lines agree; default horizon 10 years (calibration of 31 Dec 2026: lowest median and 90th-percentile gap to price in both markets); listed stakes and listed subsidiaries' minority holders on shares held when entered, stake % otherwise; ROIC for the moat test and the capex-heavy exception on operating capital: CWIP left out except CWIP provably over 2 years old, strict ROIC shown alongside; minority holders of listed subsidiaries in holdings.csv at market value, the rest of the filed minority interest at book; under 2 years of revenue history: Not Meaningful unless a broker forecast for Years 1-2 or a given growth rate is used; documented lease figures from lease_inputs.csv; credit rating on borrowings only, lease-adjusted rating when lease-adjusted cover is below 1.5x; undocumented lease rate = government yield + 1 point; leases and borrowings each at their own rate; tax saving on debt at the marginal rate; India lease liabilities estimated from finance costs, bounded by lease payments, deducted as debt and in WACC; all 144 Yahoo industry labels mapped to Damodaran industries; cost of equity = risk-free + beta x mature-market premium + lambda x country risk premium, lambda 1 unless a documented override; actual cost of debt only up to the synthetic rate + 2 points and not below the risk-free rate; waste companies on Environmental & Waste Services; missing interest flagged; terminal value bands: capex-heavy exception only up to 100% of EV and with positive final-year FCFF; 100-115% forecast window too short; above 115% model breakdown; capex on producing assets: CWIP commissioned over 2 years, asset turnover fades to the historical median; terminal reinvestment = g / return on new capital, = WACC unless the ROIC moat test passes (then a 10-year fade to WACC); terminal sensitivity grid; broker forecast for Years 1-2 from forecasts.csv; cost of equity vs cost of debt and WACC-growth spread checks; terminal-value check against the steady-state share; terminal growth defaults to the rates table: India 5%, US 3%; working-capital check by industry; all three tabs take the DCF tab's inputs; one DCF engine for /dcf, /convergence and /reverse-dcf; sanity checks; missing years annualised; levered industry beta for financial firms; line-by-line working capital; maintenance + growth capex; industry beta on detailed industry, no floor on industry betas; synthetic cost of debt; no assumed debt; no MI cap; data-error gate)"
 
  
 def _json_safe(fn):
@@ -3534,6 +3615,52 @@ def get_dcf(
                             f"The operating margin is held at FY{_base_fy}'s, which may not "
                             f"reflect the new business mix.")
 
+        # ── Cost-plus volume model (volume_inputs.csv; Yllod, 31 Dec 2026) ──
+        _cp = None
+        _vol_idx = None
+        _cp_row, _cp_why = (_volume_inputs(raw_ticker) if (growth_source == "auto"
+                                                            and start_growth is None)
+                            else (None, None))
+        if _cp_why:
+            _dq_warnings.append(f"volume_inputs.csv row ignored: {_cp_why}")
+        if _cp_row and base_rev and base_rev > 0:
+            _vg1 = _cp_row["volume_growth_y1"]
+            _n_cp = projection_years
+            _vol_g = [(_vg1 if _n_cp == 1 else _vg1 + (terminal_growth_rate - _vg1) * (i / _n_cp))
+                      for i in range(_n_cp)]
+            # Price: flat, except the years a broker forecast covers, where
+            # price = forecast revenue growth over volume growth.
+            _px_g = [0.0] * _n_cp
+            if _fc_info.get("used"):
+                _fc_rev = [x * 1e7 for x in _fc_info.get("revenue_cr") or []]
+                _prev_r = base_rev
+                for _k, _rv in enumerate(_fc_rev[:_n_cp]):
+                    _px_g[_k] = (_rv / _prev_r) / (1 + _vol_g[_k]) - 1 if _prev_r else 0.0
+                    _prev_r = _rv
+            _vol_idx, _px_idx, _v, _pz = [], [], 1.0, 1.0
+            for _k in range(_n_cp):
+                _v *= (1 + _vol_g[_k]); _pz *= (1 + _px_g[_k])
+                _vol_idx.append(_v); _px_idx.append(_pz)
+            proj_rev_list = [base_rev * _vol_idx[_k] * _px_idx[_k] for _k in range(_n_cp)]
+            _gp_cp, _pr = [], base_rev
+            for _rv in proj_rev_list:
+                _gp_cp.append(_rv / _pr - 1); _pr = _rv
+            growth_path = [round(x, 4) for x in _gp_cp]
+            _cp = {"applied": True,
+                   "volume_growth_path": [round(x, 4) for x in _vol_g],
+                   "price_change_path": [round(x, 4) for x in _px_g],
+                   "price_basis": ("broker forecast revenue over volume growth for "
+                                   + ", ".join(_fc_info.get("years") or []) + "; flat after"
+                                   if _fc_info.get("used") else "flat (no broker forecast)"),
+                   "utilisation": _cp_row["utilisation"],
+                   "utilisation_cap": _cp_row["utilisation_cap"],
+                   "source": _cp_row["source"], "report_date": _cp_row["report_date"],
+                   "note": _cp_row["note"],
+                   "rule": ("profit grows with volume (profit per unit held at the base year's); "
+                            "revenue and working capital grow with volume x price; new plant only "
+                            "once volume exceeds what today's producing assets carry at the "
+                            "utilisation cap")}
+
         # ── Operating margin: forecast the MARGIN, derive the cost line ──────
         # Historical margins, newest first
         hist_margins = []
@@ -3593,7 +3720,14 @@ def get_dcf(
                     cost_model = (f"fixed + variable (variable {_slope*100:.0f}% "
                                   f"of revenue, R² {_r2:.2f})")
 
-        if variable_rate is not None:
+        if _cp:
+            # Cost-plus: operating profit = base profit x volume index; the
+            # cost line is whatever the revenue (volume x price) leaves.
+            variable_rate = None
+            cost_model = "cost-plus: profit per unit held, profit grows with volume"
+            _base_op = margin_used * base_rev
+            proj_opex_list = [r - _base_op * _vol_idx[i] for i, r in enumerate(proj_rev_list)]
+        elif variable_rate is not None:
             # Fixed costs grow with inflation, proxied by terminal growth
             proj_opex_list = [fixed_cost * ((1 + terminal_growth_rate) ** (i + 1))
                               + variable_rate * r
@@ -3873,12 +4007,25 @@ def get_dcf(
                 if capex_method == "pct_revenue":
                     _cx_maint, _cx_growth = _capex_parts(proj_rev, prior_rev, proj_depr)
                 else:
-                    _target_t = proj_rev / _T_t
+                    if _cp and _cp.get("utilisation"):
+                        # Cost-plus: today's producing assets carry volume up
+                        # to the utilisation cap; plant grows with volume beyond it.
+                        _headroom = _cp["utilisation_cap"] / _cp["utilisation"]
+                        _target_t = _P0 * max(1.0, _vol_idx[idx] / _headroom)
+                    elif _cp:
+                        _target_t = _P0 * _vol_idx[idx]
+                    else:
+                        _target_t = proj_rev / _T_t
                     # Growth capex only for producing assets the revenue needs
                     # beyond today's plus the CWIP commissioned this year. When
-                    # revenue FALLS the asset base still runs down as before.
+                    # revenue FALLS the asset base still runs down as before
+                    # (cost-plus: only when VOLUME falls).
                     _need = _target_t - _P_prev - _C_t
-                    _floor = min(0.0, (proj_rev - prior_rev) / _T_t)
+                    if _cp:
+                        _vprev = _vol_idx[idx - 1] if idx > 0 else 1.0
+                        _floor = min(0.0, _P0 * (_vol_idx[idx] - _vprev))
+                    else:
+                        _floor = min(0.0, (proj_rev - prior_rev) / _T_t)
                     _cx_maint, _cx_growth = proj_depr, max(_need, _floor)
                 proj_capex = max(_cx_maint + _cx_growth, 0.0)
                 _P_t = _P_prev + _C_t + proj_capex - proj_depr
@@ -3955,7 +4102,9 @@ def get_dcf(
         # Everything rolls forward one more year with the same formulas.
         # (Terminal growth was capped against the risk-free rate at the top.)
         term_rev = proj_rev_list[-1] * (1 + terminal_growth_rate)
-        if variable_rate is not None:
+        if _cp:
+            term_opex = term_rev - margin_used * base_rev * _vol_idx[-1] * (1 + terminal_growth_rate)
+        elif variable_rate is not None:
             # Same cost model as the projection years (it used a flat margin
             # here even when the projection used fixed + variable costs)
             term_opex = (fixed_cost * ((1 + terminal_growth_rate) ** (projection_years + 1))
@@ -4350,7 +4499,27 @@ def get_dcf(
         _tv_share = (pv_terminal_value / enterprise_value
                      if enterprise_value and enterprise_value > 0 else None)
         _steady = ((1 + terminal_growth_rate) / (1 + wacc)) ** projection_years
-        _tv_limit = min(_steady + 0.10, 1.0)
+        # Benchmark (Yllod, 31 Dec 2026): the terminal-value share of a company
+        # with THIS forecast's growth path (profit growth: volume under the
+        # cost-plus model, revenue otherwise), a constant cash margin, the
+        # same WACC and terminal growth. The steady-state share above assumes
+        # growth at the terminal rate from Year 1, which a 10-year fade from
+        # high growth departs from on arithmetic alone (20 of the 41 Model
+        # Not Reliable names on 31 Dec were within 7 points of this
+        # benchmark). The check now flags only cash flows that are weak for
+        # the growth assumed: heavy capex, working-capital build, burn.
+        _bench_path = (_cp["volume_growth_path"] if _cp else list(growth_path))
+        _bench = None
+        if wacc > terminal_growth_rate and _bench_path:
+            _ix, _pvb = 1.0, 0.0
+            for _t, _gt in enumerate(_bench_path[:projection_years], start=1):
+                _ix *= (1 + _gt)
+                _pvb += _ix / ((1 + wacc) ** _t)
+            _tvb = (_ix * (1 + terminal_growth_rate) / (wacc - terminal_growth_rate)
+                    / ((1 + wacc) ** len(_bench_path[:projection_years])))
+            _bench = _tvb / (_pvb + _tvb) if (_pvb + _tvb) > 0 else None
+        _tv_base = _bench if _bench is not None else _steady
+        _tv_limit = min(_tv_base + 0.10, 1.0)
         _nopat_sum = sum(r["nop_after_tax"] for r in projection_table)
         _reinv_sum = sum((-r["capex"]) - r["depreciation_addback"] - r["delta_nwc"]
                          for r in projection_table)
@@ -4399,9 +4568,15 @@ def get_dcf(
                         f"so it does all the work while the explicit years burn cash "
                         f"(present value of Years 1-{projection_years}: {total_pv_fcff:,.0f})")
         elif _tv_pass is False and _tv_share is not None and _tv_share > 1.0:
-            _tv_note = (f"forecast window too short: terminal value is {_tv_share:.0%} of enterprise "
-                        f"value and the explicit years have negative value in total "
-                        f"({total_pv_fcff:,.0f}); rerun with 7 to 10 projection years")
+            _tv_note = ((f"forecast window too short: terminal value is {_tv_share:.0%} of enterprise "
+                         f"value and the explicit years have negative value in total "
+                         f"({total_pv_fcff:,.0f}); rerun with 10 projection years")
+                        if projection_years < 10 else
+                        (f"explicit cash flow negative over {projection_years} years: terminal value "
+                         f"is {_tv_share:.0%} of enterprise value and Years 1-{projection_years} "
+                         f"have negative value in total ({total_pv_fcff:,.0f}); a longer window "
+                         f"would not fix this; check the forecast itself (growth, margin, "
+                         f"capital needed per rupee of new revenue)"))
         elif _tv_pass is False and _capex_heavy and not (_fcff_last is not None and _fcff_last > 0):
             _tv_note = (f"capex-heavy (reinvestment {_reinv_rate:.0%} of after-tax operating profit), "
                         f"but free cash flow in the final explicit year is not positive "
@@ -4421,12 +4596,19 @@ def get_dcf(
                             f"historical median "
                             f"{'n/a' if _roic_med is None else f'{_roic_med:.1%}'} "
                             f"(both on {_roic_basis})")
-        _sanity.append({"check": "terminal value share at most the steady-state share + 10 points",
+        _sanity.append({"check": "terminal value share at most the growth-path share + 10 points",
                         "value": round(_tv_share, 4) if _tv_share is not None else None,
                         "threshold": round(_tv_limit, 4),
                         "passed": _tv_pass,
-                        "limit_basis": (f"steady-state share ((1+g)/(1+WACC))^{projection_years} = "
-                                        f"{_steady:.1%}, + 10 points"),
+                        "limit_basis": ((f"share for a company with this forecast's "
+                                         f"{'volume' if _cp else 'revenue'} growth path, constant "
+                                         f"cash margin, same WACC and terminal growth = "
+                                         f"{_bench:.1%}, + 10 points")
+                                        if _bench is not None else
+                                        (f"steady-state share ((1+g)/(1+WACC))^{projection_years} = "
+                                         f"{_steady:.1%}, + 10 points")),
+                        "growth_path_share": round(_bench, 4) if _bench is not None else None,
+                        "steady_state_share": round(_steady, 4),
                         "detail": _tv_note,
                         "capex_heavy": _capex_heavy,
                         "band": _tv_band,
@@ -4660,7 +4842,7 @@ def get_dcf(
                     "source":        beta_source,
                     "raw_from_data": round(raw_beta, 3),
                     "used":          round(beta, 3),
-                    "clamped":       abs(raw_beta - beta) > 1e-9,
+                    "clamped":       bool(_beta_info.get("clamped")),
                     "bounds":        [beta_floor, beta_ceiling],
                     "computed_beta": (round(computed_beta, 3)
                                       if computed_beta is not None else None),
@@ -4823,6 +5005,7 @@ def get_dcf(
                              "constant, because the figure flows directly into "
                              "projected capital expenditure."),
                 },
+                "cost_plus_volume_model": _cp,
                 "cost_model": {
                     "method":        cost_model,
                     "fixed_cost":    round(fixed_cost, 0) if fixed_cost else None,
