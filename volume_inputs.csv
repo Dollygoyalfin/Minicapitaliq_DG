@@ -1,0 +1,2 @@
+symbol,volume_growth_y1,utilisation,utilisation_cap,source,report_date,reviewed_on,note
+CCL,15%,65%,90%,CCL Products Q4 FY26 earnings call (8 May 2026): FY27 guidance ~15% volume growth; FY26 capacity utilisation ~65% (FY26 revenue +46% = 18-20% volume + 20-25% price); guidance reaffirmed in Q1 and Q2 FY27,2026-05-08,2026-12-31,"cost-plus (green coffee passed through, profit per kg held); utilisation cap 90% is the default; price flat unless a broker forecast for FY27-FY28 is in forecasts.csv"
