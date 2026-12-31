@@ -1,7 +1,7 @@
 name: Overnight Steps
 
 # Runs overnight.py on a GitHub runner, so the laptop can be closed
-# (30 Dec 2026; steps updated 31 Dec 2026). Every step runs one after another; the outputs come back as
+# (30 Dec 2026; steps updated 31 Dec 2026 for the 1 Jan 2027 run). Every step runs one after another; the outputs come back as
 # one artifact. The concurrency group is shared with the nightly refresh and
 # the full backfill, so GitHub queues them instead of letting two jobs write
 # to Supabase at once (the cause of the 29 Dec statement timeouts).
@@ -45,12 +45,10 @@ jobs:
           name: overnight-outputs
           path: |
             overnight_log.txt
-            prices_backfill.txt
-            standalone.txt
-            amc_*.txt
-            sotp_*.json
+            refresh_*.txt
             dcf_*.json
             reports.txt
             report_comparison.csv
             forecasts_proposed.csv
             snapshot.txt
+            mnr.txt
