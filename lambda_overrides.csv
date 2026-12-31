@@ -1,4 +1,30 @@
 symbol,domestic_revenue_share,source,report_date,reviewed_on,note
 TCS,5.9%,"TCS Q4 FY26 results release, Growth by Markets table: India 5.9% of FY26 revenue (FY25 8.6%)",2026-03-31,2026-12-31,"IT services exporter; lambda floored at 0.50 (Yllod, 31 Dec 2026)"
 PERSISTENT,8.8%,"Persistent Systems Q4 FY26 fact sheet (NSE filing, 21 Apr 2026): India 8.8% of FY26 revenue",2026-03-31,2026-12-31,IT services exporter; lambda floored at 0.50
-SUNPHARMA,33.1%,"Sun Pharma Q4 FY26 press release: India formulation sales FY26 Rs 19,290.4 cr of consolidated sales Rs 58,220.1 cr",2026-03-31,2026-12-31,pharma exporter; lambda floored at 0.50
+SUNPHARMA,33.1%,"Sun Pharma Q4 FY26 press release: India formulation sales FY26 Rs 19,290.4 cr of consolidated sales Rs 58,220.1 cr",2026-03-31,2026-12-31,pharma; lambda floored at 0.50
+INFY,2.9%,"Infosys Form 20-F FY2026, revenues by geography: India US$576 mn of US$20,158 mn",2026-03-31,2026-12-31,"the Q4 FY26 fact sheet's 9.1% is Rest of the world (US$1,798 mn), not India; lambda floored at 0.50"
+HCLTECH,3.2%,"HCLTech Q4 FY26 investor release (NSE, 21 Apr 2026), services revenue by geography: India 3.2% of FY26",2026-03-31,2026-12-31,share of services revenue; lambda floored at 0.50
+WIPRO,2.5%,"Wipro Form 20-F FY2026, revenue by country: India Rs 23,446 mn of Rs 928,093 mn",2026-03-31,2026-12-31,lambda floored at 0.50
+LTM,11.7%,"LTM (formerly LTIMindtree) FY26 investor release: North America 73.4%, Europe 14.9% of FY26 revenue; remainder (Rest of World incl. India) 11.7%",2026-03-31,2026-12-31,upper bound: India is inside Rest of World; lambda floored at 0.50 either way
+COFORGE,14.2%,"Coforge FY26 results: Rest of World (incl. India) Rs 23,258 mn of Rs 164,027 mn",2026-03-31,2026-12-31,upper bound: India is inside Rest of World; lambda floored at 0.50 either way
+MPHASIS,4.9%,"Mphasis Annual Report 2026, geographic revenue: India Rs 7,755 mn of Rs 158,796 mn",2026-03-31,2026-12-31,lambda floored at 0.50
+KPITTECH,24.7%,"KPIT Technologies Annual Report 2026, segment revenue: Rest of World (incl. India) Rs 15,926 mn of Rs 64,549 mn",2026-03-31,2026-12-31,upper bound: India is inside Rest of World; lambda floored at 0.50 either way
+LTTS,13.9%,L&T Technology Services Q4 FY26 investor release (22 Apr 2026): India 13.9% of FY26 revenue,2026-03-31,2026-12-31,lambda floored at 0.50
+TATAELXSI,18.0%,"Tata Elxsi Q4 FY26 earnings presentation and fact sheet (NSE, 21 Apr 2026): India 18.0% of FY26 revenue",2026-03-31,2026-12-31,"chart text extracted out of order; every regional share in the chart is under 50% (largest 40.9%), so lambda is 0.50 whichever label is India"
+TATATECH,40.5%,"Tata Technologies Annual Report 2026, revenue by geography: India Rs 22,275 mn of Rs 55,056 mn",2026-03-31,2026-12-31,lambda floored at 0.50
+BSOFT,14.2%,"Birlasoft Annual Report 2025-26, client geography: Americas 85.8%, Rest of World (incl. India) 14.2%",2026-03-31,2026-12-31,upper bound: India is inside Rest of World; lambda floored at 0.50 either way
+SONATSOFTW,72.6%,"Sonata Software FY26 results (7 May 2026): Domestic Products & Services revenue Rs 7,772.1 cr of consolidated Rs 10,701.2 cr",2026-03-31,2026-12-31,NOT an exporter by revenue: lambda 0.726. By EBITDA the domestic business is 26.7% (Rs 197.9 cr of Rs 741.3 cr): low-margin licence resale. Rule is revenue share (27 Dec); flagged for Yllod
+ECLERX,5.0%,"eClerx Q4 FY26 results: North America 78%, Europe 17%, Rest of World (incl. India) 5% of Q4 revenue",2026-03-31,2026-12-31,"quarter figure, upper bound; lambda floored at 0.50 either way"
+HEXT,5.8%,"Hexaware Annual Report CY2025, revenue by geography: Asia Pacific (incl. India) Rs 7,765 mn of Rs 134,304 mn",2025-12-31,2026-12-31,calendar-year filer; upper bound; lambda floored at 0.50 either way
+DRREDDY,18.5%,"Dr Reddy's Q4 and FY26 results (12 May 2026): India Rs 62,186 mn of revenue Rs 335,933 mn",2026-03-31,2026-12-31,lambda floored at 0.50
+LUPIN,29.5%,"Lupin FY26 results press release: India sales Rs 81,140 mn of sales Rs 274,875 mn",2026-03-31,2026-12-31,lambda floored at 0.50
+ZYDUSLIFE,42%,Motilal Oswal Zydus Lifesciences result update (20 May 2026): India sales (formulations + consumer) 42% of Q4 FY26 sales,2026-03-31,2026-12-31,quarter figure; Q4 India formulations alone 24% of revenue; lambda floored at 0.50
+TORNTPHARM,54.7%,"Torrent Pharma FY26 results: India revenue Rs 7,645 cr of revenue Rs 13,980 cr",2026-03-31,2026-12-31,includes JB Pharma from 21 Jan 2026; lambda 0.547
+NATCOPHARM,10.8%,"Natco Pharma FY26 results: domestic formulations Rs 440.9 cr of revenue Rs 4,078.3 cr",2026-03-31,2026-12-31,"API (Rs 234.7 cr) partly domestic, so at most about 17%; lambda floored at 0.50"
+AJANTPHARM,31%,Ajanta Pharma Directors' Report FY26: export markets 69% of total revenue,2026-03-31,2026-12-31,lambda floored at 0.50
+CAPLIPOINT,0%,"Caplin Point FY26 results: US Rs 471 cr of revenue Rs 2,187 cr, the rest emerging markets (Latin America, Africa); Q1 FY26 geographic mix emerging markets 79%, US 21%, no India sales disclosed",2026-03-31,2026-12-31,exporter; lambda floored at 0.50
+NEULANDLAB,23.9%,"Neuland Laboratories FY26 results: India Rs 48,409.19 lakh of revenue Rs 2,02,298.54 lakh",2026-03-31,2026-12-31,lambda floored at 0.50
+ANTHEM,15%,Anthem Biosciences Annual Report 2025-26: exports 85% of revenue from operations,2026-03-31,2026-12-31,lambda floored at 0.50
+CONCORDBIO,53.4%,"Concord Biotech FY26 results: domestic revenue Rs 563.6 cr of Rs 1,054.9 cr (exports Rs 491.3 cr)",2026-03-31,2026-12-31,NOT mainly an exporter: lambda 0.534
+EMCURE,43.8%,"Emcure Pharmaceuticals FY26 results: domestic sales Rs 4,027 cr of revenue Rs 9,204 cr",2026-03-31,2026-12-31,lambda floored at 0.50
+BLUEJET,10%,"Blue Jet Healthcare BRSR FY2025-26 (NSE, 18 Aug 2026): exports about 90% of total turnover",2026-03-31,2026-12-31,standalone basis; lambda floored at 0.50
