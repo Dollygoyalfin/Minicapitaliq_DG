@@ -128,9 +128,23 @@ jobs:
           DATABASE_URL: ${{ secrets.DATABASE_URL }}
         run: python events_calendar.py all
 
+      # Nifty 50 Total Return Index closes for the paper book's benchmark.
+      # niftyindices.com sits behind Cloudflare: cloudscraper is the fallback
+      # when a plain request is refused. A failed fetch is logged and the
+      # report falls back to the equal-weight index, so it never stops the job.
+      - name: Nifty 50 TRI (paper book benchmark)
+        if: always()
+        continue-on-error: true
+        env:
+          DATABASE_URL: ${{ secrets.DATABASE_URL }}
+        run: |
+          pip install --quiet cloudscraper || true
+          python paper_portfolio.py tri-update
+
       # Fills yesterday's orders at the next price, marks the book to market,
       # and rebalances once a week. Runs after the DCF snapshot so it trades
-      # the same shortlist the digest shows tonight. --all runs every book
+      # the same shortlist the digest shows tonight. Credits dividends on the
+      # ex-date for every book. --all runs every book
       # (shortlist-v1 and, from 3 Jan 2027, shortlist-v2), each on its own
       # frozen rules.
       - name: Paper portfolio
