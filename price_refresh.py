@@ -33,7 +33,14 @@ Usage:
     python price_refresh.py india
     python price_refresh.py us
     python price_refresh.py check      # health check only
-    python price_refresh.py repair TICKER   # re-download full adjusted history
+    python price_refresh.py repair TICKER [--dry-run]
+                                       # rebuild one ticker's history (see below)
+    python price_refresh.py rebuild india [--dry-run]
+                                       # one-off: every India ticker, split-only
+
+Prices are stored as traded, adjusted for splits and bonuses only (not for
+dividends): the same basis as NSE's bhavcopy, and what the paper book needs,
+since it credits dividends itself on the ex-date (1 Jan 2027, Yllod).
 """
 
 import io
@@ -44,14 +51,15 @@ import csv
 from datetime import date, timedelta
 from data_store import _conn
 
-PRICE_BUILD = "2026-10-06 (DB reconnect; no mid-session US closes)"
+PRICE_BUILD = ("2027-01-01 (refresh starts after the last day with full coverage; split repair rebuilds the whole stored history on a split-only basis and never stores today's bar; REIT and InvIT series kept; 2026-10-06: DB reconnect; no mid-session US closes)")
 
 MAX_BACKFILL_DAYS = 90      # never try to heal more than this in one run
 STALE_AFTER_DAYS = 5        # calendar days; covers a weekend plus a holiday
 MIN_COVERAGE_PCT = 90       # share of the universe that must have the latest
                             # close. A fresh date on 73% of stocks is not
                             # "current" - it is a quarter of the market missing.
-KEEP_SERIES = ("EQ", "BE", "BZ", "SM", "ST")   # equity incl. ETFs, T2T, SME
+KEEP_SERIES = ("EQ", "BE", "BZ", "SM", "ST",   # equity incl. ETFs, T2T, SME
+               "RR", "IV")                     # REITs and InvITs (EMBASSY, BIRET had no prices)
 
 
 # ── Universe ─────────────────────────────────────────────────────────────────
@@ -83,6 +91,31 @@ def last_stored_date(tickers):
             return cur.fetchone()[0]
     finally:
         conn.close()
+
+
+def last_complete_date(tickers, min_share: float = MIN_COVERAGE_PCT / 100.0,
+                       lookback_days: int = MAX_BACKFILL_DAYS):
+    """The latest date on which at least min_share of the tickers have a
+    close. The refresh starts the day after it, not after MAX(date): a day
+    that only a few tickers have (the split repair once stored 31 Dec 2026
+    for 5% of India from Yahoo before NSE published it) must still be
+    fetched for everyone else. Re-fetching a day is harmless (upsert)."""
+    if not tickers:
+        return None
+    conn = _conn()
+    try:
+        with conn.cursor() as cur:
+            cur.execute("""SELECT date, COUNT(*) FROM price_history
+                           WHERE ticker = ANY(%s) AND date >= CURRENT_DATE - %s
+                           GROUP BY date ORDER BY date DESC""",
+                        (list(tickers), lookback_days))
+            need = min_share * len(tickers)
+            for d, n in cur.fetchall():
+                if n >= need:
+                    return d
+    finally:
+        conn.close()
+    return None
 
 
 def _bulk_upsert(rows):
@@ -205,13 +238,15 @@ def refresh_india():
     if not tickers:
         print("India: no tickers in universe.")
         return 0
-    last = last_stored_date(tickers)
+    last = last_complete_date(tickers)
+    newest = last_stored_date(tickers)
     today = date.today()
     start = (last + timedelta(days=1)) if last else today - timedelta(days=7)
     start = max(start, today - timedelta(days=MAX_BACKFILL_DAYS))
     days = list(_weekdays(start, today))
-    print(f"India: last stored close {last}; checking {len(days)} weekday(s) "
-          f"from {start} via NSE bhavcopy")
+    print(f"India: last fully covered close {last}"
+          + (f" (newest row {newest}, on too few tickers)" if newest and last and newest > last else "")
+          + f"; checking {len(days)} weekday(s) from {start} via NSE bhavcopy")
 
     wanted = {t.replace(".NS", ""): t for t in tickers}
     total, got_days, errors = 0, 0, 0
@@ -343,11 +378,11 @@ def refresh_us():
     if not tickers:
         print("US: no tickers in universe.")
         return 0
-    last = last_stored_date(tickers)
+    last = last_complete_date(tickers)
     today = date.today()
     start = (last - timedelta(days=3)) if last else today - timedelta(days=10)
     start = max(start, today - timedelta(days=MAX_BACKFILL_DAYS))
-    print(f"US: last stored close {last}; downloading from {start} "
+    print(f"US: last fully covered close {last}; downloading from {start} "
           f"for {len(tickers)} tickers")
     n = refresh_yfinance_with_retry(tickers, start, "US")
     print(f"US: {n:,} rows written.")
@@ -380,19 +415,163 @@ def detect_splits(days_back: int = 10, threshold: float = 0.40):
         conn.close()
 
 
-def repair_history(ticker: str, years: int = 5):
+REPAIR_KEEP_TOL = 0.005    # a stored close within 0.5% of Yahoo's is kept (NSE's
+                           # official close vs Yahoo's last trade)
+REPAIR_FIT_TOL = 0.25      # a row must sit within 25% of its neighbours once scaled
+
+
+def _yahoo_split_only(ticker: str, years: int):
+    """Yahoo's daily closes adjusted for splits and bonuses only
+    (auto_adjust=False: 'Close' is split-adjusted, 'Adj Close' would add
+    dividends), and its split list {ex_date: ratio}."""
     import yfinance as yf
+    _quiet_yfinance()
     sub = yf.download(ticker, period=f"{years}y", interval="1d",
-                      auto_adjust=True, progress=False)
+                      auto_adjust=False, actions=True, progress=False)
     if sub is None or sub.empty:
-        return 0
+        return {}, {}
     if hasattr(sub.columns, "levels"):          # yfinance multi-index quirk
         sub.columns = sub.columns.get_level_values(0)
-    sub = sub.dropna(subset=["Close"])
-    rows = [(ticker, idx.date(), float(r["Close"]),
-             int(r["Volume"]) if r.get("Volume") == r.get("Volume") else None)
-            for idx, r in sub.iterrows()]
-    return _bulk_upsert(rows)
+    closes, splits = {}, {}
+    for idx, r in sub.iterrows():
+        d = idx.date()
+        c = r.get("Close")
+        if c == c and c is not None and float(c) > 0:
+            v = r.get("Volume")
+            closes[d] = (float(c), int(v) if v == v and v is not None else None)
+        sr = r.get("Stock Splits")
+        if sr == sr and sr and float(sr) > 0 and abs(float(sr) - 1.0) > 1e-9:
+            splits[d] = float(sr)
+    return closes, splits
+
+
+def plan_repair(stored: dict, yahoo: dict, splits: dict, today: date):
+    """Pure function. stored / yahoo: {date: (close, volume)}; splits:
+    {ex_date: ratio}. Returns (upserts [(date, close, volume)], deletes
+    [date], notes {reason: count}) that put the series on a split-only basis:
+      - a date Yahoo has: Yahoo's close, unless the stored one is within
+        0.5% of it (kept); a Yahoo close that cannot be explained by a split
+        or a dividend against the stored one (over 25% off both) is not used;
+      - a date only stored (Yahoo's NSE history has gaps): divided by the
+        splits after it when that brings it in line with its neighbours,
+        kept when it already is, deleted when neither fits (a bad print);
+      - a date only Yahoo has: added;
+      - today and later: never written (bhavcopy stores today's close)."""
+    ups, dels, notes = [], [], {}
+    def note(k):
+        notes[k] = notes.get(k, 0) + 1
+    ex_dates = sorted(splits)
+    def factor_after(d):
+        f = 1.0
+        for x in ex_dates:
+            if x > d:
+                f *= splits[x]
+        return f
+    ydates = sorted(d for d in yahoo if d < today)
+    def neighbour(d):
+        # nearest Yahoo close within 10 days, on either side
+        import bisect
+        i = bisect.bisect_left(ydates, d)
+        best = None
+        for j in (i - 1, i):
+            if 0 <= j < len(ydates) and abs((ydates[j] - d).days) <= 10:
+                if best is None or abs((ydates[j] - d).days) < abs((best - d).days):
+                    best = ydates[j]
+        return yahoo[best][0] if best else None
+    for d in sorted(set(stored) | set(ydates)):
+        if d >= today:
+            continue
+        s = stored.get(d)
+        y = yahoo.get(d)
+        if y and s:
+            sc, yc = s[0], y[0]
+            if abs(sc / yc - 1) <= REPAIR_KEEP_TOL:
+                note("kept (matches Yahoo)")
+                continue
+            f = factor_after(d)
+            if abs(sc / f / yc - 1) <= REPAIR_FIT_TOL or abs(sc / yc - 1) <= REPAIR_FIT_TOL:
+                ups.append((d, yc, y[1]))
+                note("replaced by Yahoo split-only close")
+            else:
+                note("left: Yahoo close unexplained")
+        elif y:
+            ups.append((d, y[0], y[1]))
+            note("added from Yahoo")
+        else:
+            sc = s[0]
+            ref = neighbour(d)
+            if ref is None:
+                note("left: no Yahoo neighbour")
+                continue
+            f = factor_after(d)
+            if abs(sc / ref - 1) <= REPAIR_FIT_TOL:
+                note("kept (in line with neighbours)")
+            elif f != 1.0 and abs(sc / f / ref - 1) <= REPAIR_FIT_TOL:
+                ups.append((d, sc / f, (int(s[1] * f) if s[1] is not None else None)))
+                note("rescaled by splits after it")
+            else:
+                dels.append(d)
+                note("deleted: bad print")
+    return ups, dels, notes
+
+
+def repair_history(ticker: str, years: int = 5, dry_run: bool = False):
+    """Rebuild one ticker's stored history on a split-only basis (see
+    plan_repair). Returns the number of rows written or deleted (planned,
+    with dry_run)."""
+    yahoo, splits = _yahoo_split_only(ticker, years)
+    if not yahoo:
+        return 0
+    first = min(yahoo)
+    conn = _conn()
+    try:
+        with conn.cursor() as cur:
+            cur.execute("""SELECT date, close, volume FROM price_history
+                           WHERE ticker=%s AND date >= %s""", (ticker, first))
+            stored = {d: (float(c), v) for d, c, v in cur.fetchall() if c}
+    finally:
+        conn.close()
+    ups, dels, notes = plan_repair(stored, yahoo, splits, date.today())
+    summary = ", ".join(f"{k} {v}" for k, v in sorted(notes.items()))
+    split_txt = ", ".join(f"{d} x{r:g}" for d, r in sorted(splits.items())) or "none"
+    print(f"    {ticker}: splits {split_txt}; {summary}"
+          + ("  [dry run, nothing written]" if dry_run else ""))
+    if dry_run:
+        return len(ups) + len(dels)
+    n = _bulk_upsert([(ticker, d, c, v) for d, c, v in ups])
+    if dels:
+        conn = _conn()
+        try:
+            with conn.cursor() as cur:
+                cur.execute("DELETE FROM price_history WHERE ticker=%s AND date = ANY(%s)",
+                            (ticker, dels))
+            conn.commit()
+        finally:
+            conn.close()
+    return n + len(dels)
+
+
+def rebuild_market(market: str, dry_run: bool = True, pause: float = 1.5):
+    """One-off: rebuild every ticker of a market on the split-only basis.
+    Run with --dry-run first; the summary lists what would change."""
+    tickers = sorted(universe(market))
+    print(f"Rebuild {market}: {len(tickers)} tickers"
+          + (" (dry run, nothing written)" if dry_run else ""))
+    changed, empty = 0, []
+    for i, t in enumerate(tickers, 1):
+        try:
+            n = repair_history(t, dry_run=dry_run)
+            if n:
+                changed += 1
+            elif n == 0:
+                pass
+        except Exception as e:
+            print(f"    {t}: FAILED ({str(e)[:80]})")
+            empty.append(t)
+        time.sleep(pause)
+    print(f"Rebuild {market}: {changed} of {len(tickers)} tickers "
+          f"{'would change' if dry_run else 'changed'}"
+          + (f"; failed: {', '.join(empty[:20])}" if empty else ""))
 
 
 def split_guard():
@@ -467,9 +646,14 @@ def health():
 if __name__ == "__main__":
     print(f"price_refresh {PRICE_BUILD}")
     cmd = sys.argv[1] if len(sys.argv) > 1 else "all"
+    dry = "--dry-run" in sys.argv
     if cmd == "repair" and len(sys.argv) > 2:
         t = sys.argv[2].upper()
-        print(f"{t}: {repair_history(t):,} rows rewritten")
+        n = repair_history(t, dry_run=dry)
+        print(f"{t}: {n:,} rows {'would change' if dry else 'written or deleted'}")
+        sys.exit(0)
+    if cmd == "rebuild" and len(sys.argv) > 2:
+        rebuild_market(sys.argv[2].lower(), dry_run=dry)
         sys.exit(0)
     if cmd in ("all", "india"):
         try:
