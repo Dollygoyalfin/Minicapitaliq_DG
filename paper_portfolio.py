@@ -77,7 +77,7 @@ if hasattr(sys.stdout, "reconfigure"):
 
 from data_store import _conn
 
-PAPER_BUILD = ("2026-12-31b (new books charge itemised Indian costs: zero "
+PAPER_BUILD = ("2026-12-31c (Nifty 50 TRI answer read when single-quoted, and quoted in the log when unreadable; 2026-12-31b: new books charge itemised Indian costs: zero "
                "brokerage on delivery, STT, stamp duty, exchange, SEBI and IPFT fees, "
                "GST, DP charge per sale, slippage; dividends credited on the ex-date "
                "in every book; time-weighted return, XIRR of the money in trades and "
@@ -867,13 +867,40 @@ TRI_HEADERS = {
 }
 
 
+def _tri_decode(raw):
+    """niftyindices wraps its rows in a string inside {"d": ...}. The string is
+    not always strict JSON (1 Jan 2027: both fetches failed with 'Expecting
+    value: line 1 column 2', the mark of single-quoted keys), so a Python-style
+    literal is accepted too. Anything else raises with the first characters,
+    so the log shows what the site really sent."""
+    import ast
+    if raw is None:
+        return []
+    if not isinstance(raw, str):
+        return raw
+    txt = raw.strip()
+    if not txt:
+        return []
+    try:
+        return json.loads(txt)
+    except ValueError:
+        pass
+    try:
+        out = ast.literal_eval(txt)
+        if isinstance(out, (list, tuple)):
+            return list(out)
+    except (ValueError, SyntaxError):
+        pass
+    raise ValueError(f"unreadable TRI answer, starts: {txt[:120]!r}")
+
+
 def parse_tri_rows(payload):
     """Pure function. niftyindices' answer {"d": "<json list>"} -> [(date, tri)].
     Accepts the date as 'Date' or 'HistoricalDate' ('01 Apr 2026' or
     '01-Apr-2026') and the value as 'TotalReturnsIndex' or 'TRI'."""
     from datetime import datetime
     raw = payload.get("d") if isinstance(payload, dict) else payload
-    rows = json.loads(raw) if isinstance(raw, str) else (raw or [])
+    rows = _tri_decode(raw)
     out = []
     for r in rows:
         ds = (r.get("Date") or r.get("HistoricalDate") or "").strip()
@@ -899,7 +926,7 @@ def _parse_or_explain(payload):
     if not rows:
         raw = payload.get("d") if isinstance(payload, dict) else payload
         try:
-            got = json.loads(raw) if isinstance(raw, str) else (raw or [])
+            got = _tri_decode(raw)
         except Exception:
             got = []
         if got:
@@ -907,6 +934,15 @@ def _parse_or_explain(payload):
             raise RuntimeError(f"answer had {len(got)} rows but none could be read; "
                                f"first row's fields: {keys}")
     return rows
+
+
+def _tri_body(text):
+    """The HTTP body: JSON ({"d": ...}) normally; reported with its first
+    characters when it is not (an HTML page means the site refused us)."""
+    try:
+        return json.loads(text)
+    except ValueError:
+        raise ValueError(f"answer is not JSON, starts: {text.strip()[:120]!r}")
 
 
 def _tri_post(start, end):
@@ -919,16 +955,16 @@ def _tri_post(start, end):
             c.get("https://www.niftyindices.com/reports/historical-data")
             r = c.post(TRI_URL, json=body)
             r.raise_for_status()
-            return _parse_or_explain(r.json())
+            return _parse_or_explain(_tri_body(r.text))
     except Exception as e:
-        errors.append(f"httpx: {str(e)[:120]}")
+        errors.append(f"httpx: {str(e)[:160]}")
     try:
         import cloudscraper                     # optional: Cloudflare challenge
         sc = cloudscraper.create_scraper()
         sc.get("https://www.niftyindices.com/reports/historical-data", headers=TRI_HEADERS)
         r = sc.post(TRI_URL, json=body, headers=TRI_HEADERS, timeout=60)
         r.raise_for_status()
-        return _parse_or_explain(r.json())
+        return _parse_or_explain(_tri_body(r.text))
     except ImportError:
         errors.append("cloudscraper not installed")
     except Exception as e:
