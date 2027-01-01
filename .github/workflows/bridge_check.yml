@@ -1,0 +1,40 @@
+name: Equity Bridge Check
+
+# Read-only (31 Dec 2026): compares each test stock's DCF equity bridge with
+# the stored filing figures and uploads bridge_check.txt / .csv. Safe to run
+# at any time, also while other jobs run: it never writes to the database.
+# Leave "symbols" empty for the default list (test stocks + broker DCF rows).
+
+on:
+  workflow_dispatch:
+    inputs:
+      symbols:
+        description: "NSE symbols separated by spaces (empty = default list)"
+        required: false
+        default: ""
+
+jobs:
+  bridge:
+    runs-on: ubuntu-latest
+    timeout-minutes: 60
+    env:
+      DATABASE_URL: ${{ secrets.DATABASE_URL }}
+    steps:
+      - uses: actions/checkout@v5
+      - uses: actions/setup-python@v6
+        with:
+          python-version: "3.12"
+      - name: Install dependencies
+        run: pip install -r requirements.txt
+      - name: Bridge check
+        env:
+          SYMBOLS: ${{ github.event.inputs.symbols }}
+        run: python bridge_check.py $SYMBOLS > bridge_check.txt
+      - name: Upload
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: bridge-check
+          path: |
+            bridge_check.txt
+            bridge_check.csv
