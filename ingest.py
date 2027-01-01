@@ -3,7 +3,7 @@ MiniTradeIQ Ingestion Script
 =============================
 Populates your data store with financial statements. Run this:
   1. ONCE for initial backfill (populate your chosen universe)
-  2. NIGHTLY via a cron job (refresh — only re-fetches when data changed)
+  2. NIGHTLY via a cron job (refresh - only re-fetches when data changed)
 
 Usage:
     python ingest.py init                    # create tables
@@ -21,14 +21,14 @@ import sys
 import time
 
 # Ingestion mode: skip live-price enrichment (prices are fetched at
-# request-time, not stored) — avoids pointless yfinance calls during backfill
+# request-time, not stored) - avoids pointless yfinance calls during backfill
 os.environ["MINITRADEIQ_INGEST"] = "1"
 from fmp_data_layer import get_company_data
 from data_store import init_db, upsert_company, upsert_statements
 
 
 # ── Define your stock universe ────────────────────────────────────────────────
-# Start small, expand later. These are examples — replace with your list.
+# Start small, expand later. These are examples - replace with your list.
 
 US_UNIVERSE = [
     "AAPL", "MSFT", "GOOGL", "AMZN", "META", "TSLA", "NVDA", "JPM",
@@ -70,7 +70,7 @@ def fetch_us_universe() -> list:
             print(f"  Universe: {len(syms)} S&P 500 tickers (constituents CSV)")
             return syms
     except Exception as e:
-        print(f"  Universe fetch failed ({e}) — using starter list")
+        print(f"  Universe fetch failed ({e}) - using starter list")
     return US_UNIVERSE
 
 
@@ -95,7 +95,7 @@ def fetch_india_universe() -> list:
             print(f"  Universe: {len(syms)} Nifty 500 tickers from NSE")
             return syms
     except Exception as e:
-        print(f"  Universe fetch failed ({e}) — using starter list")
+        print(f"  Universe fetch failed ({e}) - using starter list")
     return INDIA_UNIVERSE
 
 
@@ -114,7 +114,7 @@ def ingest_one(ticker: str, market: str):
         if market == "india" and not raw_ticker.endswith(".NS"):
             raw_ticker += ".NS"
 
-        # US sector: GICS from constituents CSV is authoritative — always
+        # US sector: GICS from constituents CSV is authoritative - always
         # prefer it over the crude SIC-range mapping (which e.g. filed
         # Apple under Industrials)
         if market == "us":
@@ -157,7 +157,7 @@ def backfill(universe: list, market: str):
         print(f"[{i}/{total}] {ticker}...")
         if ingest_one(ticker, market):
             success += 1
-        # Be polite to data sources — space out requests
+        # Be polite to data sources - space out requests
         time.sleep(1.5 if market == "us" else 3.0)
     print(f"\n✅ Backfill complete: {success}/{total} stored.")
 
@@ -174,64 +174,30 @@ def backfill_india_own(universe: list):
                 success += 1
         except Exception as e:
             print(f"  ❌ {ticker}: {e}")
-        time.sleep(4.0)  # be polite to NSE — background job, no user waiting
+        time.sleep(4.0)  # be polite to NSE - background job, no user waiting
     print(f"\n✅ Own-pipeline backfill complete: {success}/{total} stored.")
 
 
-def backfill_prices(target: str = "both", period: str = "5y"):
-    """
-    Batched daily-price backfill via yf.download (40 tickers per call —
-    far gentler than per-ticker). ~15 min for the full 1,000-name universe.
-    Also used nightly with period='7d' as a cheap top-up.
-    """
-    import yfinance as yf
-    from data_store import _conn, upsert_prices
-
-    with _conn() as conn:
-        with conn.cursor() as cur:
-            cur.execute("SELECT ticker, market FROM companies")
-            all_companies = cur.fetchall()
-
-    tickers = [t for t, m in all_companies
-               if target == "both" or m == target]
-    print(f"Price backfill: {len(tickers)} tickers, period={period}")
-
-    total_rows = 0
-    for i in range(0, len(tickers), 40):
-        batch = tickers[i:i + 40]
-        try:
-            data = yf.download(
-                " ".join(batch), period=period, interval="1d",
-                group_by="ticker", auto_adjust=True,
-                threads=True, progress=False,
-            )
-        except Exception as e:
-            print(f"  batch {i//40 + 1}: download failed ({e})")
-            time.sleep(5)
-            continue
-
-        for t in batch:
-            try:
-                sub = data[t] if len(batch) > 1 else data
-                sub = sub.dropna(subset=["Close"])
-                rows = []
-                for idx, r in sub.iterrows():
-                    vol = r.get("Volume")
-                    rows.append((idx.date(), float(r["Close"]),
-                                 int(vol) if vol == vol else None))
-                n = upsert_prices(t, rows)
-                total_rows += n
-            except Exception:
-                pass
-        print(f"  batch {i//40 + 1}/{(len(tickers)-1)//40 + 1} done "
-              f"({total_rows} rows so far)")
-        time.sleep(2)
-    print(f"✅ Price backfill complete: {total_rows} rows.")
+def backfill_prices(target: str = "both", dry_run: bool = False):
+    """Rebuild stored daily prices (1 Jan 2027). There is one way to write
+    price history, price_refresh.py, and this command now goes through it:
+    split-only closes (not dividend-adjusted), NSE's official closes kept,
+    tickers that moved to another exchange priced from it (price_sources.csv),
+    the whole stored history covered. The old body downloaded Yahoo closes
+    with auto_adjust=True (dividend-adjusted) and overwrote NSE closes.
+    Same as: python price_refresh.py rebuild india|us [--dry-run]"""
+    from price_refresh import rebuild_market, PRICE_BUILD
+    print(f"price_refresh {PRICE_BUILD[:11]}")
+    for market in (("india", "us") if target == "both" else (target,)):
+        rebuild_market(market, dry_run=dry_run)
 
 
 def refresh_prices():
-    """Nightly top-up: last 7 days for every ticker (fast, batched)."""
-    backfill_prices(target="both", period="7d")
+    """Daily top-up, the same as the nightly step: python price_refresh.py
+    (NSE bhavcopy for India, split-only Yahoo closes for the US)."""
+    from price_refresh import refresh_india, refresh_us
+    refresh_india()
+    refresh_us()
 
 
 def refresh_all():
@@ -243,7 +209,7 @@ def refresh_all():
     from data_store import _conn
     with _conn() as conn:
         with conn.cursor() as cur:
-            # Financials change quarterly — refresh each company ~weekly.
+            # Financials change quarterly - refresh each company ~weekly.
             # Oldest-updated first, hard nightly cap keeps runs ~1-1.5h.
             cur.execute("""
                 SELECT ticker, market FROM companies
@@ -253,7 +219,7 @@ def refresh_all():
             """)
             companies = cur.fetchall()
     if not companies:
-        print("Nothing stale — all companies refreshed within 6 days.")
+        print("Nothing stale - all companies refreshed within 6 days.")
         return
 
     print(f"Refreshing {len(companies)} companies...")
@@ -274,24 +240,24 @@ def refresh_all():
     print(f"✅ Refresh complete: {ok}/{len(companies)}.")
     # Prices are no longer refreshed here. Buried at the end of this job they
     # were skipped whenever it returned early or failed above, and a blocked
-    # yfinance reported "0 rows" as success — prices froze on 3 Sep 2026
+    # yfinance reported "0 rows" as success - prices froze on 3 Sep 2026
     # unnoticed. They now have their own step: python price_refresh.py
 
 
 def _print_builds():
-    """Every run declares which code version produced it — prevents acting on
+    """Every run declares which code version produced it - prevents acting on
     output from a stale local copy."""
     print("--- BUILD STAMPS ---")
     try:
         from sec_edgar_layer import SEC_LAYER_BUILD
         print(f"  sec_edgar_layer:     {SEC_LAYER_BUILD}")
     except Exception:
-        print("  sec_edgar_layer:     (no stamp — STALE FILE)")
+        print("  sec_edgar_layer:     (no stamp - STALE FILE)")
     try:
         from india_data_pipeline import INDIA_PIPELINE_BUILD
         print(f"  india_data_pipeline: {INDIA_PIPELINE_BUILD}")
     except Exception:
-        print("  india_data_pipeline: (no stamp — STALE FILE)")
+        print("  india_data_pipeline: (no stamp - STALE FILE)")
     print("--------------------")
 
 
@@ -333,22 +299,22 @@ if __name__ == "__main__":
         SAMPLE = [
             "AAPL",   # standard tech
             "MSFT",   # standard tech (regression check)
-            "MCK",    # distributor — thin margins, COGS structure
-            "AVB",    # REIT — rental revenue
-            "EXR",    # REIT — storage
-            "AMT",    # REIT — towers
-            "MET",    # insurer — premiums + investment income
+            "MCK",    # distributor - thin margins, COGS structure
+            "AVB",    # REIT - rental revenue
+            "EXR",    # REIT - storage
+            "AMT",    # REIT - towers
+            "MET",    # insurer - premiums + investment income
             "HIG",    # insurer
-            "COF",    # bank — interest + non-interest income
+            "COF",    # bank - interest + non-interest income
             "FITB",   # bank
             "JPM",    # bank (large)
             "DTE",    # utility
             "DUK",    # utility
-            "XOM",    # energy — depletion, E&D capex
+            "XOM",    # energy - depletion, E&D capex
             "OXY",    # energy
             "WYNN",   # resort w/ incidental lease income (misdetection check)
             "DGX",    # lab services w/ sublease income
-            "URI",    # equipment rental — heavy capex
+            "URI",    # equipment rental - heavy capex
             "HPQ",    # negative equity from buybacks
             "BG",     # commodity trader
         ]
@@ -359,9 +325,14 @@ if __name__ == "__main__":
     elif cmd == "backfill_india_full":
         backfill_india_own(fetch_india_universe())
     elif cmd == "backfill_prices":
-        tgt = sys.argv[2] if len(sys.argv) > 2 else "both"
-        backfill_prices(target=tgt)
+        # python ingest.py backfill_prices [india|us|both] [--dry-run]
+        args = [a for a in sys.argv[2:] if a != "--dry-run"]
+        tgt = args[0] if args else "both"
+        if tgt not in ("india", "us", "both"):
+            print("Usage: python ingest.py backfill_prices [india|us|both] [--dry-run]")
+        else:
+            backfill_prices(target=tgt, dry_run="--dry-run" in sys.argv)
     elif cmd == "refresh":
         refresh_all()
     else:
-        print("Usage: python ingest.py [init|one TICKER MARKET|backfill_us|backfill_india|backfill_india_own|backfill_us_full|backfill_india_full|refresh]")
+        print("Usage: python ingest.py [init|one TICKER MARKET|backfill_us|backfill_india|backfill_india_own|backfill_us_full|backfill_india_full|backfill_prices|refresh]")
