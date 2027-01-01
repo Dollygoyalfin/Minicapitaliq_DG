@@ -222,13 +222,18 @@ def main():
             for label, years, basis in VARIANTS:
                 k = label[0]
                 try:
-                    d = c.get(f"{API}/dcf", params={"ticker": tkr, "market": mkt,
-                                                    "projection_years": years,
-                                                    "margin_basis": basis}).json()
+                    resp = c.get(f"{API}/dcf", params={"ticker": tkr, "market": mkt,
+                                                       "projection_years": years,
+                                                       "margin_basis": basis})
+                    if resp.status_code != 200:
+                        d = {"error": f"HTTP {resp.status_code}: {resp.text.strip()[:80]}"}
+                    else:
+                        d = resp.json()
                 except Exception as e:
-                    d = {"error": str(e)[:60]}
+                    d = {"error": str(e)[:120]}
                 if d.get("error"):
                     row[f"{k}_value"], row[f"{k}_signal"], row[f"{k}_err"] = None, "error", None
+                    row[f"{k}_error"] = str(d.get("error"))[:160]
                     continue
                 if basis == "rolling5" and "2027-01-01" > str(d.get("dcf_build", ""))[:10]:
                     raise SystemExit(f"The app runs DCF build {str(d.get('dcf_build'))[:11]}: the rolling "
@@ -241,6 +246,17 @@ def main():
                 row[f"{k}_err"] = log_error(up) if sig not in ("Not Rated", "error") else None
                 time.sleep(0.3)
             out.append(row)
+            # An app that only answers with errors (restarting after a deploy,
+            # down) used to run through every company in minutes and then
+            # fail on the report (1 Jan 2027): stop early and say why.
+            if i == 10 and all(r.get("A_signal") == "error" for r in out):
+                msg = (f"STOPPED: the app answered every request for the first 10 companies with an "
+                       f"error, e.g. '{out[0].get('A_error', '')}'. It may be restarting after a "
+                       f"deploy or down: open {API}/dcf?ticker=TCS&market=india in a browser, and "
+                       f"run this again when it returns a valuation.")
+                print(msg)
+                sys.stderr.write(msg + "\n")
+                return
             if i % 10 == 0:
                 print(f"  {i}/{len(names)}")
 
@@ -265,7 +281,7 @@ def main():
             chg = [r[f"{k}_value"] / r["A_value"] - 1 for r in rs
                    if r.get(f"{k}_value") is not None and r.get("A_value") and r["A_value"] > 0]
             print(f"  {label:32} " + ", ".join(f"{s} {cnt[s]}" for s in order if cnt[s])
-                  + f" | Sell share of rated {sell / rated:.0%}" * bool(rated)
+                  + (f" | Sell share of rated {sell / rated:.0%}" if rated else " | nothing rated")
                   + (f" | median upside {st.median(ups):+.0f}%" if ups else "")
                   + (f" | median value change vs A {st.median(chg):+.1%}" if chg and k != "A" else ""))
 
