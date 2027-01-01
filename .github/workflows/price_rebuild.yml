@@ -3,6 +3,8 @@ name: Price Rebuild
 # Price history repair on GitHub instead of the laptop (1 Jan 2027).
 #   action rebuild, target india | us : every ticker of that market
 #   action repair,  target TICKER     : one ticker (e.g. HERCULES.NS)
+#   action signatures (target ignored): only recompute the price signatures
+#                                       in full; always a real run
 # Dry run (the default) only reads and starts at once. A real run writes
 # prices, so it joins the supabase-writes queue with the nightly refresh,
 # overnight and full backfill, and never runs at the same time as them.
@@ -14,9 +16,9 @@ on:
   workflow_dispatch:
     inputs:
       action:
-        description: "rebuild (a whole market) or repair (one ticker)"
+        description: "rebuild (a whole market), repair (one ticker) or signatures (recompute only)"
         type: choice
-        options: [rebuild, repair]
+        options: [rebuild, repair, signatures]
         default: rebuild
       target:
         description: "india or us for rebuild; a ticker such as HERCULES.NS for repair"
@@ -28,7 +30,7 @@ on:
         default: true
 
 concurrency:
-  group: ${{ inputs.dry_run && format('price-rebuild-dry-{0}', github.run_id) || 'supabase-writes' }}
+  group: ${{ inputs.dry_run && inputs.action != 'signatures' && format('price-rebuild-dry-{0}', github.run_id) || 'supabase-writes' }}
   cancel-in-progress: false
 
 jobs:
@@ -54,6 +56,7 @@ jobs:
           if [ "$ACTION" = "repair" ] && ! [[ "$TARGET" =~ ^[A-Za-z0-9.\&_-]{1,20}$ ]]; then
             echo "repair needs one ticker, got '$TARGET'"; exit 1; fi
       - name: Run
+        if: ${{ inputs.action != 'signatures' }}
         run: |
           # plain if/then: under GitHub's "bash -e" a false test inside an
           # assignment ended every real run with exit code 1 (1 Jan 2027)
@@ -66,8 +69,12 @@ jobs:
       # scores with) are computed from price_history; after a real rebuild they
       # are recomputed in full, or they would keep the old prices.
       - name: Recompute price signatures (real rebuild only)
-        if: ${{ !inputs.dry_run && inputs.action == 'rebuild' }}
-        run: python signature_engine.py backfill > "price_signatures_${TARGET}.txt" 2>&1
+        if: ${{ (!inputs.dry_run && inputs.action == 'rebuild') || inputs.action == 'signatures' }}
+        run: |
+          # the file must be the signature engine (1 Jan 2027: signal_journal.py
+          # had been saved under this name, and the step "passed" doing nothing)
+          grep -q "SIGNATURE_BUILD" signature_engine.py || { echo "signature_engine.py is not the signature engine (no SIGNATURE_BUILD)"; exit 1; }
+          python signature_engine.py backfill > "price_signatures_${TARGET:-all}.txt" 2>&1
       - name: Upload
         if: always()
         uses: actions/upload-artifact@v4
