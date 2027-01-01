@@ -911,6 +911,15 @@ def get_standalone(ticker: str, market: str = "india"):
 # ── Live price fetch (the ONE fast-changing thing we don't store) ─────────────
 
 _PRICE_SOURCES = None
+_PRICE_SOURCES_SINCE = {}
+
+
+def price_source_since(ticker: str):
+    """First date on which the other exchange is the ONLY source of closes
+    (price_sources.csv 'since'; HERCULES: 2 Jan 2026, when NSE suspended it).
+    None when not set."""
+    price_sources()
+    return _PRICE_SOURCES_SINCE.get(ticker.upper())
 
 
 def price_sources():
@@ -921,6 +930,7 @@ def price_sources():
     global _PRICE_SOURCES
     if _PRICE_SOURCES is None:
         import csv, os
+        from datetime import date as _d
         out = {}
         path = os.path.join(os.path.dirname(os.path.abspath(__file__)), "price_sources.csv")
         try:
@@ -930,6 +940,10 @@ def price_sources():
                     syms = [x.strip() for x in (r.get("yahoo_symbols") or "").split("|") if x.strip()]
                     if t and syms:
                         out[t] = syms
+                        try:
+                            _PRICE_SOURCES_SINCE[t] = _d.fromisoformat((r.get("since") or "").strip())
+                        except ValueError:
+                            pass
         except FileNotFoundError:
             pass
         _PRICE_SOURCES = out
