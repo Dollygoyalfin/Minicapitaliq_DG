@@ -20,7 +20,7 @@ Usage:
     info, income_df, balance_df, cashflow_df = get_sec_company_data("AAPL")
 """
 
-SEC_LAYER_BUILD = "2026-12-28g (a bank's Revenues line judged as a whole against the net series, so real growth is kept: Robinhood, Schwab 2020, VICI; bank revenue on one definition, net interest income + non-interest income: the reported net revenue line first, then the net components, a Revenues line only when it is not the gross sum; gap-fill nearest year first; industry revenue preferred when the standard series misses recent years; no SEC revenue for the latest year raises so the fallback source is used; years ending in the first week of January belong to the year before; SYY read from its predecessor CIK until the new parent files a 10-K; bank revenue needs both interest and non-interest income; dividends paid stored; current marketable securities as current investments, out of working capital; Yahoo detailed industry stored at ingest; per-year tag merge; pretax-based expense fallback; debt double count fixed)"
+SEC_LAYER_BUILD = "2027-01-01a (pre-tax income rebuilt from net income + tax when no pre-tax line is tagged; cost of goods excluding D&A read, with D&A added to total expenses when the identity shows it sits outside operating expenses (CASY); 2026-12-28g: a bank's Revenues line judged as a whole against the net series, so real growth is kept: Robinhood, Schwab 2020, VICI; bank revenue on one definition, net interest income + non-interest income: the reported net revenue line first, then the net components, a Revenues line only when it is not the gross sum; gap-fill nearest year first; industry revenue preferred when the standard series misses recent years; no SEC revenue for the latest year raises so the fallback source is used; years ending in the first week of January belong to the year before; SYY read from its predecessor CIK until the new parent files a 10-K; bank revenue needs both interest and non-interest income; dividends paid stored; current marketable securities as current investments, out of working capital; Yahoo detailed industry stored at ingest; per-year tag merge; pretax-based expense fallback; debt double count fixed)"
 
 
 import time
@@ -913,6 +913,40 @@ def _build_dataframes(facts: dict):
     depreciation, depr_basis = _compose_by_rules(
         facts, DEPRECIATION_RULES.get(profile, DEPRECIATION_RULES["standard"]))
 
+    # Pre-tax income for filers that tag no pre-tax line (Casey's, found
+    # 1 Jan 2027: no ...BeforeIncomeTaxes tag in any year, so pre-tax income
+    # and every expense series built from it were empty). Rebuilt as profit
+    # including minority interests, less discontinued operations, plus the
+    # tax charge; only in years where the tax charge is reported.
+    _pl  = _get_concept_annual(facts, "ProfitLoss")
+    _nil = _get_concept_annual(facts, "NetIncomeLoss")
+    _nci = _get_concept_annual(facts, "NetIncomeLossAttributableToNoncontrollingInterest")
+    _disc = _get_concept_annual(
+        facts, "IncomeLossFromDiscontinuedOperationsNetOfTax",
+        "IncomeLossFromDiscontinuedOperationsNetOfTaxAttributableToReportingEntity")
+    pretax_basis = {}
+    for _y, _tx in tax_expense.items():
+        if _y in pretax or _tx is None:
+            continue
+        if _pl.get(_y) is not None:
+            _ni = _pl[_y]
+        elif _nil.get(_y) is not None:
+            _ni = _nil[_y] + (_nci.get(_y) or 0)
+        else:
+            continue
+        pretax[_y] = _ni - (_disc.get(_y) or 0) + _tx
+        pretax_basis[_y] = "net income + tax"
+
+    # Cost of goods EXCLUDING depreciation (Casey's: "cost of goods sold,
+    # exclusive of depreciation and amortization, shown separately below").
+    # Kept out of cost_revenue on purpose: COGS + OpEx built from it would
+    # leave depreciation out of total expenses, and the DCF (operating profit
+    # = revenue - total expenses, then depreciation added back) would never
+    # deduct it. It is used for the stored cost of revenue (inventory and
+    # payable days) and for its own expense series below.
+    cogs_ex_da = _get_concept_annual(
+        facts, "CostOfGoodsAndServiceExcludingDepreciationDepletionAndAmortization")
+
     # ── Balance sheet concepts (instantaneous) ────────────────────────────────
     current_assets      = _get_concept_instant(facts, "AssetsCurrent")
     current_liabilities = _get_concept_instant(facts, "LiabilitiesCurrent")
@@ -996,6 +1030,26 @@ def _build_dataframes(facts: dict):
              for y in set(cost_revenue) & set(operating_expenses)}
     if _both:
         _exp_series.append(("COGS+OpEx", _both))
+    # COGS excluding D&A + OpEx, with D&A added when it sits outside OpEx.
+    # Which one holds is read from the accounting identity, year by year:
+    # revenue - total expenses = operating profit = pre-tax income + interest
+    # (other non-operating items aside). D&A is added when that brings the
+    # identity closer; a year where neither version comes within 2% of
+    # revenue, or where pre-tax income or interest is missing, is left out
+    # rather than guessed.
+    _exda = {}
+    for y in set(cogs_ex_da) & set(operating_expenses) & set(depreciation):
+        r_y, pt_y, ie_y = revenue.get(y), pretax.get(y), interest_exp.get(y)
+        c_y, o_y, d_y = cogs_ex_da[y], operating_expenses[y], depreciation[y]
+        if not r_y or pt_y is None or ie_y is None or None in (c_y, o_y, d_y):
+            continue
+        target = r_y - (pt_y + abs(ie_y))
+        with_da, without = c_y + o_y + d_y, c_y + o_y
+        best = with_da if abs(with_da - target) <= abs(without - target) else without
+        if abs(best - target) <= 0.02 * abs(r_y):
+            _exda[y] = best
+    if _exda:
+        _exp_series.append(("COGS ex D&A+OpEx(+D&A)", _exda))
     _derived = {y: revenue[y] - operating_income[y]
                 for y in set(revenue) & set(operating_income)}
     if _derived:
@@ -1092,7 +1146,7 @@ def _build_dataframes(facts: dict):
     # Income statement DataFrame (index names match find_row searches)
     income_data = {
         "Total Revenue":           row(revenue),
-        "Cost Of Revenue":         row(cost_revenue),
+        "Cost Of Revenue":         row({**cogs_ex_da, **cost_revenue}),
         "Total Expenses":          total_expenses_row,
         "Operating Income":        row(operating_income),
         "EBIT":                    row(operating_income),
