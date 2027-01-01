@@ -21,18 +21,26 @@ if hasattr(sys.stdout, "reconfigure"):
 FILES = {
     "main.py":                ("DCF_BUILD",            "2027-01-02a", "terminal_ronic"),
     "price_refresh.py":       ("PRICE_BUILD",          "2027-01-01j", "def _dividend_adjusted"),
-    "data_store.py":          (None,                   None,          "def price_source_since"),
+    "data_store.py":          (None,                   None,          "def get_half_year"),
     "signature_engine.py":    ("SIGNATURE_BUILD",      "2027-01-01",  "BETA_MAX_DAILY_MOVE"),
     "signal_journal.py":      ("JOURNAL_BUILD",        "2027-01-01",  "by_ticker"),
     "sec_edgar_layer.py":     ("SEC_LAYER_BUILD",      "2027-01-02a", "InterestPaidNet"),
-    "india_data_pipeline.py": ("INDIA_PIPELINE_BUILD", "2026-12-31c", "restated_years.csv"),
-    "paper_portfolio.py":     ("PAPER_BUILD",          "2026-12-31c", "def _tri_decode"),
+    "india_data_pipeline.py": ("INDIA_PIPELINE_BUILD", "2027-01-02a", "def ingest_half_year"),
+    "paper_portfolio.py":     ("PAPER_BUILD",          "2027-01-02a", "max_dcf_upside"),
     "ingest.py":              (None,                   None,          "from price_refresh import rebuild_market"),
     "archive_tickers.py":     (None,                   None,          "def _column_types"),
     "fix_industry.py":        (None,                   None,          "CDSL.NS"),
     "compare_defaults.py":    (None,                   None,          "MARGIN_VARIANTS"),
     "gap_decomp.py":          (None,                   None,          "failed_in_a_row"),
     "overnight.py":           (None,                   None,          "bridge_check.py"),
+    "base_rate_engine.py":    ("BASE_RATE_BUILD",      "2026-07-27a", None),
+    "news_engine.py":         ("NEWS_BUILD",           "2026-07-27l", None),
+    "us_events_engine.py":    ("US_EVENTS_BUILD",      "2026-07-27a", None),
+    "portfolio.py":           ("PORTFOLIO_BUILD",      "2027-01-02a", "max_dcf_upside"),
+    "audit_store.py":         ("AUDIT_BUILD",          "2026-12-28a", None),
+    "fmp_data_layer.py":      (None,                   None,          "_ingest_budget_available"),
+    "index.html":             (None,                   None,          "safeFetch"),
+    "service_worker.js":      (None,                   None,          "minitradeiq-shell-v3"),
     "bridge_check.py":        (None,                   None,          "bridge"),
     "price_sources.csv":      (None,                   None,          "NSE.NS"),
     "acquisitions.csv":       (None,                   None,          "TORNTPHARM"),
@@ -40,8 +48,16 @@ FILES = {
     os.path.join(".github", "workflows", "price_rebuild.yml"): (None, None, "SIGNATURE_BUILD"),
     os.path.join(".github", "workflows", "bridge_check.yml"):  (None, None, "bridge_check.py"),
 }
+# Blocks pasted INTO main.py (each must be there, at least this build)
+MAIN_BLOCKS = {
+    "DCF_BUILD": "2027-01-02a", "SOTP_BUILD": "2026-12-31b", "RIM_BUILD": "2026-12-29a",
+    "GATE_BUILD": "2026-10-08", "VALUATION_BUILD": "2026-07-27c", "MARKET_INPUTS_BUILD": "2026-12-13",
+    "AI_VERDICT_BUILD": "2026-09-26", "CALENDAR_ENDPOINTS_BUILD": "2026-09-27",
+    "COMMODITY_BUILD": "2026-07-27b", "IPO_BUILD": "2026-07-27",
+}
 # stamps that belong to one file only: finding one elsewhere means a mix-up
-OWN_STAMPS = {v[0]: f for f, v in FILES.items() if v[0]}
+OWN_STAMPS = {v[0]: f for f, v in FILES.items() if v[0] and f != "main.py"}
+OWN_STAMPS.update({k: "main.py" for k in MAIN_BLOCKS})
 
 
 def stamp(text, var):
@@ -60,6 +76,13 @@ def main():
         text = open(f, encoding="utf-8", errors="replace").read()
         problems = []
         got = None
+        if f == "main.py":
+            for blk, blk_need in MAIN_BLOCKS.items():
+                g = stamp(text, blk)
+                if not g:
+                    problems.append(f"no {blk} (block not pasted)")
+                elif g[:len(blk_need)] < blk_need:
+                    problems.append(f"{blk} {g[:11]} is older than {blk_need}")
         if var:
             got = stamp(text, var)
             if not got:
@@ -70,6 +93,8 @@ def main():
             problems.append(f"missing '{marker}' (an older version?)")
         if f.endswith(".py"):
             for other_var, other_file in OWN_STAMPS.items():
+                if other_file == "main.py" and f != "main.py" and other_var != "DCF_BUILD":
+                    continue            # small shared blocks may be imported elsewhere
                 if other_file != f and re.search(rf'^{other_var}\s*=', text, re.M):
                     problems.append(f"contains {other_var}: this looks like {other_file} saved under the wrong name")
         if problems:
