@@ -20,7 +20,7 @@ Usage:
     info, income_df, balance_df, cashflow_df = get_sec_company_data("AAPL")
 """
 
-SEC_LAYER_BUILD = "2027-01-01a (pre-tax income rebuilt from net income + tax when no pre-tax line is tagged; cost of goods excluding D&A read, with D&A added to total expenses when the identity shows it sits outside operating expenses (CASY); 2026-12-28g: a bank's Revenues line judged as a whole against the net series, so real growth is kept: Robinhood, Schwab 2020, VICI; bank revenue on one definition, net interest income + non-interest income: the reported net revenue line first, then the net components, a Revenues line only when it is not the gross sum; gap-fill nearest year first; industry revenue preferred when the standard series misses recent years; no SEC revenue for the latest year raises so the fallback source is used; years ending in the first week of January belong to the year before; SYY read from its predecessor CIK until the new parent files a 10-K; bank revenue needs both interest and non-interest income; dividends paid stored; current marketable securities as current investments, out of working capital; Yahoo detailed industry stored at ingest; per-year tag merge; pretax-based expense fallback; debt double count fixed)"
+SEC_LAYER_BUILD = "2027-01-02a (interest paid from the cash flow statement fills a year without a tagged interest expense, for filers that tag it in other years (NVR 2025); 2027-01-01a: pre-tax income rebuilt from net income + tax when no pre-tax line is tagged; cost of goods excluding D&A read, with D&A added to total expenses when the identity shows it sits outside operating expenses (CASY); 2026-12-28g: a bank's Revenues line judged as a whole against the net series, so real growth is kept: Robinhood, Schwab 2020, VICI; bank revenue on one definition, net interest income + non-interest income: the reported net revenue line first, then the net components, a Revenues line only when it is not the gross sum; gap-fill nearest year first; industry revenue preferred when the standard series misses recent years; no SEC revenue for the latest year raises so the fallback source is used; years ending in the first week of January belong to the year before; SYY read from its predecessor CIK until the new parent files a 10-K; bank revenue needs both interest and non-interest income; dividends paid stored; current marketable securities as current investments, out of working capital; Yahoo detailed industry stored at ingest; per-year tag merge; pretax-based expense fallback; debt double count fixed)"
 
 
 import time
@@ -891,6 +891,17 @@ def _build_dataframes(facts: dict):
     interest_exp, _ = _compose_annual(facts, [
         "InterestExpense", "InterestExpenseNonoperating", "InterestExpenseDebt",
         "InterestExpenseBorrowings", "InterestAndDebtExpense"])
+    # A year whose income statement tags no interest (NVR 2025: expense tagged
+    # for 2022-2024, nothing for 2025) takes the interest paid from the cash
+    # flow statement, which is close to the expense (NVR 2024: 29.2 paid vs
+    # 27.8 expensed, $m). Only for filers that tag interest expense in some
+    # year: a filer that never does (PACCAR, whose captive finance arm's
+    # borrowing costs are operating costs) is left without, not guessed.
+    if interest_exp:
+        _ipaid = _get_concept_annual(facts, "InterestPaidNet", "InterestPaid")
+        for _y, _v in _ipaid.items():
+            if _y not in interest_exp and _v is not None:
+                interest_exp[_y] = abs(_v)
     # Interest income is REVENUE for a bank but other income for a corporate.
     # Extracted but not yet consumed downstream - a bank-specific valuation
     # model would need it; the cash-flow DCF correctly refuses banks instead.
