@@ -40,6 +40,10 @@ OVERRIDES = {
     "NIACL.NS":      ("General Insurance", "New India Assurance"),
     "AZAD.NS":       ("Aerospace & Defense", "Azad Engineering, not a financial"),
     "JBCHEPHARM.NS": ("Pharmaceuticals", "JB Chemicals, not a financial"),
+    # Exchanges (31 Dec 2026): BSE was stored as "Financial Services" and the
+    # DCF gate refused it; NSE's basic industry for both is this label.
+    "BSE.NS":        ("Exchange and Data Platform", "stock exchange, a fee business"),
+    "MCX.NS":        ("Exchange and Data Platform", "commodity exchange, a fee business"),
 }
 
 if "--probe" in sys.argv:
