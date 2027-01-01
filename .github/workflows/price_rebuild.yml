@@ -1,0 +1,66 @@
+name: Price Rebuild
+
+# Price history repair on GitHub instead of the laptop (1 Jan 2027).
+#   action rebuild, target india | us : every ticker of that market
+#   action repair,  target TICKER     : one ticker (e.g. HERCULES.NS)
+# Dry run (the default) only reads and starts at once. A real run writes
+# prices, so it joins the supabase-writes queue with the nightly refresh,
+# overnight and full backfill, and never runs at the same time as them.
+# The result file comes back as the "price-rebuild" artifact; progress and
+# time left show in the log.
+
+on:
+  workflow_dispatch:
+    inputs:
+      action:
+        description: "rebuild (a whole market) or repair (one ticker)"
+        type: choice
+        options: [rebuild, repair]
+        default: rebuild
+      target:
+        description: "india or us for rebuild; a ticker such as HERCULES.NS for repair"
+        required: true
+        default: us
+      dry_run:
+        description: "Dry run: read only, nothing written"
+        type: boolean
+        default: true
+
+concurrency:
+  group: ${{ inputs.dry_run && format('price-rebuild-dry-{0}', github.run_id) || 'supabase-writes' }}
+  cancel-in-progress: false
+
+jobs:
+  rebuild:
+    runs-on: ubuntu-latest
+    timeout-minutes: 240
+    env:
+      DATABASE_URL: ${{ secrets.DATABASE_URL }}
+      ACTION: ${{ inputs.action }}
+      TARGET: ${{ inputs.target }}
+      DRY: ${{ inputs.dry_run }}
+    steps:
+      - uses: actions/checkout@v5
+      - uses: actions/setup-python@v6
+        with:
+          python-version: "3.12"
+      - name: Install dependencies
+        run: pip install -r requirements.txt
+      - name: Check the inputs
+        run: |
+          if [ "$ACTION" = "rebuild" ] && [ "$TARGET" != "india" ] && [ "$TARGET" != "us" ]; then
+            echo "rebuild needs target india or us, got '$TARGET'"; exit 1; fi
+          if [ "$ACTION" = "repair" ] && ! [[ "$TARGET" =~ ^[A-Za-z0-9.\&_-]{1,20}$ ]]; then
+            echo "repair needs one ticker, got '$TARGET'"; exit 1; fi
+      - name: Run
+        run: |
+          FLAG=""; [ "$DRY" = "true" ] && FLAG="--dry-run"
+          OUT="price_${ACTION}_${TARGET}$( [ "$DRY" = "true" ] && echo _dry ).txt"
+          echo "OUT=$OUT" >> "$GITHUB_ENV"
+          python price_refresh.py "$ACTION" "$TARGET" $FLAG > "$OUT"
+      - name: Upload
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: price-rebuild
+          path: price_*.txt
