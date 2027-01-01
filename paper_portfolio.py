@@ -77,7 +77,7 @@ if hasattr(sys.stdout, "reconfigure"):
 
 from data_store import _conn
 
-PAPER_BUILD = ("2027-01-02a (new books leave out DCF upside above +100%; 2026-12-31c (Nifty 50 TRI answer read when single-quoted, and quoted in the log when unreadable; 2026-12-31b: new books charge itemised Indian costs: zero "
+PAPER_BUILD = ("2027-01-02b (a stock above the upside limit with a current genuine review in dcf_review.csv passes, as on the digest; 2027-01-02a: new books leave out DCF upside above +100%; 2026-12-31c (Nifty 50 TRI answer read when single-quoted, and quoted in the log when unreadable; 2026-12-31b: new books charge itemised Indian costs: zero "
                "brokerage on delivery, STT, stamp duty, exchange, SEBI and IPFT fees, "
                "GST, DP charge per sale, slippage; dividends credited on the ex-date "
                "in every book; time-weighted return, XIRR of the money in trades and "
@@ -617,8 +617,13 @@ def why_not_kept(cur, ticker, R, rank_of, entry):
     elif d[1] < R["min_dcf_upside"]:
         failed.append(f"DCF upside {d[1]:+.0f}% below the {R['min_dcf_upside']:+.0f}% minimum")
     elif _rule(R, "max_dcf_upside") is not None and d[1] > _rule(R, "max_dcf_upside"):
-        failed.append(f"DCF upside {d[1]:+.0f}% above the {_rule(R, 'max_dcf_upside'):+.0f}% "
-                      f"limit (left out until reviewed)")
+        # same review file and rule as the shortlist (portfolio.candidate_rows)
+        from portfolio import dcf_reviews, review_status
+        ok, label = review_status(ticker, d[1], dcf_reviews(warn=False))
+        detail["dcf_review"] = label
+        if not ok:
+            failed.append(f"DCF upside {d[1]:+.0f}% above the {_rule(R, 'max_dcf_upside'):+.0f}% "
+                          f"limit ({label})")
     rank = rank_of.get(ticker)
     detail["rank"] = rank
     if not failed:
