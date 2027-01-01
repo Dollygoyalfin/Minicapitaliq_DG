@@ -58,7 +58,7 @@ if hasattr(sys.stdout, "reconfigure"):
     sys.stdout.reconfigure(encoding="utf-8", errors="replace", line_buffering=True)
 from data_store import _conn
 
-PRICE_BUILD = ("2027-01-01i (Yahoo asked up to 3 times per symbol and refused tickers retried in a second pass; old dividend-adjusted rows recognised beyond 25% (high-dividend stocks); unexplained rows listed with examples; 2027-01-01h: rebuild reads on one shared connection and pauses 0.5 s, about twice as fast; 2027-01-01g: an unknown option stops the run, so a mistyped --dry-run never writes; 2027-01-01f: repair asks Yahoo from a start date, not a period: 6y is not a Yahoo period and came back empty for every ticker; 2027-01-01e: rebuild shows progress and time left on the screen; results written line by line when redirected; 2027-01-01d: from the price_sources.csv date the other exchange's close always wins and stale old-exchange rows are deleted; no Yahoo fallback fetch of a moved ticker's old symbol; 2027-01-01c: tickers listed only on another exchange priced from it (price_sources.csv: HERCULES on BSE); 2027-01-01b: US closes split-only like NSE, not dividend-adjusted; rebuild us moves the stored US history; rebuild covers the whole stored history; 2027-01-01: refresh starts after the last day with full coverage; split repair rebuilds the whole stored history on a split-only basis and never stores today's bar; REIT and InvIT series kept; 2026-10-06: DB reconnect; no mid-session US closes)")
+PRICE_BUILD = ("2027-01-01j (rows off Yahoo by one constant ratio taken as a split or bonus missing from Yahoo's list (BOSCHLTD 2021); NSE priced from BSE; 2027-01-01i: Yahoo asked up to 3 times per symbol and refused tickers retried in a second pass; old dividend-adjusted rows recognised beyond 25% (high-dividend stocks); unexplained rows listed with examples; 2027-01-01h: rebuild reads on one shared connection and pauses 0.5 s, about twice as fast; 2027-01-01g: an unknown option stops the run, so a mistyped --dry-run never writes; 2027-01-01f: repair asks Yahoo from a start date, not a period: 6y is not a Yahoo period and came back empty for every ticker; 2027-01-01e: rebuild shows progress and time left on the screen; results written line by line when redirected; 2027-01-01d: from the price_sources.csv date the other exchange's close always wins and stale old-exchange rows are deleted; no Yahoo fallback fetch of a moved ticker's old symbol; 2027-01-01c: tickers listed only on another exchange priced from it (price_sources.csv: HERCULES on BSE); 2027-01-01b: US closes split-only like NSE, not dividend-adjusted; rebuild us moves the stored US history; rebuild covers the whole stored history; 2027-01-01: refresh starts after the last day with full coverage; split repair rebuilds the whole stored history on a split-only basis and never stores today's bar; REIT and InvIT series kept; 2026-10-06: DB reconnect; no mid-session US closes)")
 
 MAX_BACKFILL_DAYS = 90      # never try to heal more than this in one run
 STALE_AFTER_DAYS = 5        # calendar days; covers a weekend plus a holiday
@@ -596,6 +596,7 @@ def plan_repair(stored: dict, yahoo: dict, splits: dict, today: date,
     longer traded it: HERCULES rows frozen at NSE's last price); before it
     the old exchange's close is kept unless a split explains the gap."""
     ups, dels, notes = [], [], {}
+    unexplained = []
     def note(k):
         notes[k] = notes.get(k, 0) + 1
     ex_dates = sorted(splits)
@@ -659,9 +660,7 @@ def plan_repair(stored: dict, yahoo: dict, splits: dict, today: date,
                 ups.append((d, yc, y[1]))
                 note("replaced: old dividend-adjusted row")
             else:
-                note("left: Yahoo close unexplained")
-                if examples is not None:
-                    examples.append((d, sc, yc))
+                unexplained.append((d, sc, yc, y[1]))
         elif y:
             ups.append((d, y[0], y[1]))
             note("added from Yahoo")
@@ -680,7 +679,28 @@ def plan_repair(stored: dict, yahoo: dict, splits: dict, today: date,
             else:
                 dels.append(d)
                 note("deleted: bad print")
+    # Rows far from Yahoo by one and the same ratio are not bad prints but a
+    # split or bonus missing from Yahoo's split list: BOSCHLTD Jul-Dec 2021,
+    # 104 rows all at 18.76x Yahoo's close (Yahoo lists only a 5:1 split).
+    # Five or more rows within 0.5% of one ratio: Yahoo's close is taken.
+    if len(unexplained) >= 5:
+        ratios = [sc / yc for _d, sc, yc, _v in unexplained]
+        if max(ratios) / min(ratios) - 1 <= 0.005:
+            for d, _sc, yc, v in unexplained:
+                ups.append((d, yc, v))
+            notes[f"replaced: constant factor {st_median(ratios):.4g}x (split or bonus "
+                  f"missing from Yahoo's list)"] = len(unexplained)
+            unexplained = []
+    if unexplained:
+        notes["left: Yahoo close unexplained"] = len(unexplained)
+        if examples is not None:
+            examples.extend((d, sc, yc) for d, sc, yc, _v in unexplained)
     return ups, dels, notes
+
+
+def st_median(xs):
+    s = sorted(xs)
+    return s[len(s) // 2]
 
 
 class _ReadConn:
