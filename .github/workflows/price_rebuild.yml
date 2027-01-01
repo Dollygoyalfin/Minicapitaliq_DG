@@ -7,7 +7,8 @@ name: Price Rebuild
 # prices, so it joins the supabase-writes queue with the nightly refresh,
 # overnight and full backfill, and never runs at the same time as them.
 # The result file comes back as the "price-rebuild" artifact; progress and
-# time left show in the log.
+# time left show in the log. A real rebuild then recomputes the price
+# signatures in full (signature_engine.py backfill) in the same job.
 
 on:
   workflow_dispatch:
@@ -58,6 +59,12 @@ jobs:
           OUT="price_${ACTION}_${TARGET}$( [ "$DRY" = "true" ] && echo _dry ).txt"
           echo "OUT=$OUT" >> "$GITHUB_ENV"
           python price_refresh.py "$ACTION" "$TARGET" $FLAG > "$OUT"
+      # Signatures (returns, beta, momentum, and the prices the signal journal
+      # scores with) are computed from price_history; after a real rebuild they
+      # are recomputed in full, or they would keep the old prices.
+      - name: Recompute price signatures (real rebuild only)
+        if: ${{ !inputs.dry_run && inputs.action == 'rebuild' }}
+        run: python signature_engine.py backfill > "price_signatures_${TARGET}.txt" 2>&1
       - name: Upload
         if: always()
         uses: actions/upload-artifact@v4
