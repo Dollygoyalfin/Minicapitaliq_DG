@@ -1,7 +1,17 @@
-"""Read-only calibration of two DCF defaults on the live app (30 Dec 2026).
-  projection years: 5 (current default) vs 10
-  margin basis:     current year (current default) vs historical average
-Runs each company four ways and scores every variant against today's market
+"""Read-only calibration of DCF defaults on the live app.
+
+  Default run (1 Jan 2027, margin test; horizon settled at 10 years on 31 Dec):
+    A: current-year margin (today's default)
+    B: flat historical average margin
+    C: rolling 5-year margin (each projected year = average of the 5 years
+       before it, projected years included; needs DCF build 2027-01-01a)
+  --horizon: the 30 Dec test (5 or 10 years x current or average margin).
+
+Results are also split into commodity sectors (Energy, Basic Materials:
+refiners, metals, chemicals, miners), where a peak or trough year matters
+most, and all other sectors, each scored on its own.
+
+Runs each company every way and scores every variant against today's market
 price:
   valuation error = ln(our value / price)
   median absolute error   (the typical gap to the price)
@@ -19,7 +29,8 @@ of a past date, which the API does not serve yet.
 
 Writes nothing to the database; per-company results go to compare_defaults.csv.
 
-    python compare_defaults.py > compare.txt              (whole snapshot, 20-40 min)
+    python compare_defaults.py > compare.txt              (whole snapshot, 30-60 min)
+    python compare_defaults.py --horizon > compare.txt    (the 30 Dec horizon test)
     python compare_defaults.py --sample 80 > compare.txt  (stratified sample, a few min)
     python compare_defaults.py --limit 60                 (first 60 names, quick check)
 """
@@ -37,10 +48,15 @@ if hasattr(sys.stdout, "reconfigure"):
     sys.stdout.reconfigure(encoding="utf-8", errors="replace", line_buffering=True)
 
 API = os.environ.get("MINITRADEIQ_API", "https://minicapitaliq-dg.onrender.com").rstrip("/")
-VARIANTS = [("A: 5y, current margin (today)", 5, "current"),
-            ("B: 10y, current margin", 10, "current"),
-            ("C: 5y, average margin", 5, "average"),
-            ("D: 10y, average margin", 10, "average")]
+MARGIN_VARIANTS = [("A: current margin (today)", 10, "current"),
+                   ("B: flat average margin", 10, "average"),
+                   ("C: rolling 5-year margin", 10, "rolling5")]
+HORIZON_VARIANTS = [("A: 5y, current margin", 5, "current"),
+                    ("B: 10y, current margin", 10, "current"),
+                    ("C: 5y, average margin", 5, "average"),
+                    ("D: 10y, average margin", 10, "average")]
+VARIANTS = HORIZON_VARIANTS if "--horizon" in sys.argv else MARGIN_VARIANTS
+COMMODITY_SECTORS = {"Energy", "Basic Materials"}
 UNRATED = {"Data Error", "Not Meaningful", "Model Not Reliable"}
 SAMPLE_SEED = "2026-12-30"
 COVERAGE_SLACK = 0.05      # flag a winner that rates 5% of names fewer than A
@@ -108,7 +124,7 @@ def universe(limit, sample):
     conn = _conn()
     try:
         with conn.cursor() as cur:
-            cur.execute("""SELECT j.ticker, j.market, c.sector
+            cur.execute("""SELECT DISTINCT j.ticker, j.market, c.sector
                            FROM signal_journal j
                            LEFT JOIN companies c ON c.ticker = j.ticker
                            WHERE j.source = 'dcf' AND j.signal_date =
@@ -162,7 +178,7 @@ def gap(x):
 def report(title, rows):
     keys = [v[0][0] for v in VARIANTS]
     stats, best, n_common = score(rows, keys)
-    print(f"\n--- Calibration, {title}: {n_common} of {len(rows)} companies valued in all four")
+    print(f"\n--- Calibration, {title}: {n_common} of {len(rows)} companies valued in all {len(VARIANTS)}")
     if best is None:
         print("  not enough rated companies to score")
         return None
@@ -190,7 +206,7 @@ def main():
     names = universe(limit, sample)
     how = (f"stratified sample of {len(names)} (by market and sector, seed {SAMPLE_SEED})"
            if sample else f"{len(names)} companies")
-    print(f"API {API}; latest DCF snapshot, {how}; 4 runs each\n")
+    print(f"API {API}; latest DCF snapshot, {how}; {len(VARIANTS)} runs each\n")
     out = []
     with httpx.Client(timeout=120.0) as c:
         for i, (tkr, mkt, sector) in enumerate(names, 1):
@@ -206,6 +222,9 @@ def main():
                 if d.get("error"):
                     row[f"{k}_value"], row[f"{k}_signal"], row[f"{k}_err"] = None, "error", None
                     continue
+                if basis == "rolling5" and "2027-01-01" > str(d.get("dcf_build", ""))[:10]:
+                    raise SystemExit(f"The app runs DCF build {str(d.get('dcf_build'))[:11]}: the rolling "
+                                     "margin needs 2027-01-01a or later. Deploy main.py first.")
                 v, up = d.get("intrinsic_value_per_share"), d.get("upside_downside_pct")
                 sig = signal(d.get("verdict"), up)
                 row[f"{k}_value"] = v
@@ -245,6 +264,10 @@ def main():
     winners = {m: report(m.upper(), [r for r in out if r["market"] == m])
                for m in sorted({r["market"] for r in out})}
     overall = report("BOTH MARKETS", out)
+    report("COMMODITY SECTORS (Energy, Basic Materials), both markets",
+           [r for r in out if r["sector"] in COMMODITY_SECTORS])
+    report("ALL OTHER SECTORS, both markets",
+           [r for r in out if r["sector"] not in COMMODITY_SECTORS])
     if overall and any(w and w != overall for w in winners.values()):
         print("\nThe markets disagree: "
               + ", ".join(f"{m.upper()} {w}" for m, w in winners.items() if w)
