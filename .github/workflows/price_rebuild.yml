@@ -55,8 +55,11 @@ jobs:
             echo "repair needs one ticker, got '$TARGET'"; exit 1; fi
       - name: Run
         run: |
-          FLAG=""; [ "$DRY" = "true" ] && FLAG="--dry-run"
-          OUT="price_${ACTION}_${TARGET}$( [ "$DRY" = "true" ] && echo _dry ).txt"
+          # plain if/then: under GitHub's "bash -e" a false test inside an
+          # assignment ended every real run with exit code 1 (1 Jan 2027)
+          FLAG=""; SUFFIX=""
+          if [ "$DRY" = "true" ]; then FLAG="--dry-run"; SUFFIX="_dry"; fi
+          OUT="price_${ACTION}_${TARGET}${SUFFIX}.txt"
           echo "OUT=$OUT" >> "$GITHUB_ENV"
           python price_refresh.py "$ACTION" "$TARGET" $FLAG > "$OUT"
       # Signatures (returns, beta, momentum, and the prices the signal journal
