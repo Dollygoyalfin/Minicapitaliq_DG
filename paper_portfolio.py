@@ -77,7 +77,7 @@ if hasattr(sys.stdout, "reconfigure"):
 
 from data_store import _conn
 
-PAPER_BUILD = ("2026-12-31c (Nifty 50 TRI answer read when single-quoted, and quoted in the log when unreadable; 2026-12-31b: new books charge itemised Indian costs: zero "
+PAPER_BUILD = ("2027-01-02a (new books leave out DCF upside above +100%; 2026-12-31c (Nifty 50 TRI answer read when single-quoted, and quoted in the log when unreadable; 2026-12-31b: new books charge itemised Indian costs: zero "
                "brokerage on delivery, STT, stamp duty, exchange, SEBI and IPFT fees, "
                "GST, DP charge per sale, slippage; dividends credited on the ex-date "
                "in every book; time-weighted return, XIRR of the money in trades and "
@@ -119,6 +119,9 @@ DEFAULT_RULES = {
     "costs":             INDIA_DELIVERY_COSTS,
     "min_quality":       65,
     "min_dcf_upside":    0.0,
+    # 2 Jan 2027 (Yllod): DCF upside above +100% is left out until reviewed
+    # (journal: that bucket beat the market 22% of the time, 121 signals)
+    "max_dcf_upside":    100.0,
     "require_dcf":       True,        # buy only names with a current DCF.
                                       # Without it the valuation gate is
                                       # decorative: a stock with no DCF
@@ -130,7 +133,8 @@ DEFAULT_RULES = {
     "stop_check":        "every_run",
 }
 # Rules a book frozen before a key existed behaves as (shortlist-v1).
-LEGACY_RULES = {"fill_prices": "weekly", "stop_check": "rebalance", "require_dcf": False}
+LEGACY_RULES = {"fill_prices": "weekly", "stop_check": "rebalance", "require_dcf": False,
+                "max_dcf_upside": None}
 
 MAX_FILL_WAIT_DAYS = 21   # an order with no newer price in 3 weeks is void
 DCF_MAX_AGE_DAYS = 45     # same as portfolio.candidate_rows' default
@@ -612,6 +616,9 @@ def why_not_kept(cur, ticker, R, rank_of, entry):
         failed.append(f"DCF not rated ({d[3]})")
     elif d[1] < R["min_dcf_upside"]:
         failed.append(f"DCF upside {d[1]:+.0f}% below the {R['min_dcf_upside']:+.0f}% minimum")
+    elif _rule(R, "max_dcf_upside") is not None and d[1] > _rule(R, "max_dcf_upside"):
+        failed.append(f"DCF upside {d[1]:+.0f}% above the {_rule(R, 'max_dcf_upside'):+.0f}% "
+                      f"limit (left out until reviewed)")
     rank = rank_of.get(ticker)
     detail["rank"] = rank
     if not failed:
@@ -766,7 +773,8 @@ def run(book: str = DEFAULT_BOOK, force: bool = False, dry_run: bool = False):
                           min_dcf_upside=R["min_dcf_upside"],
                           # books created before this rule existed keep the
                           # behaviour they were frozen with
-                          require_dcf=_rule(R, "require_dcf"))
+                          require_dcf=_rule(R, "require_dcf"),
+                          max_dcf_upside=_rule(R, "max_dcf_upside"))
                 keep = candidate_rows(cur, R["market"], limit=R["keep_if_in_top"], **kw)
                 keep_set = {c["ticker"] for c in keep}
                 # wider list, only to say where a dropped name now ranks
