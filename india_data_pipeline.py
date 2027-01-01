@@ -19,7 +19,7 @@ Requirements: httpx, pdfplumber (fallback only)
 Env: GROQ_API_KEY (fallback only)
 """
 
-INDIA_PIPELINE_BUILD = "2026-12-31b (restated prior year from the latest filing's comparative column for companies reshaped by a merger (COHANCE): used when every core line is there and the year really was restated, otherwise the latest year is the first clean year; empty NSE answer says to check the symbol; investments accounted for using the equity method stored: associates and joint ventures, and subsidiaries at cost in standalone statements; asset managers filing in the NBFC format: revenue = fee income, balance sheet built from the filing (all investments to the bridge, operating lines as working capital, no Yahoo balance sheet or years); NBFC-format filers labelled Credit Services or Mortgage Finance are lenders whatever the finance-cost share (SBI Card, IFCI); NSE feed failure stores nothing instead of Yahoo-only data; net revenue for banks and lender NBFCs, interest paid out of revenue and expenses; bank NPAs stored, standalone filing when the consolidated one reports none; bank profit before tax and interest expended stored; no Yahoo years for lenders; SIEMENS from FY2026 and ASTERDM from FY2024, first years of today's business; owners' profit checked against EPS x shares, swapped tags corrected; whole-filing scale errors rescaled when EPS proves them; Yahoo share count when the filings have none; basis rule: consolidated when it covers the latest year and 3+ years; years on the other basis deleted; negative owners' equity not flagged as a data error; old unsourced years deleted after a successful run; bank and insurer book value, profit and revenue tags; no PDF fallback for banks, NBFCs and insurers; parent profit of 0 replaced by total less minority; insurers' 0 dividends stored as not reported; standalone statements for the sum of the parts, kept apart from the main store; dividends paid stored from the cash flow statement; lease payments stored from the cash flow statement; rejected years deleted from the store; UTF-8 output; known year-end changes: ACC and Ambuja from FY2024; no Yahoo fill for a year left out as a short period; year-end month confirmed from the filing; earlier filing used when the latest is missing or empty; parts check only when every part is reported; NSE quote 403 stops after first; integrated filing FY2025+, exact XBRL tags, line-by-line balance sheet, one reporting basis, detailed industry)"
+INDIA_PIPELINE_BUILD = "2026-12-31c (restated prior year from restated_years.csv when the integrated filing carries no prior-year column (NSE integrated XBRL has the current year only; COHANCE), same gates; 2026-12-31b: restated prior year from the latest filing's comparative column for companies reshaped by a merger (COHANCE): used when every core line is there and the year really was restated, otherwise the latest year is the first clean year; empty NSE answer says to check the symbol; investments accounted for using the equity method stored: associates and joint ventures, and subsidiaries at cost in standalone statements; asset managers filing in the NBFC format: revenue = fee income, balance sheet built from the filing (all investments to the bridge, operating lines as working capital, no Yahoo balance sheet or years); NBFC-format filers labelled Credit Services or Mortgage Finance are lenders whatever the finance-cost share (SBI Card, IFCI); NSE feed failure stores nothing instead of Yahoo-only data; net revenue for banks and lender NBFCs, interest paid out of revenue and expenses; bank NPAs stored, standalone filing when the consolidated one reports none; bank profit before tax and interest expended stored; no Yahoo years for lenders; SIEMENS from FY2026 and ASTERDM from FY2024, first years of today's business; owners' profit checked against EPS x shares, swapped tags corrected; whole-filing scale errors rescaled when EPS proves them; Yahoo share count when the filings have none; basis rule: consolidated when it covers the latest year and 3+ years; years on the other basis deleted; negative owners' equity not flagged as a data error; old unsourced years deleted after a successful run; bank and insurer book value, profit and revenue tags; no PDF fallback for banks, NBFCs and insurers; parent profit of 0 replaced by total less minority; insurers' 0 dividends stored as not reported; standalone statements for the sum of the parts, kept apart from the main store; dividends paid stored from the cash flow statement; lease payments stored from the cash flow statement; rejected years deleted from the store; UTF-8 output; known year-end changes: ACC and Ambuja from FY2024; no Yahoo fill for a year left out as a short period; year-end month confirmed from the filing; earlier filing used when the latest is missing or empty; parts check only when every part is reported; NSE quote 403 stops after first; integrated filing FY2025+, exact XBRL tags, line-by-line balance sheet, one reporting basis, detailed industry)"
 
 import os
 import io
@@ -1455,6 +1455,72 @@ COMPARATIVE_CORE = ("revenue", "total_expenses", "pretax_income", "net_income", 
                     "total_equity", "accounts_receivable", "inventory", "accounts_payable",
                     "operating_cash_flow", "capex")
 
+# NSE's integrated XBRL filings (FY2025 on) carry the current year only: no
+# prior-year column (COHANCE FY2026: 25 contexts, all FY2026 bar one fact).
+# The restated year is then taken from restated_years.csv next to this file
+# (Yllod, 31 Dec 2026), one row per line: symbol, fiscal_year, basis, field,
+# value_cr (crore; per-share fields in rupees), source, page. Every row needs
+# a source; the same gates apply (all core lines, revenue really restated).
+RESTATED_YEARS_CSV = "restated_years.csv"
+_RESTATED_FIELDS = (
+    "revenue", "total_expenses", "pretax_income", "tax_provision", "net_income",
+    "net_income_total", "net_income_continuing", "eps", "eps_total", "depreciation",
+    "interest_expense", "cost_of_revenue", "current_assets", "current_liabilities", "cash",
+    "net_ppe", "total_equity", "total_equity_incl_nci", "minority_interest", "cpltd",
+    "total_debt", "long_term_investments", "equity_method_investments",
+    "accounts_receivable", "inventory", "accounts_payable", "other_bank_balances",
+    "current_investments", "cwip", "loans_current", "other_current_financial_assets",
+    "other_current_assets", "current_tax_assets", "other_current_financial_liabilities",
+    "other_current_liabilities", "provisions_current", "current_tax_liabilities",
+    "deferred_tax_assets", "deferred_tax_liabilities", "trade_payables_noncurrent",
+    "paid_up_capital", "face_value", "net_income_minority", "operating_cash_flow", "capex",
+    "lease_payments", "dividends_paid")
+_PER_SHARE_FIELDS = ("eps", "eps_total", "face_value")
+
+
+def _restated_input(symbol: str, fy: int, basis: str):
+    """(figures in rupees or None, note). Reads restated_years.csv; rows with
+    an unknown field, no source or a non-numeric value reject the whole year
+    (named in the note), so a half-entered year is never used."""
+    import csv as _csv
+    path = os.environ.get("RESTATED_YEARS_CSV") or os.path.join(
+        os.path.dirname(os.path.abspath(__file__)), RESTATED_YEARS_CSV)
+    if not os.path.exists(path):
+        return None, "no restated_years.csv"
+    out, srcs, bad = {}, set(), []
+    with open(path, newline="", encoding="utf-8-sig") as fh:
+        for r in _csv.DictReader(fh):
+            if (r.get("symbol") or "").strip().upper().replace(".NS", "") != symbol.upper():
+                continue
+            try:
+                if int(str(r.get("fiscal_year")).strip()) != fy:
+                    continue
+            except ValueError:
+                continue
+            if (r.get("basis") or "").strip().lower() != basis:
+                continue
+            f = (r.get("field") or "").strip()
+            if f not in _RESTATED_FIELDS:
+                bad.append(f"unknown field '{f}'")
+                continue
+            if not (r.get("source") or "").strip():
+                bad.append(f"{f}: no source")
+                continue
+            try:
+                v = float(str(r.get("value_cr")).replace(",", "").strip())
+            except ValueError:
+                bad.append(f"{f}: value not a number")
+                continue
+            out[f] = v if f in _PER_SHARE_FIELDS else v * 1e7
+            pg = (r.get("page") or "").strip()
+            srcs.add(r["source"].strip() + (f", p. {pg}" if pg else ""))
+    if bad:
+        return None, "restated_years.csv rows rejected: " + "; ".join(bad[:5])
+    if not out:
+        return None, f"no restated_years.csv rows for FY{fy} ({basis})"
+    out["_restated_source"] = " | ".join(sorted(srcs))
+    return out, None
+
 
 FIRST_YEAR_REASON = {
     "AMBUJACEM": "year end changed",
@@ -1697,29 +1763,48 @@ def ingest_india_own(ticker: str, basis_override: str = None, save=None) -> bool
         _prev_fy = _src_fy - 1
         _as_filed = (yearly.get(_prev_fy) or {}).get("revenue")
         _decision, _detail = None, ""
+        _cmp, _missing, _from, _why_xbrl = {}, list(COMPARATIVE_CORE), "filing", ""
         try:
             _rec = all_filings[_src_fy][basis]
             _cmp = extract_financials_from_xbrl(_nse_get(yearly[_src_fy]["_file"]).content,
                                                 _parse_date(_rec["to_date"]), comparative=True)
             _missing = [k for k in COMPARATIVE_CORE if not _cmp.get(k)]
+            if len(_missing) == len(COMPARATIVE_CORE):
+                _why_xbrl = "the filing has no prior-year column"
+            elif _missing:
+                _why_xbrl = f"comparative column lacks {', '.join(_missing)}"
+        except Exception as e:
+            _why_xbrl = f"comparative column could not be read ({str(e)[:80]})"
+        if _missing:
+            # Documented restated year (results or annual report), 31 Dec 2026
+            _csv, _csv_note = _restated_input(symbol, _prev_fy, basis)
+            if _csv is not None:
+                _csv_missing = [k for k in COMPARATIVE_CORE if _csv.get(k) is None]
+                if _csv_missing:
+                    _csv_note = f"restated_years.csv lacks {', '.join(_csv_missing)}"
+                else:
+                    _cmp, _missing, _from = _csv, [], "restated_years.csv"
             if _missing:
-                _decision, _detail = "first_clean", f"comparative column lacks {', '.join(_missing)}"
-            elif _as_filed and abs(_cmp["revenue"] / _as_filed - 1) < 0.01:
-                _decision, _detail = "first_clean", ("comparative revenue equals FY"
+                _decision, _detail = "first_clean", "; ".join(x for x in (_why_xbrl, _csv_note) if x)
+        if _decision is None:
+            if _as_filed and abs(_cmp["revenue"] / _as_filed - 1) < 0.01:
+                _decision, _detail = "first_clean", (f"restated revenue ({_from}) equals FY"
                                                      f"{_prev_fy} as first filed: not restated")
             else:
                 _decision = "restated"
-                _detail = (f"revenue {_cmp['revenue']:.4e}"
+                _detail = (f"{_from}: revenue {_cmp['revenue']:.4e}"
                            + (f" vs {_as_filed:.4e} as first filed" if _as_filed else ""))
-        except Exception as e:
-            _decision, _detail = "first_clean", f"comparative column could not be read ({str(e)[:80]})"
         if _decision == "restated":
-            _cmp.update({"_source": yearly[_src_fy]["_source"] + " (restated comparative)",
-                         "_basis": basis, "_file": yearly[_src_fy]["_file"] + "#prior-year"})
+            if _from == "filing":
+                _cmp.update({"_source": yearly[_src_fy]["_source"] + " (restated comparative)",
+                             "_basis": basis, "_file": yearly[_src_fy]["_file"] + "#prior-year"})
+            else:
+                _rsrc = _cmp.pop("_restated_source", "")
+                _cmp.update({"_source": "restated_years.csv (restated)", "_basis": basis,
+                             "_file": f"restated_years.csv: {_rsrc}"[:500]})
             yearly[_prev_fy] = _cmp
             first_fy = _prev_fy
-            print(f"  {_why}: FY{_prev_fy} from the FY{_src_fy} filing's restated comparative "
-                  f"column ({_detail}); FY{_prev_fy} onward only")
+            print(f"  {_why}: FY{_prev_fy} restated ({_detail}); FY{_prev_fy} onward only")
         else:
             first_fy = _src_fy
             print(f"  {_why}: FY{_src_fy} is the first clean year ({_detail}); FY{_src_fy} onward only")
