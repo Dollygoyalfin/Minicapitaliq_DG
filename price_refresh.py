@@ -52,7 +52,7 @@ import csv
 from datetime import date, timedelta
 from data_store import _conn
 
-PRICE_BUILD = ("2027-01-01b (US closes split-only like NSE, not dividend-adjusted; rebuild us moves the stored US history; rebuild covers the whole stored history; 2027-01-01: refresh starts after the last day with full coverage; split repair rebuilds the whole stored history on a split-only basis and never stores today's bar; REIT and InvIT series kept; 2026-10-06: DB reconnect; no mid-session US closes)")
+PRICE_BUILD = ("2027-01-01c (tickers listed only on another exchange priced from it (price_sources.csv: HERCULES on BSE); 2027-01-01b: US closes split-only like NSE, not dividend-adjusted; rebuild us moves the stored US history; rebuild covers the whole stored history; 2027-01-01: refresh starts after the last day with full coverage; split repair rebuilds the whole stored history on a split-only basis and never stores today's bar; REIT and InvIT series kept; 2026-10-06: DB reconnect; no mid-session US closes)")
 
 MAX_BACKFILL_DAYS = 90      # never try to heal more than this in one run
 STALE_AFTER_DAYS = 5        # calendar days; covers a weekend plus a holiday
@@ -276,7 +276,64 @@ def refresh_india():
         print("  NSE bhavcopy unreachable for every day - falling back to yfinance.")
         total += refresh_yfinance_with_retry(sorted(tickers),
                                              start - timedelta(days=3), "India")
+    total += refresh_other_exchanges(tickers)
     print(f"India: {total:,} rows written.")
+    return total
+
+
+def _price_sources():
+    try:
+        from data_store import price_sources
+        return price_sources()
+    except ImportError:                  # data_store older than 2027-01-01
+        return {}
+
+
+def refresh_other_exchanges(tickers):
+    """Tickers listed only on another exchange (price_sources.csv; HERCULES
+    on BSE since leaving NSE in Jan 2026): their closes from Yahoo, split-only,
+    from the day after their own last stored close. A gap longer than
+    MAX_BACKFILL_DAYS is left to 'repair TICKER', which rebuilds the history."""
+    import yfinance as yf
+    alt = {t: s for t, s in _price_sources().items() if t in set(tickers)}
+    if not alt:
+        return 0
+    _quiet_yfinance()
+    from datetime import datetime, timezone
+    now = datetime.now(timezone.utc)
+    # an Indian bar is final after the 15:30 IST close (10:00 UTC), plus margin
+    cutoff = now.date() if now.hour >= 11 else now.date() - timedelta(days=1)
+    total = 0
+    for t, syms in sorted(alt.items()):
+        last = last_stored_date([t])
+        start = max((last + timedelta(days=1)) if last else date.today() - timedelta(days=7),
+                    date.today() - timedelta(days=MAX_BACKFILL_DAYS))
+        rows, used = [], None
+        for sym in syms:
+            try:
+                sub = yf.download(sym, start=str(start), interval="1d",
+                                  auto_adjust=False, progress=False)
+            except Exception:
+                continue
+            if sub is None or sub.empty:
+                continue
+            if hasattr(sub.columns, "levels"):
+                sub.columns = sub.columns.get_level_values(0)
+            for idx, r in sub.dropna(subset=["Close"]).iterrows():
+                if idx.date() > cutoff:
+                    continue
+                v = r.get("Volume")
+                rows.append((t, idx.date(), float(r["Close"]),
+                             int(v) if v == v and v is not None else None))
+            used = sym
+            break
+        n = _bulk_upsert(rows) if rows else 0
+        total += n
+        print(f"  {t}: {n} close(s) from {used or ' / '.join(syms)}"
+              + ("" if used else " - Yahoo returned nothing for any symbol"))
+        if last and (date.today() - last).days > MAX_BACKFILL_DAYS:
+            print(f"  {t}: last stored close {last} is older than {MAX_BACKFILL_DAYS} days; "
+                  f"run: python price_refresh.py repair {t}")
     return total
 
 
@@ -446,8 +503,12 @@ def _yahoo_split_only(ticker: str, years: int):
     dividends), and its split list {ex_date: ratio}."""
     import yfinance as yf
     _quiet_yfinance()
-    sub = yf.download(ticker, period=f"{years}y", interval="1d",
-                      auto_adjust=False, actions=True, progress=False)
+    sub = None
+    for sym in _price_sources().get(ticker.upper(), [ticker]):   # BSE-only tickers
+        sub = yf.download(sym, period=f"{years}y", interval="1d",
+                          auto_adjust=False, actions=True, progress=False)
+        if sub is not None and not sub.empty:
+            break
     if sub is None or sub.empty:
         return {}, {}
     if hasattr(sub.columns, "levels"):          # yfinance multi-index quirk
