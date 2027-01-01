@@ -2090,7 +2090,7 @@ def get_convergence(
 # ─────────────────────────────────────────────────────────────────────────────
 
 # Requires: from fmp_data_layer import get_company_data   (add this import to main.py)
-DCF_BUILD = "2026-12-31c (with a documented lambda below 1 the beta is the Damodaran global industry beta, not the regression against the Indian index (Yllod, 31 Dec 2026); 2026-12-31b: terminal-value check against the share of a company with the same growth path, constant cash margin, same WACC and terminal growth, + 10 points (Yllod, 31 Dec 2026; was the steady-state share at terminal growth from Year 1); cost-plus volume model from volume_inputs.csv: profit and plant follow volume, revenue and working capital follow volume x price, new plant only above the utilisation cap; 100-115% message no longer asks for a longer window at 10 years; beta clamped flag only when a bound applied; investments accounted for using the equity method added in the equity bridge; minority interest at or above total equity is not a data error when owners' equity is negative and the lines agree; default horizon 10 years (calibration of 31 Dec 2026: lowest median and 90th-percentile gap to price in both markets); listed stakes and listed subsidiaries' minority holders on shares held when entered, stake % otherwise; ROIC for the moat test and the capex-heavy exception on operating capital: CWIP left out except CWIP provably over 2 years old, strict ROIC shown alongside; minority holders of listed subsidiaries in holdings.csv at market value, the rest of the filed minority interest at book; under 2 years of revenue history: Not Meaningful unless a broker forecast for Years 1-2 or a given growth rate is used; documented lease figures from lease_inputs.csv; credit rating on borrowings only, lease-adjusted rating when lease-adjusted cover is below 1.5x; undocumented lease rate = government yield + 1 point; leases and borrowings each at their own rate; tax saving on debt at the marginal rate; India lease liabilities estimated from finance costs, bounded by lease payments, deducted as debt and in WACC; all 144 Yahoo industry labels mapped to Damodaran industries; cost of equity = risk-free + beta x mature-market premium + lambda x country risk premium, lambda 1 unless a documented override; actual cost of debt only up to the synthetic rate + 2 points and not below the risk-free rate; waste companies on Environmental & Waste Services; missing interest flagged; terminal value bands: capex-heavy exception only up to 100% of EV and with positive final-year FCFF; 100-115% forecast window too short; above 115% model breakdown; capex on producing assets: CWIP commissioned over 2 years, asset turnover fades to the historical median; terminal reinvestment = g / return on new capital, = WACC unless the ROIC moat test passes (then a 10-year fade to WACC); terminal sensitivity grid; broker forecast for Years 1-2 from forecasts.csv; cost of equity vs cost of debt and WACC-growth spread checks; terminal-value check against the steady-state share; terminal growth defaults to the rates table: India 5%, US 3%; working-capital check by industry; all three tabs take the DCF tab's inputs; one DCF engine for /dcf, /convergence and /reverse-dcf; sanity checks; missing years annualised; levered industry beta for financial firms; line-by-line working capital; maintenance + growth capex; industry beta on detailed industry, no floor on industry betas; synthetic cost of debt; no assumed debt; no MI cap; data-error gate)"
+DCF_BUILD = "2027-01-01a (margin_basis=rolling5 option for calibration: each projected year's margin is the average of the 5 years before it, projected years included; default unchanged (current); 2026-12-31c: with a documented lambda below 1 the beta is the Damodaran global industry beta, not the regression against the Indian index (Yllod, 31 Dec 2026); 2026-12-31b: terminal-value check against the share of a company with the same growth path, constant cash margin, same WACC and terminal growth, + 10 points (Yllod, 31 Dec 2026; was the steady-state share at terminal growth from Year 1); cost-plus volume model from volume_inputs.csv: profit and plant follow volume, revenue and working capital follow volume x price, new plant only above the utilisation cap; 100-115% message no longer asks for a longer window at 10 years; beta clamped flag only when a bound applied; investments accounted for using the equity method added in the equity bridge; minority interest at or above total equity is not a data error when owners' equity is negative and the lines agree; default horizon 10 years (calibration of 31 Dec 2026: lowest median and 90th-percentile gap to price in both markets); listed stakes and listed subsidiaries' minority holders on shares held when entered, stake % otherwise; ROIC for the moat test and the capex-heavy exception on operating capital: CWIP left out except CWIP provably over 2 years old, strict ROIC shown alongside; minority holders of listed subsidiaries in holdings.csv at market value, the rest of the filed minority interest at book; under 2 years of revenue history: Not Meaningful unless a broker forecast for Years 1-2 or a given growth rate is used; documented lease figures from lease_inputs.csv; credit rating on borrowings only, lease-adjusted rating when lease-adjusted cover is below 1.5x; undocumented lease rate = government yield + 1 point; leases and borrowings each at their own rate; tax saving on debt at the marginal rate; India lease liabilities estimated from finance costs, bounded by lease payments, deducted as debt and in WACC; all 144 Yahoo industry labels mapped to Damodaran industries; cost of equity = risk-free + beta x mature-market premium + lambda x country risk premium, lambda 1 unless a documented override; actual cost of debt only up to the synthetic rate + 2 points and not below the risk-free rate; waste companies on Environmental & Waste Services; missing interest flagged; terminal value bands: capex-heavy exception only up to 100% of EV and with positive final-year FCFF; 100-115% forecast window too short; above 115% model breakdown; capex on producing assets: CWIP commissioned over 2 years, asset turnover fades to the historical median; terminal reinvestment = g / return on new capital, = WACC unless the ROIC moat test passes (then a 10-year fade to WACC); terminal sensitivity grid; broker forecast for Years 1-2 from forecasts.csv; cost of equity vs cost of debt and WACC-growth spread checks; terminal-value check against the steady-state share; terminal growth defaults to the rates table: India 5%, US 3%; working-capital check by industry; all three tabs take the DCF tab's inputs; one DCF engine for /dcf, /convergence and /reverse-dcf; sanity checks; missing years annualised; levered industry beta for financial firms; line-by-line working capital; maintenance + growth capex; industry beta on detailed industry, no floor on industry betas; synthetic cost of debt; no assumed debt; no MI cap; data-error gate)"
 
  
 def _json_safe(fn):
@@ -2345,7 +2345,7 @@ def get_dcf(
     # far outside anything the company has ever achieved, with no assumption
     # having been made anywhere. Now the margin is an explicit input.
     margin_basis: str    = Query("current",
-                                 description="current | average | median | custom"),
+                                 description="current | average | median | rolling5 | custom"),
     # Fitting a fixed/variable cost split on 4-6 annual observations can clear
     # an R2 threshold by chance, and when it fires it reintroduces margin drift
     # through operating leverage - the very effect the margin fix removed.
@@ -3698,7 +3698,26 @@ def get_dcf(
                 hist_margins.append((r_i - o_i) / r_i)
 
         base_margin = (base_rev - base_opex) / base_rev if base_rev else 0.0
-        if margin_basis == "average" and hist_margins:
+        # Rolling margin (Yllod, 1 Jan 2027; calibration option, not the
+        # default): each projected year's margin is the average of the five
+        # years before it, projected years included once they exist
+        # (Year 1 = average of the last 5 actual years, Year 2 = the 4 latest
+        # actual years and Year 1, ...). It settles at a recency-weighted
+        # average of history (weights 1 to 5, newest heaviest), so one peak
+        # or trough year is neither frozen nor ignored. Fewer than 5 actual
+        # years: the window is as long as the history. The terminal year
+        # continues the same rule.
+        margin_path = None
+        if margin_basis == "rolling5" and hist_margins:
+            _win = list(reversed(hist_margins[:5]))           # oldest -> newest
+            _n_w = len(_win)
+            margin_path = []
+            for _k in range(len(proj_rev_list) + 1):          # + terminal year
+                _m = sum(_win[-_n_w:]) / _n_w
+                margin_path.append(_m)
+                _win.append(_m)
+            margin_used = margin_path[0]
+        elif margin_basis == "average" and hist_margins:
             margin_used = sum(hist_margins) / len(hist_margins)
         elif margin_basis == "median" and hist_margins:
             s = sorted(hist_margins)
@@ -3754,7 +3773,8 @@ def get_dcf(
             variable_rate = None
             cost_model = "cost-plus: profit per unit held, profit grows with volume"
             _base_op = margin_used * base_rev
-            proj_opex_list = [r - _base_op * _vol_idx[i] for i, r in enumerate(proj_rev_list)]
+            proj_opex_list = [r - (margin_path[i] if margin_path else margin_used) * base_rev * _vol_idx[i]
+                              for i, r in enumerate(proj_rev_list)]
         elif variable_rate is not None:
             # Fixed costs grow with inflation, proxied by terminal growth
             proj_opex_list = [fixed_cost * ((1 + terminal_growth_rate) ** (i + 1))
@@ -3763,7 +3783,8 @@ def get_dcf(
         else:
             # Costs follow revenue at the assumed margin. Holding the margin
             # flat makes NO claim that the business improves.
-            proj_opex_list = [r * (1 - margin_used) for r in proj_rev_list]
+            proj_opex_list = [r * (1 - (margin_path[i] if margin_path else margin_used))
+                              for i, r in enumerate(proj_rev_list)]
 
         # ── Build projection table ────────────────────────────────────────────
         projection_table = []
@@ -4131,14 +4152,15 @@ def get_dcf(
         # (Terminal growth was capped against the risk-free rate at the top.)
         term_rev = proj_rev_list[-1] * (1 + terminal_growth_rate)
         if _cp:
-            term_opex = term_rev - margin_used * base_rev * _vol_idx[-1] * (1 + terminal_growth_rate)
+            term_opex = term_rev - ((margin_path[-1] if margin_path else margin_used)
+                                    * base_rev * _vol_idx[-1] * (1 + terminal_growth_rate))
         elif variable_rate is not None:
             # Same cost model as the projection years (it used a flat margin
             # here even when the projection used fixed + variable costs)
             term_opex = (fixed_cost * ((1 + terminal_growth_rate) ** (projection_years + 1))
                          + variable_rate * term_rev)
         else:
-            term_opex = term_rev * (1 - margin_used)
+            term_opex = term_rev * (1 - (margin_path[-1] if margin_path else margin_used))
 
         # Working capital from the same drivers
         _twcp, term_wc = _nwc_parts(term_rev, term_opex)
@@ -5048,6 +5070,8 @@ def get_dcf(
                 "operating_margin": {
                     "basis":            margin_basis,
                     "used":             round(margin_used, 4),
+                    "path":             ([round(m, 4) for m in margin_path]
+                                         if margin_path else None),
                     "latest_year":      round(base_margin, 4),
                     "historical_range": ([round(min(hist_margins), 4),
                                           round(max(hist_margins), 4)]
