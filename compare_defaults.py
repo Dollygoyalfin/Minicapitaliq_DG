@@ -203,13 +203,21 @@ def main():
     a = sys.argv[1:]
     limit = int(a[a.index("--limit") + 1]) if "--limit" in a else None
     sample = int(a[a.index("--sample") + 1]) if "--sample" in a else None
+    sys.stderr.write("compare_defaults: reading the latest DCF snapshot from the database\n")
     names = universe(limit, sample)
     how = (f"stratified sample of {len(names)} (by market and sector, seed {SAMPLE_SEED})"
            if sample else f"{len(names)} companies")
     print(f"API {API}; latest DCF snapshot, {how}; {len(VARIANTS)} runs each\n")
     out = []
+    t0 = time.time()
     with httpx.Client(timeout=120.0) as c:
         for i, (tkr, mkt, sector) in enumerate(names, 1):
+            # on the screen for every company (the file gets a line every 10)
+            el = time.time() - t0
+            left = el / (i - 1) * (len(names) - i + 1) / 60 if i > 1 else None
+            sys.stderr.write(f"  {i}/{len(names)} {tkr} ({mkt}), {el/60:.0f} min so far"
+                             + (f", about {left:.0f} min left" if left is not None else "") + "\n")
+            sys.stderr.flush()
             row = {"ticker": tkr, "market": mkt, "sector": sector or "Unknown"}
             for label, years, basis in VARIANTS:
                 k = label[0]
