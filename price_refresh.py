@@ -52,7 +52,7 @@ import csv
 from datetime import date, timedelta
 from data_store import _conn
 
-PRICE_BUILD = ("2027-01-01c (tickers listed only on another exchange priced from it (price_sources.csv: HERCULES on BSE); 2027-01-01b: US closes split-only like NSE, not dividend-adjusted; rebuild us moves the stored US history; rebuild covers the whole stored history; 2027-01-01: refresh starts after the last day with full coverage; split repair rebuilds the whole stored history on a split-only basis and never stores today's bar; REIT and InvIT series kept; 2026-10-06: DB reconnect; no mid-session US closes)")
+PRICE_BUILD = ("2027-01-01d (from the price_sources.csv date the other exchange's close always wins and stale old-exchange rows are deleted; no Yahoo fallback fetch of a moved ticker's old symbol; 2027-01-01c: tickers listed only on another exchange priced from it (price_sources.csv: HERCULES on BSE); 2027-01-01b: US closes split-only like NSE, not dividend-adjusted; rebuild us moves the stored US history; rebuild covers the whole stored history; 2027-01-01: refresh starts after the last day with full coverage; split repair rebuilds the whole stored history on a split-only basis and never stores today's bar; REIT and InvIT series kept; 2026-10-06: DB reconnect; no mid-session US closes)")
 
 MAX_BACKFILL_DAYS = 90      # never try to heal more than this in one run
 STALE_AFTER_DAYS = 5        # calendar days; covers a weekend plus a holiday
@@ -274,7 +274,8 @@ def refresh_india():
     # Every weekday failing is not a run of holidays - NSE is blocking us.
     if days and got_days == 0 and len(days) >= 2:
         print("  NSE bhavcopy unreachable for every day - falling back to yfinance.")
-        total += refresh_yfinance_with_retry(sorted(tickers),
+        alt = _price_sources()
+        total += refresh_yfinance_with_retry(sorted(t for t in tickers if t not in alt),
                                              start - timedelta(days=3), "India")
     total += refresh_other_exchanges(tickers)
     print(f"India: {total:,} rows written.")
@@ -287,6 +288,14 @@ def _price_sources():
         return price_sources()
     except ImportError:                  # data_store older than 2027-01-01
         return {}
+
+
+def _price_source_since(ticker):
+    try:
+        from data_store import price_source_since
+        return price_source_since(ticker)
+    except ImportError:
+        return None
 
 
 def refresh_other_exchanges(tickers):
@@ -527,7 +536,8 @@ def _yahoo_split_only(ticker: str, years: int):
 
 
 def plan_repair(stored: dict, yahoo: dict, splits: dict, today: date,
-                keep_tol: float = REPAIR_KEEP_TOL, trust_yahoo: bool = False):
+                keep_tol: float = REPAIR_KEEP_TOL, trust_yahoo: bool = False,
+                only_source_from: date = None):
     """Pure function. stored / yahoo: {date: (close, volume)}; splits:
     {ex_date: ratio}. Returns (upserts [(date, close, volume)], deletes
     [date], notes {reason: count}) that put the series on a split-only basis:
@@ -540,7 +550,12 @@ def plan_repair(stored: dict, yahoo: dict, splits: dict, today: date,
         splits after it when that brings it in line with its neighbours,
         kept when it already is, deleted when neither fits (a bad print);
       - a date only Yahoo has: added;
-      - today and later: never written (bhavcopy stores today's close)."""
+      - today and later: never written (bhavcopy stores today's close).
+    only_source_from (a ticker that moved to another exchange, whose closes
+    Yahoo serves from that exchange): from that date Yahoo's close always
+    wins and a stored close Yahoo lacks is deleted (the old exchange no
+    longer traded it: HERCULES rows frozen at NSE's last price); before it
+    the old exchange's close is kept unless a split explains the gap."""
     ups, dels, notes = [], [], {}
     def note(k):
         notes[k] = notes.get(k, 0) + 1
@@ -567,6 +582,30 @@ def plan_repair(stored: dict, yahoo: dict, splits: dict, today: date,
             continue
         s = stored.get(d)
         y = yahoo.get(d)
+        if only_source_from is not None:
+            if d >= only_source_from:
+                if y and s and abs(s[0] / y[0] - 1) <= keep_tol:
+                    note("kept (matches the new exchange)")
+                elif y:
+                    ups.append((d, y[0], y[1]))
+                    note("replaced or added: new exchange's close" if s else "added from Yahoo")
+                else:
+                    dels.append(d)
+                    note("deleted: after leaving the old exchange, no close there")
+                continue
+            if y and s:
+                sc, yc = s[0], y[0]
+                f = factor_after(d)
+                if abs(sc / yc - 1) <= keep_tol:
+                    note("kept (matches Yahoo)")
+                elif f != 1.0 and abs(sc / f / yc - 1) <= REPAIR_FIT_TOL:
+                    ups.append((d, sc / f, (int(s[1] * f) if s[1] is not None else None)))
+                    note("rescaled by splits after it")
+                elif abs(sc / yc - 1) <= REPAIR_FIT_TOL:
+                    note("kept (old exchange's close)")
+                else:
+                    note("left: Yahoo close unexplained")
+                continue
         if y and s:
             sc, yc = s[0], y[0]
             if abs(sc / yc - 1) <= keep_tol:
@@ -631,7 +670,8 @@ def repair_history(ticker: str, years: int = 5, dry_run: bool = False):
     finally:
         conn.close()
     ups, dels, notes = plan_repair(stored, yahoo, splits, date.today(), _keep_tol(ticker),
-                                   trust_yahoo=_yahoo_sourced(ticker))
+                                   trust_yahoo=_yahoo_sourced(ticker),
+                                   only_source_from=_price_source_since(ticker))
     summary = ", ".join(f"{k} {v}" for k, v in sorted(notes.items()))
     split_txt = ", ".join(f"{d} x{r:g}" for d, r in sorted(splits.items())) or "none"
     print(f"    {ticker}: splits {split_txt}; {summary}"
