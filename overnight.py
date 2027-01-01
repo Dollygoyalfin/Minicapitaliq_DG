@@ -1,16 +1,17 @@
-"""Overnight run (1 to 2 Jan 2027): one run, everything in order, so nothing
+"""Overnight run (from 1 Jan 2027): one run, everything in order, so nothing
 writes to the database at the same time as anything else.
 
     python overnight.py
 
-Database writes first: Arvind SmartSpaces under its real NSE symbol
-(ARVSMART), Cohance with the restated-comparative rule (pipeline 31b), and
-IIFL (run only after its stuck transaction was cleared in Supabase). Then the
-read-only steps against the live app (DCF build 2026-12-31b): broker report
-comparison (now with ICICI Bank), the DCF snapshot, and mnr_reasons.py on the
-new snapshot. Each step's output goes to its own file; overnight_log.txt
-records start, end, minutes and exit code. A failed step is logged and the
-run moves on. Live-app steps are skipped if Render is not on build 31b.
+Database writes first: BSE's industry label (fix_industry.py, so the DCF
+values it as an exchange), then Cohance re-ingested on pipeline 2026-12-31c
+with its restated FY2025 from restated_years.csv. Then the read-only steps
+against the live app (DCF build 2026-12-31c or later): DCF output of the
+companies changed in this release, broker report comparison, the equity
+bridge check, the DCF snapshot, and mnr_reasons.py on the new snapshot. Each
+step's output goes to its own file; overnight_log.txt records start, end,
+minutes and exit code. A failed step is logged and the run moves on.
+Live-app steps are skipped if Render is on an older build.
 """
 import json
 import os
@@ -24,17 +25,22 @@ if hasattr(sys.stdout, "reconfigure"):
 PY = sys.executable
 API = os.environ.get("MINITRADEIQ_API", "https://minicapitaliq-dg.onrender.com").rstrip("/")
 SOTP_GROUPS = ["GRASIM", "BAJAJHLDNG", "BAJAJFINSV", "JSWHL", "TATAINVEST", "TSFINV"]
-REFRESH = ["ARVSMART", "COHANCE", "IIFL"]
-DCF_CHECKS = ["CCL", "COHANCE", "ARVSMART", "SONATSOFTW", "TCS", "TORNTPHARM", "CONCORDBIO", "DATAPATTNS", "DIXON"]
+REFRESH = ["COHANCE"]
+DCF_CHECKS = ["COHANCE", "WAAREEENER", "MCX", "BSE", "TORNTPHARM", "CCL", "ULTRACEMCO", "HDFCAMC",
+              "PAGEIND", "TENNIND", "PERSISTENT", "LTM", "COFORGE", "OFSS", "CONCORDBIO"]
+NEED_PIPELINE, NEED_DCF, NEED_SOTP = "2026-12-31c", "2026-12-31c", "2026-12-31b"
 LOG = "overnight_log.txt"
 NEEDED = ["broker_reports.csv", "forecasts.csv", "holdings.csv", "lambda_overrides.csv",
-          "volume_inputs.csv", "compare_reports.py", "mnr_reasons.py", "signal_journal.py"]
+          "volume_inputs.csv", "restated_years.csv", "compare_reports.py", "mnr_reasons.py",
+          "signal_journal.py", "bridge_check.py", "fix_industry.py"]
 
 # (label, command, output file, timeout in minutes, needs the live app)
 STEPS = (
-    [(f"Refresh {a} from NSE filings", ["ingest.py", "one", a, "india"], f"refresh_{a}.txt", 20, False)
-     for a in REFRESH]
+    [("Industry labels for financial companies (BSE)", ["fix_industry.py"], "fix_industry.txt", 30, False)]
+    + [(f"Refresh {a} from NSE filings", ["ingest.py", "one", a, "india"], f"refresh_{a}.txt", 20, False)
+       for a in REFRESH]
     + [("Broker report comparison", ["compare_reports.py"], "reports.txt", 60, True),
+       ("Equity bridge check", ["bridge_check.py"], "bridge_check.txt", 60, True),
        ("DCF snapshot, 300 names (10-year default)", ["signal_journal.py", "dcf-snapshot", "--limit", "300", "--min-quality", "65"], "snapshot.txt", 90, True),
        ("Model Not Reliable reasons on the new snapshot", ["mnr_reasons.py"], "mnr.txt", 30, True)]
 )
@@ -57,8 +63,8 @@ def preflight():
     try:
         import india_data_pipeline as P
         log(f"local india pipeline {P.INDIA_PIPELINE_BUILD[:11]}")
-        if not P.INDIA_PIPELINE_BUILD.startswith("2026-12-31b"):
-            log("STOP: local india_data_pipeline.py is not 2026-12-31b")
+        if P.INDIA_PIPELINE_BUILD[:11] < NEED_PIPELINE:
+            log(f"STOP: local india_data_pipeline.py is older than {NEED_PIPELINE}")
             ok = False
     except Exception as e:
         log(f"STOP: india_data_pipeline import failed: {e}")
@@ -68,16 +74,16 @@ def preflight():
         import httpx
         d = httpx.get(f"{API}/dcf", params={"ticker": "TCS", "market": "india"}, timeout=180).json()
         b = str(d.get("dcf_build") or "")
-        live = b.startswith("2026-12-31b")
+        live = b[:11] >= NEED_DCF
         log(f"live app DCF build {b[:11] or 'unknown'}" + ("" if live else
-            " (not 31b: steps that call the live app will be skipped)"))
+            f" (older than {NEED_DCF}: steps that call the live app will be skipped)"))
         if live:
             s = httpx.get(f"{API}/sotp", params={"ticker": "GRASIM", "market": "india",
                                                  "own_values": "false"}, timeout=180).json()
-            if not str(s.get("sotp_build") or "").startswith("2026-12-31b"):
+            if str(s.get("sotp_build") or "")[:11] < NEED_SOTP:
                 live = False
-                log("the /sotp answer is not on SOTP build 2026-12-31b: deploy "
-                    "main_updated_31Dec_d.py; live-app steps skipped")
+                log(f"the /sotp answer is older than SOTP build {NEED_SOTP}: deploy "
+                    "main_updated_31Dec_e.py; live-app steps skipped")
     except Exception as e:
         log(f"live app not reachable: {e}")
     return ok, live
@@ -133,7 +139,7 @@ def main():
         return
     for label, args, out, minutes, needs_live in STEPS:
         if needs_live and not live:
-            log(f"SKIP  {label}: live app is not on build 31b")
+            log(f"SKIP  {label}: live app is older than build {NEED_DCF}")
             continue
         run_step(label, args, out, minutes)
         if label == f"Refresh {REFRESH[-1]} from NSE filings" and live:
