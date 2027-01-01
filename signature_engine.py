@@ -1,53 +1,75 @@
 """
-MiniTradeIQ - Signal Journal (Phase D)
-=======================================
-Records every signal the app generates, then scores itself as time passes.
+MiniTradeIQ - Base-Rate Engine, Part 1: Signature Computation
+================================================================
+Turns raw daily prices into a small set of features that are comparable
+ACROSS stocks and ACROSS time - the foundation for cross-sectional pooling.
 
-This is the accountability layer. Without it, "the app said buy and it went
-up" is anecdote. With it, you get: "Convergence Strong Buy signals, 6-month
-horizon: 71% positive, median +12% excess, n=34."
+Design choice: features are stored as their CROSS-SECTIONAL PERCENTILE RANK
+on each date (e.g. "this stock's momentum ranks in the 15th percentile among
+all stocks with data that day"), not raw values. This is what makes pooling
+valid - "oversold" means the same thing in 2021 and 2024, and for a ₹50
+stock and a ₹5,000 stock, once expressed as a percentile rank.
 
-Design principles:
-  - Record at the MOMENT of the signal, never reconstructed later
-    (reconstruction invites hindsight bias - the signal you *would* have
-    given is not the signal you *did* give).
-  - Score against the market, not raw returns, for the same reason the
-    base-rate engine does.
-  - Never delete or revise a recorded signal. The record is the point.
-  - Report honestly including small samples, marked as such.
-
-Usage:
-    python signal_journal.py init            # create table
-    python signal_journal.py snapshot        # record today's quality grades
-    python signal_journal.py dcf-snapshot    # record today's DCF verdicts
-    python signal_journal.py score           # how have past signals done?
-    python signal_journal.py score --days 90 # only signals older than 90d
-    python signal_journal.py score --source dcf
+Run once to backfill, then nightly to keep current:
+    python signature_engine.py backfill
+    python signature_engine.py update      (last 30 days only, fast)
 """
 
-import os
 import sys
 import time
-from datetime import date, timedelta
 import pandas as pd
 import numpy as np
 from data_store import _conn
 
-JOURNAL_BUILD = "2027-01-01 (score looks each signal up in its own ticker's sorted prices: minutes instead of over an hour; 2026-12-27: progress written to the file as it happens; database connection time limit with retry; DCF verdicts the model refuses to rate are recorded as Not Rated; UTF-8 output on Windows)"
+SIGNATURE_BUILD = "2027-01-01 (beta leaves out daily moves over 40% from the stock and the index; 2026-09-27: update writes recent window only; table stays weekly)"
 
-# Windows consoles and redirected files default to cp1252, which cannot
-# print the status symbols; the 25 Dec run crashed on its final summary.
-if hasattr(sys.stdout, "reconfigure"):
+
+def _init_table():
+    conn = _conn()
     try:
-        # line_buffering: when output is redirected to a file, Python would
-        # otherwise hold it in memory, so snapshot.txt stayed empty for the
-        # whole run and progress could not be seen.
-        sys.stdout.reconfigure(encoding="utf-8", errors="replace", line_buffering=True)
-    except Exception:
-        pass
+        with conn.cursor() as cur:
+            cur.execute("""
+                CREATE TABLE IF NOT EXISTS stock_signatures (
+                    ticker              TEXT,
+                    date                DATE,
+                    market              TEXT,
+                    price               DOUBLE PRECISION,
+                    pct_vs_200dma       DOUBLE PRECISION,  -- raw: (price/dma200 - 1)
+                    pct_from_52wk_high  DOUBLE PRECISION,  -- raw: (price/high52 - 1)
+                    pct_from_52wk_low   DOUBLE PRECISION,  -- raw: (price/low52 - 1)
+                    momentum_3m         DOUBLE PRECISION,  -- raw: 63-day return
+                    momentum_12m        DOUBLE PRECISION,  -- raw: 252-day return
+                    volatility_20d      DOUBLE PRECISION,  -- raw: 20d stdev of daily returns
+                    -- cross-sectional percentile ranks (0-100), computed per date
+                    rank_vs_200dma      DOUBLE PRECISION,
+                    rank_from_high      DOUBLE PRECISION,
+                    rank_from_low       DOUBLE PRECISION,
+                    rank_mom_3m         DOUBLE PRECISION,
+                    rank_mom_12m        DOUBLE PRECISION,
+                    rank_volatility     DOUBLE PRECISION,
+                    PRIMARY KEY (ticker, date)
+                );
+                ALTER TABLE stock_signatures ADD COLUMN IF NOT EXISTS rsi_14 DOUBLE PRECISION;
+                ALTER TABLE stock_signatures ADD COLUMN IF NOT EXISTS pct_vs_50dma DOUBLE PRECISION;
+                ALTER TABLE stock_signatures ADD COLUMN IF NOT EXISTS dma_50 DOUBLE PRECISION;
+                ALTER TABLE stock_signatures ADD COLUMN IF NOT EXISTS dma_200 DOUBLE PRECISION;
+                ALTER TABLE stock_signatures ADD COLUMN IF NOT EXISTS beta_2y DOUBLE PRECISION;
+                ALTER TABLE stock_signatures ADD COLUMN IF NOT EXISTS beta_r2 DOUBLE PRECISION;
+                CREATE INDEX IF NOT EXISTS idx_sig_date ON stock_signatures(date);
+                -- idx_sig_market removed: an index on a two-value column
+                -- (us/india) cannot narrow a scan usefully and cost ~15MB.
+                DROP INDEX IF EXISTS idx_sig_market;
+            """)
+        conn.commit()
+    finally:
+        conn.close()
+    print("stock_signatures table ready.")
 
 
 def _connect_with_retry(attempts: int = 3):
+    """Supabase free-tier pool is small and shared with Render's live
+    traffic - a checkout can transiently fail under load. Retry with
+    backoff rather than failing the whole backfill on a momentary blip."""
     last = None
     for i in range(attempts):
         try:
@@ -55,474 +77,367 @@ def _connect_with_retry(attempts: int = 3):
         except Exception as e:
             last = e
             if i < attempts - 1:
-                time.sleep(10 * (i + 1))
+                wait = 10 * (i + 1)
+                print(f"  connection busy, retrying in {wait}s... ({e})")
+                time.sleep(wait)
     raise last
 
 
-def init_table():
+def _load_all_prices() -> pd.DataFrame:
+    """One bulk read - far faster than per-ticker queries for 1,004 stocks.
+    No ORDER BY: sorting 1.18M rows is far cheaper done client-side in
+    pandas than paid for as DB compute on a constrained free-tier instance."""
     conn = _connect_with_retry()
     try:
         with conn.cursor() as cur:
+            cur.execute("SET statement_timeout = '300s'")
             cur.execute("""
-                CREATE TABLE IF NOT EXISTS signal_journal (
-                    id            SERIAL PRIMARY KEY,
-                    signal_date   DATE NOT NULL,
-                    ticker        TEXT NOT NULL,
-                    market        TEXT NOT NULL,
-                    source        TEXT NOT NULL,   -- convergence | quality | baserates | dcf
-                    signal        TEXT NOT NULL,   -- Strong Buy | Buy | Hold | Sell | Strong Sell | grade
-                    conviction    TEXT,            -- optional: high/medium/low
-                    price_at_signal DOUBLE PRECISION,
-                    detail        JSONB,           -- the numbers behind the call
-                    created_at    TIMESTAMP DEFAULT NOW(),
-                    UNIQUE (signal_date, ticker, source)
-                );
-                CREATE INDEX IF NOT EXISTS idx_journal_date ON signal_journal(signal_date);
-                CREATE INDEX IF NOT EXISTS idx_journal_ticker ON signal_journal(ticker);
-                CREATE INDEX IF NOT EXISTS idx_journal_source ON signal_journal(source);
+                SELECT p.ticker, p.date, p.close, c.market
+                FROM price_history p
+                JOIN companies c ON c.ticker = p.ticker
             """)
-        conn.commit()
+            rows = cur.fetchall()
     finally:
         conn.close()
-    print("signal_journal table ready.")
+    df = pd.DataFrame(rows, columns=["ticker", "date", "close", "market"])
+    df["date"] = pd.to_datetime(df["date"])
+    df = df.sort_values(["ticker", "date"])
+    return df
 
 
-def record_signal(ticker: str, market: str, source: str, signal: str,
-                  price: float = None, conviction: str = None,
-                  detail: dict = None, signal_date=None):
-    """Record one signal. Safe to call repeatedly - one row per
-    (date, ticker, source); re-running a day's snapshot updates in place
-    rather than duplicating."""
-    import json
-    signal_date = signal_date or date.today()
-    conn = _connect_with_retry()
-    try:
-        with conn.cursor() as cur:
-            cur.execute("""
-                INSERT INTO signal_journal
-                    (signal_date, ticker, market, source, signal, conviction,
-                     price_at_signal, detail)
-                VALUES (%s,%s,%s,%s,%s,%s,%s,%s)
-                ON CONFLICT (signal_date, ticker, source) DO UPDATE SET
-                    signal = EXCLUDED.signal,
-                    conviction = EXCLUDED.conviction,
-                    price_at_signal = EXCLUDED.price_at_signal,
-                    detail = EXCLUDED.detail
-            """, (signal_date, ticker, market, source, signal, conviction,
-                  price, json.dumps(detail or {})))
-        conn.commit()
-    finally:
-        conn.close()
+def compute_raw_features(df: pd.DataFrame) -> pd.DataFrame:
+    """Per-ticker rolling features. df must have columns: ticker, date, close."""
+    out = []
+    for ticker, g in df.groupby("ticker", sort=False):
+        g = g.sort_values("date").set_index("date")
+        close = g["close"]
+        if len(close) < 210:          # need ~200d history minimum
+            continue
+
+        dma200   = close.rolling(200, min_periods=150).mean()
+        dma50    = close.rolling(50, min_periods=35).mean()
+
+        # RSI-14 with Wilder's smoothing (the standard formulation - a simple
+        # rolling mean gives visibly different values and would not match what
+        # any charting package shows)
+        _delta = close.diff()
+        _gain  = _delta.clip(lower=0)
+        _loss  = (-_delta).clip(lower=0)
+        _ag    = _gain.ewm(alpha=1/14, min_periods=14, adjust=False).mean()
+        _al    = _loss.ewm(alpha=1/14, min_periods=14, adjust=False).mean()
+        _rs    = _ag / _al.replace(0, float("nan"))
+        rsi14  = 100 - (100 / (1 + _rs))
+        rsi14  = rsi14.fillna(50)   # neutral when undefined (flat series)
+        high52   = close.rolling(252, min_periods=200).max()
+        low52    = close.rolling(252, min_periods=200).min()
+        ret_3m   = close / close.shift(63) - 1
+        ret_12m  = close / close.shift(252) - 1
+        daily_ret = close.pct_change()
+        vol20    = daily_ret.rolling(20, min_periods=15).std()
+
+        g2 = pd.DataFrame({
+            "ticker": ticker,
+            "close": close,
+            "pct_vs_200dma":      close / dma200 - 1,
+            "pct_from_52wk_high": close / high52 - 1,
+            "pct_from_52wk_low":  close / low52 - 1,
+            "momentum_3m":        ret_3m,
+            "momentum_12m":       ret_12m,
+            "volatility_20d":     vol20,
+            "rsi_14":             rsi14,
+            "dma_50":             dma50,
+            "dma_200":            dma200,
+            "pct_vs_50dma":       close / dma50 - 1,
+        })
+        out.append(g2)
+    if not out:
+        return pd.DataFrame()
+    result = pd.concat(out)
+    result.index.name = "date"
+    return result.reset_index()
 
 
-def snapshot_quality_signals(limit: int = None):
-    """Record today's Quality grades for every company in the store.
-    Quality is deterministic from stored statements, so this can be
-    computed in bulk without hitting any external API."""
-    conn = _connect_with_retry()
-    try:
-        with conn.cursor() as cur:
-            cur.execute("SELECT ticker, market FROM companies ORDER BY ticker")
-            companies = cur.fetchall()
-    finally:
-        conn.close()
-    if limit:
-        companies = companies[:limit]
-
-    # Last stored price per ticker - a Quality grade does not depend on
-    # price, so fetching 1,000 live quotes just to stamp one on the record
-    # would be ~30 minutes of API calls and rate-limit failures for nothing.
-    conn = _connect_with_retry()
-    try:
-        with conn.cursor() as cur:
-            cur.execute("SET statement_timeout = '120s'")
-            cur.execute("""
-                SELECT DISTINCT ON (ticker) ticker, price
-                FROM stock_signatures ORDER BY ticker, date DESC
-            """)
-            price_map = dict(cur.fetchall())
-    finally:
-        conn.close()
-
-    print(f"Recording Quality signals for {len(companies)} companies "
-          f"(store-only, no external calls)...")
-    recorded, failed = 0, 0
-    for i, (ticker, market) in enumerate(companies, 1):
-        try:
-            clean = ticker.replace(".NS", "")
-            from data_store import get_from_store
-            stored = get_from_store(clean, market)
-            if not stored:
-                failed += 1
-                continue
-            info, inc, bal, cf = stored[0], stored[1], stored[2], stored[3]
-            grade, score = _quick_quality(inc, bal, cf, info)
-            if grade:
-                record_signal(ticker, market, "quality", grade,
-                              price=price_map.get(ticker),
-                              detail={"score": score})
-                recorded += 1
-            else:
-                failed += 1
-        except Exception:
-            failed += 1
-        if i % 100 == 0:
-            print(f"  {i}/{len(companies)} ({recorded} recorded, {failed} skipped)")
-    print(f"✅ Quality snapshot: {recorded} recorded, {failed} skipped.")
+def add_cross_sectional_ranks(df: pd.DataFrame) -> pd.DataFrame:
+    """Percentile rank (0-100) of each feature AMONG ALL STOCKS on each date.
+    This is what makes a signature comparable across stocks and regimes."""
+    feature_cols = {
+        "pct_vs_200dma":      "rank_vs_200dma",
+        "pct_from_52wk_high": "rank_from_high",
+        "pct_from_52wk_low":  "rank_from_low",
+        "momentum_3m":        "rank_mom_3m",
+        "momentum_12m":       "rank_mom_12m",
+        "volatility_20d":     "rank_volatility",
+    }
+    # Rank WITHIN market, not across both pooled together - an Indian
+    # mid-cap and a US mega-cap on the same calendar date sit in different
+    # return regimes, and pooling them dilutes real cross-sectional signal
+    # into noise (this is what weakened the momentum validation check).
+    for raw_col, rank_col in feature_cols.items():
+        df[rank_col] = df.groupby(["date", "market"])[raw_col].rank(pct=True) * 100
+    return df
 
 
-# ── DCF snapshot ─────────────────────────────────────────────────────────────
-# Records what the DCF said, on the day it said it. Two reasons this exists:
-#
-# 1. Until now the journal only tracked Quality, so the scorecard could never
-#    answer the question that actually matters - does the valuation model
-#    work? A DCF that is never recorded can never be wrong, which is a
-#    comfortable place to be and a useless one.
-#
-# 2. The shortlist needs a valuation filter, and a filter needs stored values.
-#
-# It calls the DEPLOYED endpoint rather than recomputing. A second copy of the
-# DCF in this file would drift from the real one within a month, and then the
-# track record would be scoring a model the app does not actually run.
-
-API_BASE = os.environ.get("MINITRADEIQ_API",
-                          "https://minicapitaliq-dg.onrender.com").rstrip("/")
+BETA_MAX_DAILY_MOVE = 0.40
 
 
-def _dcf_signal(upside):
-    if upside is None:
-        return None
-    if upside >= 40:  return "Strong Buy"
-    if upside >= 15:  return "Buy"
-    if upside <= -40: return "Strong Sell"
-    if upside <= -15: return "Sell"
-    return "Hold"
+def add_beta(df: pd.DataFrame, window: int = 504) -> pd.DataFrame:
+    """Beta computed from OUR OWN price history, regressed against an
+    equal-weight index of the stock's own market.
 
+    Why compute it rather than take yfinance's value: yfinance reported a
+    beta of 0.162 for ExxonMobil, which drove WACC down to 4.77% and produced
+    a wildly inflated valuation. XOM's actual beta is around 0.9-1.1. Clamping
+    a bad number to a floor still uses a bad number; deriving it from 1.2M
+    daily closes we already hold means it can be verified and explained.
 
-def snapshot_dcf_signals(limit: int = None, market: str = None,
-                         min_quality: int = 50, pause: float = 1.5):
-    """Run the live DCF across the universe and record each verdict.
+    beta = cov(stock returns, market returns) / var(market returns)
+    over a rolling 2-year (504 trading day) window.
 
-    Ordered by quality score so that a truncated run covers the companies
-    most likely to matter. Lenders and insurers are refused by the validation
-    gate and counted as skipped, not as failures - that refusal is correct.
+    r_squared is stored alongside: a beta from a regression that explains
+    almost none of the variance is not a number to lean on, and downstream
+    code can see that rather than guess.
     """
-    import httpx
+    df = df.sort_values(["ticker", "date"]).copy()
+    df["ret"] = df.groupby("ticker")["close"].pct_change()
+    # A daily move of more than 40% is not a return to regress on: a bad
+    # print, a split or bonus the history missed, or a demerger day (1 Jan
+    # 2027: BOSCH 20x, JSW Dulux 10x, TECHM/Concord/Choice 2x one-day spikes
+    # gave betas of 89, 37 and 5, and, averaged into the index, pushed every
+    # other stock's beta down). Such days are left out of both the stock's
+    # series and the market index.
+    df.loc[df["ret"].abs() > BETA_MAX_DAILY_MOVE, "ret"] = np.nan
 
-    conn = _connect_with_retry()
-    try:
-        with conn.cursor() as cur:
-            cur.execute("SET statement_timeout = '120s'")
-            q = """
-                WITH qual AS (
-                  SELECT DISTINCT ON (ticker) ticker,
-                         (detail->>'score')::float AS score
-                  FROM signal_journal WHERE source='quality'
-                  ORDER BY ticker, signal_date DESC
-                )
-                SELECT c.ticker, c.market, COALESCE(q.score, 0) AS score
-                FROM companies c
-                LEFT JOIN qual q ON q.ticker = c.ticker
-                WHERE COALESCE(q.score, 0) >= %s
-            """
-            params = [min_quality]
-            if market:
-                q += " AND c.market = %s"
-                params.append(market)
-            q += " ORDER BY score DESC"
-            cur.execute(q, params)
-            universe = cur.fetchall()
-    finally:
-        conn.close()
+    # Equal-weight market return per market per date
+    mkt = (df.groupby(["market", "date"])["ret"]
+             .mean().rename("mkt_ret").reset_index())
+    df = df.merge(mkt, on=["market", "date"], how="left")
 
-    if limit:
-        universe = universe[:limit]
-    if not universe:
-        print(f"No companies with a quality score >= {min_quality}. "
-              "Run `python signal_journal.py snapshot` first.")
-        return
+    betas, r2s = [], []
+    for _, g in df.groupby("ticker", sort=False):
+        s, m = g["ret"], g["mkt_ret"]
+        cov = s.rolling(window, min_periods=252).cov(m)
+        var = m.rolling(window, min_periods=252).var()
+        b = cov / var.replace(0, np.nan)
+        # R^2 of a single-variable regression is just the squared correlation
+        corr = s.rolling(window, min_periods=252).corr(m)
+        betas.append(b)
+        r2s.append(corr ** 2)
 
-    print(f"Running DCF for {len(universe)} companies against {API_BASE}")
-    print("(this calls the deployed model, so it is the same numbers the app "
-          "shows - expect roughly "
-          f"{len(universe) * (pause + 2) / 60:.0f} minutes)\n")
+    df["beta_2y"] = pd.concat(betas).sort_index()
+    df["beta_r2"] = pd.concat(r2s).sort_index()
+    return df.drop(columns=["ret", "mkt_ret"])
 
-    recorded = skipped = failed = not_rated = 0
-    reasons = {}                      # why each company was not recorded
-    db_fail_streak = 0                # consecutive failures to SAVE a row
-    stopped_at = None
-    with httpx.Client(timeout=90.0) as client:
-        for i, (tkr, mkt, score) in enumerate(universe, 1):
-            short = tkr.replace(".NS", "")
+
+def backfill_signatures(full_rebuild: bool = True, recent_days: int = None,
+                        sample_weekly: bool = True):
+    _init_table()
+    if recent_days:
+        print(f"Incremental update: recomputing last {recent_days} days only.")
+    print("Loading all price history (one bulk read)...")
+    t0 = time.time()
+    prices = _load_all_prices()
+    print(f"  {len(prices):,} rows, {prices['ticker'].nunique()} tickers "
+          f"({time.time()-t0:.0f}s)")
+
+    market_map = prices[["ticker", "market"]].drop_duplicates().set_index("ticker")["market"]
+
+    print("Computing rolling features per ticker...")
+    t0 = time.time()
+    feats = compute_raw_features(prices[["ticker", "date", "close"]])
+    feats["market"] = feats["ticker"].map(market_map)   # needed BEFORE ranking
+    print(f"  {len(feats):,} feature-rows ({time.time()-t0:.0f}s)")
+
+    print("Computing cross-sectional percentile ranks per date (within market)...")
+    t0 = time.time()
+    feats = add_cross_sectional_ranks(feats)
+    print(f"  done ({time.time()-t0:.0f}s)")
+
+    print("Computing beta against the equal-weight market index...")
+    t0 = time.time()
+    feats = add_beta(feats)
+    print(f"  done ({time.time()-t0:.0f}s)")
+
+    # ── Weekly sampling ──────────────────────────────────────────────────
+    # Daily signatures are far more resolution than anything consumes: base
+    # rate episodes require 60 trading days' separation, and no query reads
+    # consecutive days. Keeping one observation per week preserves every
+    # analysis we run while cutting this table - which was 63% of the whole
+    # database - by roughly 80%.
+    #
+    # The most recent date is always kept, so "today's signature" stays exact.
+    if sample_weekly:
+        before = len(feats)
+        feats = feats.sort_values(["ticker", "date"])
+        latest_date = feats["date"].max()
+        keep = (feats["date"].dt.dayofweek == 4) | (feats["date"] == latest_date)
+        feats = feats[keep]
+        print(f"  weekly sampling: {before:,} → {len(feats):,} rows "
+              f"({100 - len(feats)/before*100:.0f}% smaller)")
+
+    # ── Incremental: write only the recent window ────────────────────────
+    # Everything above needs the FULL history (a 200-day average, 12-month
+    # momentum and 2-year beta cannot be computed from 30 days), but only
+    # the recent rows can have changed. Until 2026-09-27 recent_days was
+    # printed and then ignored, so "update" rewrote all ~245,000 rows every
+    # night - and every rewritten row leaves a dead copy behind in Postgres
+    # until vacuum, which is how a free-tier database creeps toward its cap.
+    cutoff = None
+    if recent_days and not full_rebuild:
+        cutoff = feats["date"].max() - pd.Timedelta(days=recent_days)
+        feats = feats[feats["date"] >= cutoff]
+        print(f"  incremental: writing {len(feats):,} rows dated "
+              f"{cutoff.date()} onward")
+
+    print("Writing to store...")
+    t0 = time.time()
+
+    rows = [
+        (r.ticker, r.date.date(), r.market, float(r.close),
+         _n(r.pct_vs_200dma), _n(r.pct_from_52wk_high), _n(r.pct_from_52wk_low),
+         _n(r.momentum_3m), _n(r.momentum_12m), _n(r.volatility_20d),
+         _n(r.rank_vs_200dma), _n(r.rank_from_high), _n(r.rank_from_low),
+         _n(r.rank_mom_3m), _n(r.rank_mom_12m), _n(r.rank_volatility),
+         _n(r.rsi_14), _n(r.pct_vs_50dma), _n(r.dma_50), _n(r.dma_200),
+         _n(r.beta_2y), _n(r.beta_r2))
+        for r in feats.itertuples()
+    ]
+
+    INSERT_SQL = """
+        INSERT INTO stock_signatures
+            (ticker, date, market, price, pct_vs_200dma,
+             pct_from_52wk_high, pct_from_52wk_low, momentum_3m,
+             momentum_12m, volatility_20d, rank_vs_200dma,
+             rank_from_high, rank_from_low, rank_mom_3m, rank_mom_12m,
+             rank_volatility, rsi_14, pct_vs_50dma, dma_50, dma_200,
+             beta_2y, beta_r2)
+        VALUES %s
+        ON CONFLICT (ticker, date) DO UPDATE SET
+            price=EXCLUDED.price,
+            pct_vs_200dma=EXCLUDED.pct_vs_200dma,
+            pct_from_52wk_high=EXCLUDED.pct_from_52wk_high,
+            pct_from_52wk_low=EXCLUDED.pct_from_52wk_low,
+            momentum_3m=EXCLUDED.momentum_3m,
+            momentum_12m=EXCLUDED.momentum_12m,
+            volatility_20d=EXCLUDED.volatility_20d,
+            rank_vs_200dma=EXCLUDED.rank_vs_200dma,
+            rank_from_high=EXCLUDED.rank_from_high,
+            rank_from_low=EXCLUDED.rank_from_low,
+            rank_mom_3m=EXCLUDED.rank_mom_3m,
+            rank_mom_12m=EXCLUDED.rank_mom_12m,
+            rank_volatility=EXCLUDED.rank_volatility,
+            rsi_14=EXCLUDED.rsi_14,
+            pct_vs_50dma=EXCLUDED.pct_vs_50dma,
+            dma_50=EXCLUDED.dma_50,
+            dma_200=EXCLUDED.dma_200,
+            beta_2y=EXCLUDED.beta_2y,
+            beta_r2=EXCLUDED.beta_r2
+    """
+
+    # A single long-lived connection writing 1.19M rows gets killed by the
+    # pooler partway through on a loaded free-tier instance. Write in batches,
+    # each with its own connection and its own retries, so one dropped
+    # connection costs a batch rather than the whole run.
+    from psycopg2.extras import execute_values
+    BATCH = 20000
+
+    if full_rebuild:
+        for attempt in range(3):
+            conn = None
             try:
-                r = client.get(f"{API_BASE}/dcf",
-                               params={"ticker": short, "market": mkt})
-                if r.status_code != 200:
-                    failed += 1
-                    reasons.setdefault(f"HTTP {r.status_code}", []).append(short)
-                    continue
-                d = r.json()
-
-                # A refusal is a correct answer, not an error: the validation
-                # gate declines lenders and insurers because a cash-flow DCF
-                # genuinely cannot value them. Those go to the RIM model.
-                if d.get("error"):
-                    skipped += 1
-                    err = str(d["error"])
-                    low = err.lower()
-                    key = ("lender / insurer (use Residual Income)"
-                           if "bank" in low or "insur" in low or "lender" in low
-                           else err[:90])
-                    reasons.setdefault(key, []).append(short)
-                    continue
-
-                upside = d.get("upside_downside_pct")
-                verdict = d.get("verdict")
-                # The DCF tab shows no rating for these verdicts, so the
-                # journal must not record a Buy or Sell for them either. They
-                # are recorded as "Not Rated" (scored as their own group), so
-                # the record stays complete without counting them as calls.
-                unrated = verdict in ("Data Error", "Not Meaningful", "Model Not Reliable")
-                sig = "Not Rated" if unrated else _dcf_signal(upside)
-                if unrated:
-                    reasons.setdefault(f"recorded as Not Rated: {verdict}", []).append(short)
-                if sig is None:
-                    skipped += 1
-                    reasons.setdefault("no upside figure returned", []).append(short)
-                    continue
-
-                try:
-                    record_signal(
-                    tkr, mkt, "dcf", sig,
-                    price=d.get("current_price"),
-                    detail={"upside_pct":  round(float(upside), 2),
-                            "intrinsic":   d.get("intrinsic_value_per_share"),
-                            "wacc":        d.get("wacc"),
-                            "dcf_build":   d.get("dcf_build"),
-                            "verdict":     verdict,
-                            "reliability_warning": d.get("reliability_warning"),
-                            "quality":     score})
-                    db_fail_streak = 0
-                except Exception as e:
-                    # The DCF ran but the row could not be saved: the
-                    # database is the problem, not this company.
-                    db_fail_streak += 1
-                    failed += 1
-                    reasons.setdefault(f"could not save to database: {str(e)[:60]}", []).append(short)
-                    if db_fail_streak >= 3:
-                        stopped_at = i
-                        print(f"\n  Stopped at {i}/{len(universe)}: the database could not be "
-                              f"reached for 3 companies in a row ({str(e)[:80]}).\n"
-                              f"  Rows saved so far are kept. Rerun the same command later; "
-                              f"a rerun on the same day overwrites today's rows, so nothing doubles.")
-                        break
-                    continue
-                recorded += 1
-                if unrated:
-                    not_rated += 1
+                conn = _connect_with_retry()
+                conn.autocommit = True
+                with conn.cursor() as cur:
+                    cur.execute("SET statement_timeout = '300s'")
+                    cur.execute("TRUNCATE stock_signatures")
+                print("  table truncated for full rebuild")
+                break
             except Exception as e:
-                failed += 1
-                reasons.setdefault(f"request error: {str(e)[:60]}", []).append(short)
-            time.sleep(pause)
-            if i % 10 == 0:
-                print(f"  {i}/{len(universe)}  "
-                      f"({recorded} recorded, {skipped} not applicable, "
-                      f"{failed} failed)")
+                if attempt == 2:
+                    print(f"  TRUNCATE failed after 3 tries: {e}")
+                    raise
+                time.sleep(5 * (attempt + 1))
+            finally:
+                if conn:
+                    try: conn.close()
+                    except Exception: pass
 
-    print(f"\n✅ DCF snapshot: {recorded} recorded ({recorded - not_rated} rated, "
-          f"{not_rated} Not Rated), {skipped} not recorded, {failed} failed.")
-    for why, names in sorted(reasons.items(), key=lambda kv: -len(kv[1])):
-        print(f"   {len(names):>3} × {why}")
-        print(f"         {', '.join(names[:12])}{' …' if len(names) > 12 else ''}")
-    if recorded:
-        print("   These are now scoreable - in 90 days "
-              "`python signal_journal.py score` will tell you whether the "
-              "DCF's Buy calls actually beat the market.")
+    written, failed_batches = 0, 0
+    total_batches = (len(rows) + BATCH - 1) // BATCH
+    for i in range(0, len(rows), BATCH):
+        chunk = rows[i:i + BATCH]
+        for attempt in range(3):
+            conn = None
+            try:
+                conn = _connect_with_retry()
+                with conn.cursor() as cur:
+                    cur.execute("SET statement_timeout = '300s'")
+                    execute_values(cur, INSERT_SQL, chunk, page_size=1000)
+                conn.commit()
+                written += len(chunk)
+                break
+            except Exception as e:
+                if attempt == 2:
+                    failed_batches += 1
+                    print(f"  batch {i//BATCH + 1}/{total_batches} failed: "
+                          f"{str(e)[:90]}")
+                else:
+                    time.sleep(5 * (attempt + 1))
+            finally:
+                if conn:
+                    try: conn.close()
+                    except Exception: pass
+        done = i // BATCH + 1
+        if done % 5 == 0 or done == total_batches:
+            print(f"  {written:,}/{len(rows):,} rows ({done}/{total_batches} batches)")
+
+    if failed_batches:
+        print(f"  ⚠ {failed_batches} batch(es) failed - rerun to fill the gaps "
+              f"(upserts are idempotent, so a rerun is safe)")
+    print(f"  {written:,} of {len(rows):,} rows written ({time.time()-t0:.0f}s)")
+
+    # ── Keep the table weekly ────────────────────────────────────────────
+    # Sampling keeps Fridays plus the latest date. Tomorrow the latest date
+    # moves on, but yesterday's non-Friday "latest" row was already written
+    # and nothing removed it - so the recent end of the table slowly turned
+    # daily again. That bloats storage and, worse, breaks the base-rate
+    # engine, whose horizons count ROWS as weeks (1m = 4 rows). Remove the
+    # stale mid-week rows in the window, only after a clean write.
+    if cutoff is not None and sample_weekly and not failed_batches:
+        try:
+            conn = _connect_with_retry()
+            try:
+                with conn.cursor() as cur:
+                    cur.execute("""DELETE FROM stock_signatures
+                                   WHERE date >= %s AND date < %s
+                                     AND EXTRACT(ISODOW FROM date) <> 5""",
+                                (cutoff.date(), latest_date.date()))
+                    removed = cur.rowcount
+                conn.commit()
+            finally:
+                conn.close()
+            if removed:
+                print(f"  removed {removed:,} stale mid-week rows "
+                      f"(table stays one row per stock per week)")
+        except Exception as e:
+            print(f"  ⚠ mid-week cleanup skipped: {str(e)[:100]}")
+    print("✅ Signature backfill complete.")
 
 
-def _quick_quality(inc, bal, cf, info):
-    """Condensed quality score - mirrors /quality's components closely
-    enough for trend tracking. Returns (grade, score) or (None, None)."""
-    def series(df, *kw):
-        if df is None or df.empty:
-            return {}
-        for idx in df.index:
-            if all(k.lower() in idx.lower() for k in kw):
-                out = {}
-                for col in df.columns[:6]:
-                    try:
-                        v = float(df.loc[idx, col])
-                        if v == v:
-                            out[str(col)] = v
-                    except Exception:
-                        pass
-                return out
-        return {}
-
-    rev = series(inc, "total revenue")
-    ni  = series(inc, "net income")
-    eq  = series(bal, "stockholders equity") or series(bal, "total equity")
-    ocf = series(cf, "operating cash flow")
-    if len(rev) < 2:
-        return None, None
-
-    years = sorted(set(ni) & set(eq), reverse=True)
-    roes = [ni[y] / eq[y] for y in years if eq.get(y)]
-    conv_years = sorted(set(ocf) & set(ni), reverse=True)
-    convs = [ocf[y] / ni[y] for y in conv_years if ni.get(y, 0) > 0]
-
-    score = 0
-    if roes:
-        avg_roe = sum(roes) / len(roes)
-        score += min(max(avg_roe, 0) / 0.15, 1.0) * 40
-        score += (sum(1 for r in roes if r >= 0.12) / len(roes)) * 20
-    if convs:
-        score += min(max(sum(convs) / len(convs), 0) / 0.9, 1.0) * 25
-    rev_desc = [rev[y] for y in sorted(rev, reverse=True)]
-    if len(rev_desc) >= 3 and rev_desc[-1] > 0:
-        cagr = (rev_desc[0] / rev_desc[-1]) ** (1 / (len(rev_desc) - 1)) - 1
-        score += min(max(cagr, 0) / 0.12, 1.0) * 15
-    score = round(score)
-    grade = ("A" if score >= 80 else "B" if score >= 65 else
-             "C" if score >= 50 else "D" if score >= 35 else "F")
-    return grade, score
-
-
-def score_journal(min_age_days: int = 30, source: str = None):
-    """How have recorded signals actually performed? Excess return vs the
-    equal-weight market, same methodology as the base-rate engine."""
-    cutoff = date.today() - timedelta(days=min_age_days)
-    conn = _connect_with_retry()
-    try:
-        with conn.cursor() as cur:
-            cur.execute("SET statement_timeout = '120s'")
-            q = """SELECT signal_date, ticker, market, source, signal,
-                          price_at_signal,
-                          (detail->>'upside_pct')::float AS upside
-                   FROM signal_journal WHERE signal_date <= %s"""
-            params = [cutoff]
-            if source:
-                q += " AND source = %s"
-                params.append(source)
-            cur.execute(q, params)
-            sigs = cur.fetchall()
-
-            if not sigs:
-                print(f"No signals older than {min_age_days} days recorded yet.")
-                print("The journal scores itself only once signals have had "
-                      "time to play out - check back later.")
-                return
-
-            cur.execute("""SELECT ticker, market, date, price
-                           FROM stock_signatures WHERE price > 0""")
-            prices = cur.fetchall()
-    finally:
-        conn.close()
-
-    pdf = pd.DataFrame(prices, columns=["ticker", "market", "date", "price"])
-    pdf["date"] = pd.to_datetime(pdf["date"])
-
-    # ── Equal-weight benchmark ──────────────────────────────────────────────
-    # Built from the MEAN OF PER-STOCK RETURNS, not from the change in the
-    # average price. The latter looks equivalent and is not: when a new ticker
-    # enters the universe, the average price jumps, and that jump is counted
-    # as a market return. That is what produced a +4974% index in the base
-    # rate engine. A stock must be present on BOTH dates to contribute a
-    # return, which pct_change() on a pivot gives us for free (missing dates
-    # become NaN and are skipped by the row mean).
-    bmaps = {}
-    for m, g in pdf.groupby("market"):
-        wide = g.pivot_table(index="date", columns="ticker",
-                             values="price", aggfunc="last").sort_index()
-        rets = wide.pct_change()
-        eq = rets.mean(axis=1, skipna=True).fillna(0.0)
-        bmaps[m] = dict(zip(wide.index, (1 + eq).cumprod()))
-
-    sdf = pd.DataFrame(sigs, columns=["signal_date", "ticker", "market",
-                                      "source", "signal", "price_at_signal",
-                                      "upside"])
-    # Extreme DCF upsides get their own row. Averaged in with ordinary Strong
-    # Buys, the question "are +150% DCFs right or broken?" could never be
-    # answered - which is the whole reason they are being kept.
-    extreme = ((sdf["source"] == "dcf") & (sdf["upside"] > 100)
-               & sdf["signal"].isin(["Buy", "Strong Buy"]))
-    sdf.loc[extreme, "signal"] = "Strong Buy >100%"
-    sdf["signal_date"] = pd.to_datetime(sdf["signal_date"])
-
-    # Each ticker's prices sorted once, then each signal looked up by date.
-    # Filtering the whole price table once per signal took over an hour for
-    # about 100,000 signals (1 Jan 2027); the result is identical.
-    by_ticker = {t: (g["date"].values, g["price"].values)
-                 for t, g in pdf.sort_values(["ticker", "date"], kind="mergesort").groupby("ticker", sort=False)}
-    print(f"Scoring {len(sdf):,} signals against {len(pdf):,} prices of {len(by_ticker):,} tickers")
-    results = {}
-    for r in sdf.itertuples(index=False):
-        arr = by_ticker.get(r.ticker)
-        if arr is None:
-            continue
-        dates, prices_t = arr
-        i = int(np.searchsorted(dates, np.datetime64(r.signal_date), side="left"))
-        if len(dates) - i < 2:
-            continue
-        p0 = prices_t[i]
-        p1 = prices_t[-1]
-        d0, d1 = pd.Timestamp(dates[i]), pd.Timestamp(dates[-1])
-        bmap = bmaps.get(r.market, {})
-        b0, b1 = bmap.get(d0), bmap.get(d1)
-        if not p0 or p0 <= 0 or not b0 or not b1 or b0 <= 0:
-            continue
-        excess = (p1 / p0 - 1) - (b1 / b0 - 1)
-        key = (r.source, r.signal)
-        results.setdefault(key, []).append(excess)
-
-    print(f"\n{'='*70}")
-    print(f"SIGNAL JOURNAL SCORECARD  (signals at least {min_age_days} days old)")
-    print(f"{'='*70}")
-    if not results:
-        print("  No scoreable signals yet.")
-        return
-    print(f"{'source':<14}{'signal':<16}{'n':>5}{'median excess':>16}{'beat mkt':>11}")
-    print("-" * 70)
-    for (src, sig), vals in sorted(results.items()):
-        a = np.array(vals)
-        n = len(a)
-        marker = "" if n >= 20 else "  ← small sample"
-        print(f"{src:<14}{sig:<16}{n:>5}"
-              f"{np.median(a)*100:>15.1f}%"
-              f"{(a > 0).mean()*100:>10.0f}%{marker}")
-    print("\n  Excess = return vs equal-weight market over the same period.")
-    print("  Samples under 20 are indicative only, not conclusive.")
-    print("  This scorecard is the honest record - it is not adjusted or")
-    print("  filtered to look favourable.")
+def _n(v):
+    if v is None or (isinstance(v, float) and (np.isnan(v) or np.isinf(v))):
+        return None
+    return float(v)
 
 
 if __name__ == "__main__":
-    cmd = sys.argv[1] if len(sys.argv) > 1 else "score"
-    if cmd == "init":
-        init_table()
-    elif cmd == "snapshot":
-        init_table()
-        lim = None
-        if "--limit" in sys.argv:
-            lim = int(sys.argv[sys.argv.index("--limit") + 1])
-        snapshot_quality_signals(limit=lim)
-    elif cmd == "score":
-        days = 30
-        if "--days" in sys.argv:
-            days = int(sys.argv[sys.argv.index("--days") + 1])
-        src = None
-        if "--source" in sys.argv:
-            src = sys.argv[sys.argv.index("--source") + 1]
-        score_journal(min_age_days=days, source=src)
-    elif cmd in ("dcf-snapshot", "dcf"):
-        init_table()
-        a = sys.argv
-        snapshot_dcf_signals(
-            limit=int(a[a.index("--limit") + 1]) if "--limit" in a else None,
-            market=a[a.index("--market") + 1] if "--market" in a else None,
-            min_quality=int(a[a.index("--min-quality") + 1])
-                        if "--min-quality" in a else 50,
-            pause=float(a[a.index("--pause") + 1]) if "--pause" in a else 1.5)
+    cmd = sys.argv[1] if len(sys.argv) > 1 else "backfill"
+    if cmd == "backfill":
+        backfill_signatures(full_rebuild=True)
+    elif cmd == "update":
+        # Routine refresh: recompute only recent days, no TRUNCATE.
+        # This is what the nightly workflow should call, not "backfill".
+        backfill_signatures(full_rebuild=False, recent_days=30)
+    elif cmd == "init":
+        _init_table()
     else:
-        print("Usage: python signal_journal.py "
-              "[init|snapshot|dcf-snapshot|score]")
+        print("Usage: python signature_engine.py [backfill|update|init]")
