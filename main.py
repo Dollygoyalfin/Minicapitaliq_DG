@@ -2090,7 +2090,7 @@ def get_convergence(
 # ─────────────────────────────────────────────────────────────────────────────
 
 # Requires: from fmp_data_layer import get_company_data   (add this import to main.py)
-DCF_BUILD = "2027-01-01a (margin_basis=rolling5 option for calibration: each projected year's margin is the average of the 5 years before it, projected years included; default unchanged (current); 2026-12-31c: with a documented lambda below 1 the beta is the Damodaran global industry beta, not the regression against the Indian index (Yllod, 31 Dec 2026); 2026-12-31b: terminal-value check against the share of a company with the same growth path, constant cash margin, same WACC and terminal growth, + 10 points (Yllod, 31 Dec 2026; was the steady-state share at terminal growth from Year 1); cost-plus volume model from volume_inputs.csv: profit and plant follow volume, revenue and working capital follow volume x price, new plant only above the utilisation cap; 100-115% message no longer asks for a longer window at 10 years; beta clamped flag only when a bound applied; investments accounted for using the equity method added in the equity bridge; minority interest at or above total equity is not a data error when owners' equity is negative and the lines agree; default horizon 10 years (calibration of 31 Dec 2026: lowest median and 90th-percentile gap to price in both markets); listed stakes and listed subsidiaries' minority holders on shares held when entered, stake % otherwise; ROIC for the moat test and the capex-heavy exception on operating capital: CWIP left out except CWIP provably over 2 years old, strict ROIC shown alongside; minority holders of listed subsidiaries in holdings.csv at market value, the rest of the filed minority interest at book; under 2 years of revenue history: Not Meaningful unless a broker forecast for Years 1-2 or a given growth rate is used; documented lease figures from lease_inputs.csv; credit rating on borrowings only, lease-adjusted rating when lease-adjusted cover is below 1.5x; undocumented lease rate = government yield + 1 point; leases and borrowings each at their own rate; tax saving on debt at the marginal rate; India lease liabilities estimated from finance costs, bounded by lease payments, deducted as debt and in WACC; all 144 Yahoo industry labels mapped to Damodaran industries; cost of equity = risk-free + beta x mature-market premium + lambda x country risk premium, lambda 1 unless a documented override; actual cost of debt only up to the synthetic rate + 2 points and not below the risk-free rate; waste companies on Environmental & Waste Services; missing interest flagged; terminal value bands: capex-heavy exception only up to 100% of EV and with positive final-year FCFF; 100-115% forecast window too short; above 115% model breakdown; capex on producing assets: CWIP commissioned over 2 years, asset turnover fades to the historical median; terminal reinvestment = g / return on new capital, = WACC unless the ROIC moat test passes (then a 10-year fade to WACC); terminal sensitivity grid; broker forecast for Years 1-2 from forecasts.csv; cost of equity vs cost of debt and WACC-growth spread checks; terminal-value check against the steady-state share; terminal growth defaults to the rates table: India 5%, US 3%; working-capital check by industry; all three tabs take the DCF tab's inputs; one DCF engine for /dcf, /convergence and /reverse-dcf; sanity checks; missing years annualised; levered industry beta for financial firms; line-by-line working capital; maintenance + growth capex; industry beta on detailed industry, no floor on industry betas; synthetic cost of debt; no assumed debt; no MI cap; data-error gate)"
+DCF_BUILD = "2027-01-02a (acquisitions.csv: sourced pro-forma base-year revenue for base-year capital ratios when an acquisition was consolidated late in the year (TORNTPHARM/JB); history growth needs at least 3 year-on-year rates; forecast basis compared on the basis word only (MCX); 2027-01-01a: margin_basis=rolling5 option for calibration: each projected year's margin is the average of the 5 years before it, projected years included; default unchanged (current); 2026-12-31c: with a documented lambda below 1 the beta is the Damodaran global industry beta, not the regression against the Indian index (Yllod, 31 Dec 2026); 2026-12-31b: terminal-value check against the share of a company with the same growth path, constant cash margin, same WACC and terminal growth, + 10 points (Yllod, 31 Dec 2026; was the steady-state share at terminal growth from Year 1); cost-plus volume model from volume_inputs.csv: profit and plant follow volume, revenue and working capital follow volume x price, new plant only above the utilisation cap; 100-115% message no longer asks for a longer window at 10 years; beta clamped flag only when a bound applied; investments accounted for using the equity method added in the equity bridge; minority interest at or above total equity is not a data error when owners' equity is negative and the lines agree; default horizon 10 years (calibration of 31 Dec 2026: lowest median and 90th-percentile gap to price in both markets); listed stakes and listed subsidiaries' minority holders on shares held when entered, stake % otherwise; ROIC for the moat test and the capex-heavy exception on operating capital: CWIP left out except CWIP provably over 2 years old, strict ROIC shown alongside; minority holders of listed subsidiaries in holdings.csv at market value, the rest of the filed minority interest at book; under 2 years of revenue history: Not Meaningful unless a broker forecast for Years 1-2 or a given growth rate is used; documented lease figures from lease_inputs.csv; credit rating on borrowings only, lease-adjusted rating when lease-adjusted cover is below 1.5x; undocumented lease rate = government yield + 1 point; leases and borrowings each at their own rate; tax saving on debt at the marginal rate; India lease liabilities estimated from finance costs, bounded by lease payments, deducted as debt and in WACC; all 144 Yahoo industry labels mapped to Damodaran industries; cost of equity = risk-free + beta x mature-market premium + lambda x country risk premium, lambda 1 unless a documented override; actual cost of debt only up to the synthetic rate + 2 points and not below the risk-free rate; waste companies on Environmental & Waste Services; missing interest flagged; terminal value bands: capex-heavy exception only up to 100% of EV and with positive final-year FCFF; 100-115% forecast window too short; above 115% model breakdown; capex on producing assets: CWIP commissioned over 2 years, asset turnover fades to the historical median; terminal reinvestment = g / return on new capital, = WACC unless the ROIC moat test passes (then a 10-year fade to WACC); terminal sensitivity grid; broker forecast for Years 1-2 from forecasts.csv; cost of equity vs cost of debt and WACC-growth spread checks; terminal-value check against the steady-state share; terminal growth defaults to the rates table: India 5%, US 3%; working-capital check by industry; all three tabs take the DCF tab's inputs; one DCF engine for /dcf, /convergence and /reverse-dcf; sanity checks; missing years annualised; levered industry beta for financial firms; line-by-line working capital; maintenance + growth capex; industry beta on detailed industry, no floor on industry betas; synthetic cost of debt; no assumed debt; no MI cap; data-error gate)"
 
  
 def _json_safe(fn):
@@ -2244,6 +2244,45 @@ WC_LONG_CYCLE_INDUSTRIES = {
 }
 
 
+# ── Acquisitions consolidated late in the base year (acquisitions.csv) ──────
+# Decided with Yllod, 1 Jan 2027 (TORNTPHARM / JB Pharma): when an acquisition
+# is consolidated near the end of the base year, the base-year balance sheet
+# holds all of the acquired plant and working capital but only weeks of its
+# revenue, so ratios on reported revenue read the next year's consolidation
+# as organic growth that needs new plant and working capital. A sourced
+# full-year (pro-forma) base revenue is used for those ratios only.
+_ACQ_CACHE = {"mtime": None, "rows": {}}
+
+
+def _load_acquisitions():
+    path = os.path.join(os.path.dirname(os.path.abspath(__file__)), "acquisitions.csv")
+    try:
+        mt = os.path.getmtime(path)
+    except OSError:
+        return {}
+    if _ACQ_CACHE["mtime"] == mt:
+        return _ACQ_CACHE["rows"]
+    import csv as _csv
+    rows = {}
+    with open(path, newline="", encoding="utf-8") as fh:
+        for r in _csv.DictReader(fh):
+            try:
+                sym = (r.get("symbol") or "").strip().upper()
+                fy = int(r.get("fiscal_year") or 0)
+                pf = float(r.get("pro_forma_revenue_cr") or 0)
+                rep_ = float(r.get("reported_revenue_cr") or 0)
+            except ValueError:
+                continue
+            if sym and fy and pf > 0 and (r.get("source") or "").strip():
+                rows[(sym, fy)] = {"pro_forma_revenue_cr": pf, "reported_revenue_cr": rep_,
+                                   "basis": (r.get("basis") or "").strip().lower(),
+                                   "acquired": (r.get("acquired") or "").strip(),
+                                   "consolidated_from": (r.get("consolidated_from") or "").strip(),
+                                   "source": r["source"].strip(), "note": (r.get("note") or "").strip()}
+    _ACQ_CACHE.update({"mtime": mt, "rows": rows})
+    return rows
+
+
 # ── Broker forecasts (forecasts.csv next to main.py) ────────────────────────
 # Rows of type "estimate" give FY revenue in Rs crore on a stated basis. The
 # DCF uses them for Years 1 and 2 when the basis matches the store's, then
@@ -2370,6 +2409,12 @@ def get_dcf(
     start_growth: Optional[float] = Query(None, description="Year 1 revenue growth (decimal); default: observed median"),
     wacc_override: Optional[float] = Query(None, description="Use this WACC instead of the computed one"),
     growth_source: str = Query("auto", description="auto: broker forecast for Years 1-2 when available; history: always the company's own history"),
+    # Calibration only (gap decomposition, 1 Jan 2027): the return earned on
+    # new capital after the forecast years. "rule" = today's rule (WACC unless
+    # the moat test passes, then a 10-year fade to WACC); "hist" = the
+    # company's historical median ROIC for ever (not below WACC); "wacc";
+    # or a number such as 0.2.
+    terminal_ronic: Optional[str] = Query(None, description="rule | hist | wacc | a number"),
 ):
     """
     Cash-based FCFF DCF Valuation.
@@ -3584,7 +3629,10 @@ def get_dcf(
             _base_fy = None
         _fc_rows = (_load_forecasts().get(raw_ticker.upper().replace(".NS", "")) or []) \
             if growth_source == "auto" else []
-        _store_basis = ((info.get("_filing_basis") or {}).get(str(year_labels[0])) or "").lower()
+        # The basis word only: "consolidated (yfinance)" names the data
+        # source, not another basis (MCX's forecast was refused on it, 1 Jan 2027)
+        _store_basis = (((info.get("_filing_basis") or {}).get(str(year_labels[0])) or "")
+                        .lower().split("(")[0].strip())
         if _fc_rows and start_growth is None and _base_fy is not None and projection_years >= 2:
             _est = {r["fy"]: r for r in _fc_rows
                     if r["type"] == "estimate" and r["revenue_cr"]}
@@ -3851,6 +3899,23 @@ def get_dcf(
         # the same lines, so Year 1 compares like with like.
         base_rev0  = revenue_series[0]
         base_opex0 = opex_series[0] if opex_series and opex_series[0] else None
+        # Pro-forma factor for base-year capital ratios (acquisitions.csv)
+        _pf_k, _acq_info = 1.0, None
+        _acq = (_load_acquisitions().get((raw_ticker.upper().replace(".NS", ""), _base_fy))
+                if _base_fy else None)
+        if _acq and base_rev0 and base_rev0 > 0:
+            _rep_ok = (not _acq["reported_revenue_cr"]
+                       or abs(_acq["reported_revenue_cr"] * 1e7 / base_rev0 - 1) <= 0.02)
+            if _rep_ok and _acq["pro_forma_revenue_cr"] * 1e7 > base_rev0:
+                _pf_k = _acq["pro_forma_revenue_cr"] * 1e7 / base_rev0
+                _acq_info = dict(_acq, fiscal_year=_base_fy, factor=round(_pf_k, 4),
+                                 used_for="base-year working-capital days, other operating items, "
+                                          "asset turnover and Year 1 growth capex")
+            else:
+                _acq_info = dict(_acq, fiscal_year=_base_fy, used=False,
+                                 why_not_used=("reported revenue in acquisitions.csv is more than 2% "
+                                               "from the stored base year" if not _rep_ok else
+                                               "pro-forma revenue is not above the reported revenue"))
         _cogs_share = (cogs_series[0] / base_opex0) if (_has_cogs and base_opex0) else None
         cost_base_label = ("cost of revenue" if _cogs_share
                            else "total operating expenses (no cost-of-revenue line)")
@@ -3860,11 +3925,11 @@ def get_dcf(
 
         _base_cost = _cost_for(base_opex0) if base_opex0 else None
         dso_days = (target_dso if target_dso is not None
-                    else (ar_series[0] / base_rev0 * 365 if base_rev0 else 0.0))
+                    else (ar_series[0] / (base_rev0 * _pf_k) * 365 if base_rev0 else 0.0))
         dio_days = (target_dio if target_dio is not None
-                    else (inv_series[0] / _base_cost * 365 if _base_cost else 0.0))
+                    else (inv_series[0] / (_base_cost * _pf_k) * 365 if _base_cost else 0.0))
         dpo_days = (target_dpo if target_dpo is not None
-                    else (ap_series[0] / _base_cost * 365 if _base_cost else 0.0))
+                    else (ap_series[0] / (_base_cost * _pf_k) * 365 if _base_cost else 0.0))
 
         # Cash-like items missing from the balance sheet: the store does not
         # yet hold other bank balances or current investments for every
@@ -3896,9 +3961,9 @@ def get_dcf(
             ar_t   = dso_days / 365 * rev_t
             inv_t  = dio_days / 365 * cost_t
             ap_t   = dpo_days / 365 * cost_t
-            oca_t  = base_oca_other * (rev_t / base_rev0)
-            ocl_t  = (base_ocl_other * (opex_t / base_opex0) if base_opex0
-                      else base_ocl_other * (rev_t / base_rev0))
+            oca_t  = base_oca_other * (rev_t / (base_rev0 * _pf_k))
+            ocl_t  = (base_ocl_other * (opex_t / (base_opex0 * _pf_k)) if base_opex0
+                      else base_ocl_other * (rev_t / (base_rev0 * _pf_k)))
             parts = {"receivables": ar_t, "inventory": inv_t, "payables": ap_t,
                      "other_operating_ca": oca_t, "other_operating_cl": ocl_t}
             return parts, ar_t + inv_t + oca_t - ap_t - ocl_t
@@ -3925,7 +3990,7 @@ def get_dcf(
         # (PP&E used to be reset to revenue x the MEDIAN historical intensity,
         # which moved the asset base to an old level in Year 1: for Bajaj it
         # cut PP&E from 78bn to 56bn and held capex at depreciation.)
-        _turnover0 = (base_rev / base_net_ppe) if base_net_ppe and base_net_ppe > 0 else None
+        _turnover0 = (base_rev * _pf_k / base_net_ppe) if base_net_ppe and base_net_ppe > 0 else None
         _cx_pcts = [capex_series[i] / revenue_series[i]
                     for i in range(min(len(capex_series), 5))
                     if capex_series[i] is not None and revenue_series[i]
@@ -3965,10 +4030,10 @@ def get_dcf(
         _cwip_rem = _cwip0
         _turn_hist = []
         if _use_prod:
-            _T0p = base_rev / _P0
+            _T0p = base_rev * _pf_k / _P0
             for _i in range(min(len(net_ppe_series), len(revenue_series), len(cwip_series))):
                 _p = (net_ppe_series[_i] or 0.0) - (cwip_series[_i] or 0.0)
-                _r = revenue_series[_i]
+                _r = revenue_series[_i] * (_pf_k if _i == 0 else 1.0) if revenue_series[_i] else revenue_series[_i]
                 if _p > 0 and _r and _r > 0 and 0.1 <= _r / _p <= 100:
                     _turn_hist.append(_r / _p)
             _th = sorted(_turn_hist)
@@ -4047,7 +4112,7 @@ def get_dcf(
             # the honest output is a warning (see the all-negative-FCFF guard),
             # not a comfortable number.
             prior_net_ppe = proj_net_ppe_list[idx - 1] if idx > 0 else base_net_ppe
-            prior_rev     = proj_rev_list[idx - 1] if idx > 0 else base_rev
+            prior_rev     = proj_rev_list[idx - 1] if idx > 0 else base_rev * _pf_k
             _C_t = _T_t = _target_t = None
             if _use_prod:
                 _C_t = _commission[idx]
@@ -4240,6 +4305,20 @@ def get_dcf(
             return _roic_hist_med + (wacc - _roic_hist_med) * min(k, _MOAT_FADE_YEARS) / _MOAT_FADE_YEARS
 
         _ronic_1 = _ronic_k(1)
+        _ronic_override = None
+        _tr = (str(terminal_ronic).strip().lower() if terminal_ronic is not None else "rule")
+        if _tr not in ("", "rule", "none"):
+            if _tr == "hist":
+                _ronic_override = max(_roic_hist_med if _roic_hist_med is not None else wacc, wacc)
+            elif _tr == "wacc":
+                _ronic_override = wacc
+            else:
+                try:
+                    _ronic_override = float(_tr)
+                except ValueError:
+                    _ronic_override = None
+        if _ronic_override is not None:
+            _ronic_1 = max(_ronic_override, terminal_growth_rate + 0.01)
         term_reinvestment = (terminal_growth_rate / _ronic_1) * max(term_nop_at, 0.0)
         # Net reinvestment = (capex - depreciation) + change in working capital
         term_capex   = max(term_depr + term_reinvestment - term_delta_nwc, 0.0)
@@ -4280,7 +4359,7 @@ def get_dcf(
         reliability_warning = None
         _fade_path = []
         if term_fcff > 0:
-            if _moat:
+            if _moat and _ronic_override is None:
                 _g = terminal_growth_rate
                 terminal_value = 0.0
                 for _k in range(1, _MOAT_FADE_YEARS + 1):
@@ -4501,11 +4580,16 @@ def get_dcf(
         # value the company at 0% growth. Not rated unless the growth comes
         # from a broker forecast for Years 1-2 (forecasts.csv, same basis)
         # or was given (start_growth: a scenario or the Reverse DCF).
-        if len(_rev_years) < 2 and start_growth is None and not _fc_info.get("used"):
-            _only = (f"FY{str(_rev_years[0])[:4]}" if _rev_years else "no year")
-            _short_msg = (f"Only one year of revenue history is stored ({_only}), so growth "
-                          f"cannot be measured from the company's own figures and the DCF "
-                          f"is not rated. ")
+        # Raised to 3 year-on-year rates (4 years) with Yllod, 1 Jan 2027:
+        # COHANCE's 2 years gave one rate (-13%, a merger year), extrapolated
+        # as its growth. A median needs at least 3 rates to mean anything.
+        if len(_rev_years) < 4 and start_growth is None and not _fc_info.get("used"):
+            _yrs = ", ".join(f"FY{str(y)[:4]}" for y in _rev_years) or "none"
+            _n_rates = max(len(_rev_years) - 1, 0)
+            _short_msg = (f"Only {len(_rev_years)} year{'s' if len(_rev_years) != 1 else ''} of revenue "
+                          f"history {'are' if len(_rev_years) != 1 else 'is'} stored ({_yrs}), "
+                          f"giving {_n_rates} year-on-year rate{'s' if _n_rates != 1 else ''}; growth "
+                          f"from the company's own figures needs at least 3, so the DCF is not rated. ")
             if growth_source != "auto":
                 _short_msg += "Growth source is set to history; use auto to apply a broker forecast."
             elif _fc_info.get("why_not_used"):
@@ -4939,6 +5023,8 @@ def get_dcf(
                                                       if _roic_hist_med_strict is not None else None),
                     "wacc": round(wacc, 4),
                     "return_on_new_capital_terminal_year": round(_ronic_1, 4),
+                    "override": (None if _ronic_override is None else
+                                 f"terminal_ronic={terminal_ronic}: {round(_ronic_1, 4)} for ever, no fade"),
                     "reinvestment_rate_terminal_year": (round(terminal_growth_rate / _ronic_1, 4)
                                                         if _ronic_1 else None),
                     "fade_path": _fade_path,
@@ -5067,6 +5153,7 @@ def get_dcf(
                              "prices while costs move with input prices, so the "
                              "fit fails and a flat margin is used instead."),
                 },
+                "acquisition_pro_forma": _acq_info,
                 "operating_margin": {
                     "basis":            margin_basis,
                     "used":             round(margin_used, 4),
