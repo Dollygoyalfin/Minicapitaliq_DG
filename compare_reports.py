@@ -89,8 +89,19 @@ def main():
                     gap = rev / CR / _f(r["base_revenue_cr"]) - 1
                     res.update(store_revenue_cr=round(rev / CR, 1), revenue_gap_pct=round(gap * 100, 2),
                                store_basis=basis, basis_match=abs(gap) <= BASIS_TOL)
-                    chk = (f"FY{r['base_fy']} revenue {'matches' if abs(gap) <= BASIS_TOL else 'differs'} "
-                           f"({gap:+.1%}, store {basis or 'basis not recorded'})")
+                    rb = (r.get("basis") or "").strip().lower()
+                    if abs(gap) <= BASIS_TOL:
+                        chk = (f"FY{r['base_fy']} revenue matches ({gap:+.1%}, "
+                               f"store {basis or 'basis not recorded'})")
+                    elif rb in ("standalone", "consolidated") and basis and rb not in basis:
+                        # Expected: the report is on the other basis (a bank on its
+                        # own vs the group with insurance arms). Not a data problem;
+                        # no forecast rows, the bases differ.
+                        chk = (f"not comparable: report {rb}, store {basis} "
+                               f"(FY{r['base_fy']} revenue {gap:+.1%}, expected)")
+                    else:
+                        chk = (f"FY{r['base_fy']} revenue differs ({gap:+.1%}, "
+                               f"store {basis or 'basis not recorded'})")
             # our value
             try:
                 d = c.get(API + ENDPOINT[model], params={"ticker": sym, "market": "india"}).json()
