@@ -58,7 +58,7 @@ if hasattr(sys.stdout, "reconfigure"):
     sys.stdout.reconfigure(encoding="utf-8", errors="replace", line_buffering=True)
 from data_store import _conn
 
-PRICE_BUILD = ("2027-01-01g (an unknown option stops the run, so a mistyped --dry-run never writes; 2027-01-01f: repair asks Yahoo from a start date, not a period: 6y is not a Yahoo period and came back empty for every ticker; 2027-01-01e: rebuild shows progress and time left on the screen; results written line by line when redirected; 2027-01-01d: from the price_sources.csv date the other exchange's close always wins and stale old-exchange rows are deleted; no Yahoo fallback fetch of a moved ticker's old symbol; 2027-01-01c: tickers listed only on another exchange priced from it (price_sources.csv: HERCULES on BSE); 2027-01-01b: US closes split-only like NSE, not dividend-adjusted; rebuild us moves the stored US history; rebuild covers the whole stored history; 2027-01-01: refresh starts after the last day with full coverage; split repair rebuilds the whole stored history on a split-only basis and never stores today's bar; REIT and InvIT series kept; 2026-10-06: DB reconnect; no mid-session US closes)")
+PRICE_BUILD = ("2027-01-01h (rebuild reads on one shared connection and pauses 0.5 s, about twice as fast; 2027-01-01g: an unknown option stops the run, so a mistyped --dry-run never writes; 2027-01-01f: repair asks Yahoo from a start date, not a period: 6y is not a Yahoo period and came back empty for every ticker; 2027-01-01e: rebuild shows progress and time left on the screen; results written line by line when redirected; 2027-01-01d: from the price_sources.csv date the other exchange's close always wins and stale old-exchange rows are deleted; no Yahoo fallback fetch of a moved ticker's old symbol; 2027-01-01c: tickers listed only on another exchange priced from it (price_sources.csv: HERCULES on BSE); 2027-01-01b: US closes split-only like NSE, not dividend-adjusted; rebuild us moves the stored US history; rebuild covers the whole stored history; 2027-01-01: refresh starts after the last day with full coverage; split repair rebuilds the whole stored history on a split-only basis and never stores today's bar; REIT and InvIT series kept; 2026-10-06: DB reconnect; no mid-session US closes)")
 
 MAX_BACKFILL_DAYS = 90      # never try to heal more than this in one run
 STALE_AFTER_DAYS = 5        # calendar days; covers a weekend plus a holiday
@@ -648,18 +648,54 @@ def plan_repair(stored: dict, yahoo: dict, splits: dict, today: date,
     return ups, dels, notes
 
 
-def repair_history(ticker: str, years: int = 5, dry_run: bool = False):
+class _ReadConn:
+    """One database connection for a rebuild's reads, reopened when Supabase
+    drops it. A fresh connection per read cost 1-2 seconds a ticker from
+    India, most of a rebuild's time (1 Jan 2027)."""
+    def __init__(self):
+        self.conn = None
+
+    def query(self, sql, args):
+        for attempt in range(3):
+            try:
+                if self.conn is None or self.conn.closed:
+                    self.conn = _conn()
+                    self.conn.autocommit = True
+                with self.conn.cursor() as cur:
+                    cur.execute(sql, args)
+                    return cur.fetchall()
+            except Exception:
+                self.close()
+                if attempt == 2:
+                    raise
+                time.sleep(3 * (attempt + 1))
+
+    def close(self):
+        if self.conn is not None:
+            try:
+                self.conn.close()
+            except Exception:
+                pass
+        self.conn = None
+
+
+def repair_history(ticker: str, years: int = 5, dry_run: bool = False, reader=None):
     """Rebuild one ticker's stored history on a split-only basis (see
     plan_repair). Returns the number of rows written or deleted (planned,
-    with dry_run). The Yahoo window covers the whole stored history when
-    that is longer than `years` (the store reaches back to late 2021)."""
-    conn = _conn()
+    with dry_run), None when Yahoo sent nothing. The Yahoo window covers the
+    whole stored history when that is longer than `years` (the store reaches
+    back to late 2021). `reader`: a shared _ReadConn (rebuild)."""
+    own = reader is None
+    reader = reader or _ReadConn()
     try:
-        with conn.cursor() as cur:
-            cur.execute("SELECT MIN(date) FROM price_history WHERE ticker=%s", (ticker,))
-            oldest = cur.fetchone()[0]
+        return _repair_history(ticker, years, dry_run, reader)
     finally:
-        conn.close()
+        if own:
+            reader.close()
+
+
+def _repair_history(ticker, years, dry_run, reader):
+    oldest = reader.query("SELECT MIN(date) FROM price_history WHERE ticker=%s", (ticker,))[0][0]
     # `years` back, or from the oldest stored close when the store reaches
     # further; never rows older than the stored history
     start = date.today() - timedelta(days=int(years * 365.25))
@@ -672,14 +708,9 @@ def repair_history(ticker: str, years: int = 5, dry_run: bool = False):
         print(f"    {ticker}: Yahoo returned nothing (rate limit, or no such symbol); skipped")
         return None
     first = min(yahoo)
-    conn = _conn()
-    try:
-        with conn.cursor() as cur:
-            cur.execute("""SELECT date, close, volume FROM price_history
-                           WHERE ticker=%s AND date >= %s""", (ticker, first))
-            stored = {d: (float(c), v) for d, c, v in cur.fetchall() if c}
-    finally:
-        conn.close()
+    stored = {d: (float(c), v) for d, c, v in reader.query(
+        """SELECT date, close, volume FROM price_history
+           WHERE ticker=%s AND date >= %s""", (ticker, first)) if c}
     ups, dels, notes = plan_repair(stored, yahoo, splits, date.today(), _keep_tol(ticker),
                                    trust_yahoo=_yahoo_sourced(ticker),
                                    only_source_from=_price_source_since(ticker))
@@ -702,7 +733,7 @@ def repair_history(ticker: str, years: int = 5, dry_run: bool = False):
     return n + len(dels)
 
 
-def rebuild_market(market: str, dry_run: bool = True, pause: float = 1.5):
+def rebuild_market(market: str, dry_run: bool = True, pause: float = 0.5):
     """One-off: rebuild every ticker of a market on the split-only basis.
     Run with --dry-run first; the summary lists what would change."""
     tickers = sorted(universe(market))
@@ -710,6 +741,7 @@ def rebuild_market(market: str, dry_run: bool = True, pause: float = 1.5):
           + (" (dry run, nothing written)" if dry_run else ""))
     changed, empty, no_data, run_empty = 0, [], [], 0
     t0 = time.time()
+    reader = _ReadConn()
     for i, t in enumerate(tickers, 1):
         if i == 1 or i % 10 == 0 or i == len(tickers):
             # progress on the screen (stderr) even when results go to a file
@@ -721,7 +753,7 @@ def rebuild_market(market: str, dry_run: bool = True, pause: float = 1.5):
                              + "\n")
             sys.stderr.flush()
         try:
-            n = repair_history(t, dry_run=dry_run)
+            n = repair_history(t, dry_run=dry_run, reader=reader)
             if n is None:
                 no_data.append(t)
                 run_empty += 1
@@ -741,6 +773,7 @@ def rebuild_market(market: str, dry_run: bool = True, pause: float = 1.5):
             sys.stderr.write(msg + "\n")
             break
         time.sleep(pause)
+    reader.close()
     print(f"Rebuild {market}: {changed} of {len(tickers)} tickers "
           f"{'would change' if dry_run else 'changed'}"
           + (f"; failed: {', '.join(empty[:20])}" if empty else "")
