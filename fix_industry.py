@@ -44,6 +44,8 @@ OVERRIDES = {
     # DCF gate refused it; NSE's basic industry for both is this label.
     "BSE.NS":        ("Exchange and Data Platform", "stock exchange, a fee business"),
     "MCX.NS":        ("Exchange and Data Platform", "commodity exchange, a fee business"),
+    "CDSL.NS":       ("Depositories, Clearing Houses and Other Intermediaries",
+                      "depository, a fee business (refused as a lender on 1 Jan 2027)"),
 }
 
 if "--probe" in sys.argv:
