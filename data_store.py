@@ -910,6 +910,45 @@ def get_standalone(ticker: str, market: str = "india"):
 
 # ── Live price fetch (the ONE fast-changing thing we don't store) ─────────────
 
+_PRICE_SOURCES = None
+
+
+def price_sources():
+    """{store ticker: [Yahoo symbols, tried in order]} from price_sources.csv,
+    for companies whose price must come from another exchange (1 Jan 2027:
+    HERCULES left NSE on 9 Jan 2026 and trades only on BSE). Empty when the
+    file is missing."""
+    global _PRICE_SOURCES
+    if _PRICE_SOURCES is None:
+        import csv, os
+        out = {}
+        path = os.path.join(os.path.dirname(os.path.abspath(__file__)), "price_sources.csv")
+        try:
+            with open(path, newline="", encoding="utf-8") as f:
+                for r in csv.DictReader(f):
+                    t = (r.get("ticker") or "").strip().upper()
+                    syms = [x.strip() for x in (r.get("yahoo_symbols") or "").split("|") if x.strip()]
+                    if t and syms:
+                        out[t] = syms
+        except FileNotFoundError:
+            pass
+        _PRICE_SOURCES = out
+    return _PRICE_SOURCES
+
+
+def _yahoo_last(symbol):
+    import yfinance as yf
+    fast = yf.Ticker(symbol).fast_info
+    for attr in ("last_price", "lastPrice", "regular_market_price"):
+        try:
+            v = getattr(fast, attr, None)
+            if v:
+                return float(v)
+        except Exception:
+            continue
+    return None
+
+
 def get_live_price(ticker: str, market: str = "us"):
     """
     Fetch ONLY the current price - small, fast, rarely rate-limited.
@@ -918,6 +957,19 @@ def get_live_price(ticker: str, market: str = "us"):
     raw_ticker = ticker.upper()
     if market.lower() == "india" and not raw_ticker.endswith(".NS"):
         raw_ticker += ".NS"
+
+    # Listed on another exchange only (price_sources.csv): that exchange's
+    # price or nothing. The NSE symbol would give a frozen pre-delisting price.
+    alt = price_sources().get(raw_ticker)
+    if alt:
+        for sym in alt:
+            try:
+                v = _yahoo_last(sym)
+                if v:
+                    return v
+            except Exception:
+                continue
+        return None
 
     try:
         import yfinance as yf
