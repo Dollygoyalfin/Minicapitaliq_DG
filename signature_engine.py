@@ -1,13 +1,13 @@
 """
-MiniTradeIQ — Base-Rate Engine, Part 1: Signature Computation
+MiniTradeIQ - Base-Rate Engine, Part 1: Signature Computation
 ================================================================
 Turns raw daily prices into a small set of features that are comparable
-ACROSS stocks and ACROSS time — the foundation for cross-sectional pooling.
+ACROSS stocks and ACROSS time - the foundation for cross-sectional pooling.
 
 Design choice: features are stored as their CROSS-SECTIONAL PERCENTILE RANK
 on each date (e.g. "this stock's momentum ranks in the 15th percentile among
 all stocks with data that day"), not raw values. This is what makes pooling
-valid — "oversold" means the same thing in 2021 and 2024, and for a ₹50
+valid - "oversold" means the same thing in 2021 and 2024, and for a ₹50
 stock and a ₹5,000 stock, once expressed as a percentile rank.
 
 Run once to backfill, then nightly to keep current:
@@ -21,7 +21,7 @@ import pandas as pd
 import numpy as np
 from data_store import _conn
 
-SIGNATURE_BUILD = "2026-09-27 (update writes recent window only; table stays weekly)"
+SIGNATURE_BUILD = "2027-01-01 (beta leaves out daily moves over 40% from the stock and the index; 2026-09-27: update writes recent window only; table stays weekly)"
 
 
 def _init_table():
@@ -68,7 +68,7 @@ def _init_table():
 
 def _connect_with_retry(attempts: int = 3):
     """Supabase free-tier pool is small and shared with Render's live
-    traffic — a checkout can transiently fail under load. Retry with
+    traffic - a checkout can transiently fail under load. Retry with
     backoff rather than failing the whole backfill on a momentary blip."""
     last = None
     for i in range(attempts):
@@ -84,7 +84,7 @@ def _connect_with_retry(attempts: int = 3):
 
 
 def _load_all_prices() -> pd.DataFrame:
-    """One bulk read — far faster than per-ticker queries for 1,004 stocks.
+    """One bulk read - far faster than per-ticker queries for 1,004 stocks.
     No ORDER BY: sorting 1.18M rows is far cheaper done client-side in
     pandas than paid for as DB compute on a constrained free-tier instance."""
     conn = _connect_with_retry()
@@ -117,7 +117,7 @@ def compute_raw_features(df: pd.DataFrame) -> pd.DataFrame:
         dma200   = close.rolling(200, min_periods=150).mean()
         dma50    = close.rolling(50, min_periods=35).mean()
 
-        # RSI-14 with Wilder's smoothing (the standard formulation — a simple
+        # RSI-14 with Wilder's smoothing (the standard formulation - a simple
         # rolling mean gives visibly different values and would not match what
         # any charting package shows)
         _delta = close.diff()
@@ -168,13 +168,16 @@ def add_cross_sectional_ranks(df: pd.DataFrame) -> pd.DataFrame:
         "momentum_12m":       "rank_mom_12m",
         "volatility_20d":     "rank_volatility",
     }
-    # Rank WITHIN market, not across both pooled together — an Indian
+    # Rank WITHIN market, not across both pooled together - an Indian
     # mid-cap and a US mega-cap on the same calendar date sit in different
     # return regimes, and pooling them dilutes real cross-sectional signal
     # into noise (this is what weakened the momentum validation check).
     for raw_col, rank_col in feature_cols.items():
         df[rank_col] = df.groupby(["date", "market"])[raw_col].rank(pct=True) * 100
     return df
+
+
+BETA_MAX_DAILY_MOVE = 0.40
 
 
 def add_beta(df: pd.DataFrame, window: int = 504) -> pd.DataFrame:
@@ -196,6 +199,13 @@ def add_beta(df: pd.DataFrame, window: int = 504) -> pd.DataFrame:
     """
     df = df.sort_values(["ticker", "date"]).copy()
     df["ret"] = df.groupby("ticker")["close"].pct_change()
+    # A daily move of more than 40% is not a return to regress on: a bad
+    # print, a split or bonus the history missed, or a demerger day (1 Jan
+    # 2027: BOSCH 20x, JSW Dulux 10x, TECHM/Concord/Choice 2x one-day spikes
+    # gave betas of 89, 37 and 5, and, averaged into the index, pushed every
+    # other stock's beta down). Such days are left out of both the stock's
+    # series and the market index.
+    df.loc[df["ret"].abs() > BETA_MAX_DAILY_MOVE, "ret"] = np.nan
 
     # Equal-weight market return per market per date
     mkt = (df.groupby(["market", "date"])["ret"]
@@ -251,8 +261,8 @@ def backfill_signatures(full_rebuild: bool = True, recent_days: int = None,
     # Daily signatures are far more resolution than anything consumes: base
     # rate episodes require 60 trading days' separation, and no query reads
     # consecutive days. Keeping one observation per week preserves every
-    # analysis we run while cutting this table — which was 63% of the whole
-    # database — by roughly 80%.
+    # analysis we run while cutting this table - which was 63% of the whole
+    # database - by roughly 80%.
     #
     # The most recent date is always kept, so "today's signature" stays exact.
     if sample_weekly:
@@ -269,7 +279,7 @@ def backfill_signatures(full_rebuild: bool = True, recent_days: int = None,
     # momentum and 2-year beta cannot be computed from 30 days), but only
     # the recent rows can have changed. Until 2026-09-27 recent_days was
     # printed and then ignored, so "update" rewrote all ~245,000 rows every
-    # night — and every rewritten row leaves a dead copy behind in Postgres
+    # night - and every rewritten row leaves a dead copy behind in Postgres
     # until vacuum, which is how a free-tier database creeps toward its cap.
     cutoff = None
     if recent_days and not full_rebuild:
@@ -381,14 +391,14 @@ def backfill_signatures(full_rebuild: bool = True, recent_days: int = None,
             print(f"  {written:,}/{len(rows):,} rows ({done}/{total_batches} batches)")
 
     if failed_batches:
-        print(f"  ⚠ {failed_batches} batch(es) failed — rerun to fill the gaps "
+        print(f"  ⚠ {failed_batches} batch(es) failed - rerun to fill the gaps "
               f"(upserts are idempotent, so a rerun is safe)")
     print(f"  {written:,} of {len(rows):,} rows written ({time.time()-t0:.0f}s)")
 
     # ── Keep the table weekly ────────────────────────────────────────────
     # Sampling keeps Fridays plus the latest date. Tomorrow the latest date
     # moves on, but yesterday's non-Friday "latest" row was already written
-    # and nothing removed it — so the recent end of the table slowly turned
+    # and nothing removed it - so the recent end of the table slowly turned
     # daily again. That bloats storage and, worse, breaks the base-rate
     # engine, whose horizons count ROWS as weeks (1m = 4 rows). Remove the
     # stale mid-week rows in the window, only after a clean write.
