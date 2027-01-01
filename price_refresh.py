@@ -58,7 +58,7 @@ if hasattr(sys.stdout, "reconfigure"):
     sys.stdout.reconfigure(encoding="utf-8", errors="replace", line_buffering=True)
 from data_store import _conn
 
-PRICE_BUILD = ("2027-01-01h (rebuild reads on one shared connection and pauses 0.5 s, about twice as fast; 2027-01-01g: an unknown option stops the run, so a mistyped --dry-run never writes; 2027-01-01f: repair asks Yahoo from a start date, not a period: 6y is not a Yahoo period and came back empty for every ticker; 2027-01-01e: rebuild shows progress and time left on the screen; results written line by line when redirected; 2027-01-01d: from the price_sources.csv date the other exchange's close always wins and stale old-exchange rows are deleted; no Yahoo fallback fetch of a moved ticker's old symbol; 2027-01-01c: tickers listed only on another exchange priced from it (price_sources.csv: HERCULES on BSE); 2027-01-01b: US closes split-only like NSE, not dividend-adjusted; rebuild us moves the stored US history; rebuild covers the whole stored history; 2027-01-01: refresh starts after the last day with full coverage; split repair rebuilds the whole stored history on a split-only basis and never stores today's bar; REIT and InvIT series kept; 2026-10-06: DB reconnect; no mid-session US closes)")
+PRICE_BUILD = ("2027-01-01i (Yahoo asked up to 3 times per symbol and refused tickers retried in a second pass; old dividend-adjusted rows recognised beyond 25% (high-dividend stocks); unexplained rows listed with examples; 2027-01-01h: rebuild reads on one shared connection and pauses 0.5 s, about twice as fast; 2027-01-01g: an unknown option stops the run, so a mistyped --dry-run never writes; 2027-01-01f: repair asks Yahoo from a start date, not a period: 6y is not a Yahoo period and came back empty for every ticker; 2027-01-01e: rebuild shows progress and time left on the screen; results written line by line when redirected; 2027-01-01d: from the price_sources.csv date the other exchange's close always wins and stale old-exchange rows are deleted; no Yahoo fallback fetch of a moved ticker's old symbol; 2027-01-01c: tickers listed only on another exchange priced from it (price_sources.csv: HERCULES on BSE); 2027-01-01b: US closes split-only like NSE, not dividend-adjusted; rebuild us moves the stored US history; rebuild covers the whole stored history; 2027-01-01: refresh starts after the last day with full coverage; split repair rebuilds the whole stored history on a split-only basis and never stores today's bar; REIT and InvIT series kept; 2026-10-06: DB reconnect; no mid-session US closes)")
 
 MAX_BACKFILL_DAYS = 90      # never try to heal more than this in one run
 STALE_AFTER_DAYS = 5        # calendar days; covers a weekend plus a holiday
@@ -522,31 +522,61 @@ def _yahoo_split_only(ticker: str, start: date):
     import yfinance as yf
     _quiet_yfinance()
     sub = None
+    # Yahoo refuses some requests at random (about 1 in 5 in the 1 Jan 2027
+    # dry run: HDFCBANK, INFY, BHARTIARTL... came back empty), so each
+    # symbol gets up to 3 tries, 5 and 15 seconds apart.
     for sym in _price_sources().get(ticker.upper(), [ticker]):   # BSE-only tickers
-        sub = yf.download(sym, start=str(start), interval="1d",
-                          auto_adjust=False, actions=True, progress=False)
+        for wait in (0, 5, 15):
+            if wait:
+                time.sleep(wait)
+            try:
+                sub = yf.download(sym, start=str(start), interval="1d",
+                                  auto_adjust=False, actions=True, progress=False)
+            except Exception:
+                sub = None
+            if sub is not None and not sub.empty:
+                break
         if sub is not None and not sub.empty:
             break
     if sub is None or sub.empty:
-        return {}, {}
+        return {}, {}, {}
     if hasattr(sub.columns, "levels"):          # yfinance multi-index quirk
         sub.columns = sub.columns.get_level_values(0)
-    closes, splits = {}, {}
+    closes, splits, adj = {}, {}, {}
     for idx, r in sub.iterrows():
         d = idx.date()
         c = r.get("Close")
         if c == c and c is not None and float(c) > 0:
             v = r.get("Volume")
             closes[d] = (float(c), int(v) if v == v and v is not None else None)
+            a = r.get("Adj Close")
+            if a == a and a is not None and float(a) > 0:
+                adj[d] = float(a)
         sr = r.get("Stock Splits")
         if sr == sr and sr and float(sr) > 0 and abs(float(sr) - 1.0) > 1e-9:
             splits[d] = float(sr)
-    return closes, splits
+    return closes, splits, adj
+
+
+def _dividend_adjusted(sc, yc, a, f, tol):
+    """True when a stored close is an OLD dividend-adjusted copy of Yahoo's
+    close: dividend adjustment only ever lowers past prices, so such a row
+    lies between today's dividend-adjusted close (a) and the split-only
+    close (yc), before or after the splits since (f). A row adjusted when it
+    was downloaded sits above today's a, by the dividends paid since, so it
+    cannot match a exactly (Coal India, Hindustan Zinc: over 25% after five
+    years of dividends, beyond the plain closeness test)."""
+    if not a or a >= yc:
+        return False
+    for v in (sc, sc / f) if f != 1.0 else (sc,):
+        if a * (1 - tol) <= v <= yc * (1 + tol):
+            return True
+    return False
 
 
 def plan_repair(stored: dict, yahoo: dict, splits: dict, today: date,
                 keep_tol: float = REPAIR_KEEP_TOL, trust_yahoo: bool = False,
-                only_source_from: date = None):
+                only_source_from: date = None, adj: dict = None, examples: list = None):
     """Pure function. stored / yahoo: {date: (close, volume)}; splits:
     {ex_date: ratio}. Returns (upserts [(date, close, volume)], deletes
     [date], notes {reason: count}) that put the series on a split-only basis:
@@ -625,8 +655,13 @@ def plan_repair(stored: dict, yahoo: dict, splits: dict, today: date,
                     or abs(sc / yc - 1) <= REPAIR_FIT_TOL):
                 ups.append((d, yc, y[1]))
                 note("replaced by Yahoo split-only close")
+            elif _dividend_adjusted(sc, yc, (adj or {}).get(d), f, REPAIR_KEEP_TOL):
+                ups.append((d, yc, y[1]))
+                note("replaced: old dividend-adjusted row")
             else:
                 note("left: Yahoo close unexplained")
+                if examples is not None:
+                    examples.append((d, sc, yc))
         elif y:
             ups.append((d, y[0], y[1]))
             note("added from Yahoo")
@@ -701,7 +736,7 @@ def _repair_history(ticker, years, dry_run, reader):
     start = date.today() - timedelta(days=int(years * 365.25))
     if oldest and oldest < start:
         start = oldest
-    yahoo, splits = _yahoo_split_only(ticker, start)
+    yahoo, splits, adj = _yahoo_split_only(ticker, start)
     if not yahoo:
         # said out loud: a rebuild blocked by Yahoo used to run for an hour
         # and write nothing at all (1 Jan 2027)
@@ -711,13 +746,20 @@ def _repair_history(ticker, years, dry_run, reader):
     stored = {d: (float(c), v) for d, c, v in reader.query(
         """SELECT date, close, volume FROM price_history
            WHERE ticker=%s AND date >= %s""", (ticker, first)) if c}
+    examples = []
     ups, dels, notes = plan_repair(stored, yahoo, splits, date.today(), _keep_tol(ticker),
+                                   adj=adj, examples=examples,
                                    trust_yahoo=_yahoo_sourced(ticker),
                                    only_source_from=_price_source_since(ticker))
     summary = ", ".join(f"{k} {v}" for k, v in sorted(notes.items()))
     split_txt = ", ".join(f"{d} x{r:g}" for d, r in sorted(splits.items())) or "none"
     print(f"    {ticker}: splits {split_txt}; {summary}"
           + ("  [dry run, nothing written]" if dry_run else ""))
+    if examples:
+        ex = sorted(examples)
+        pick = ex[:2] + ex[len(ex) // 2: len(ex) // 2 + 1] + ex[-2:] if len(ex) > 5 else ex
+        print(f"      unexplained {ex[0][0]} to {ex[-1][0]}: "
+              + "; ".join(f"{d} stored {sc:,.2f} vs Yahoo {yc:,.2f}" for d, sc, yc in pick))
     if dry_run:
         return len(ups) + len(dels)
     n = _bulk_upsert([(ticker, d, c, v) for d, c, v in ups])
@@ -773,6 +815,23 @@ def rebuild_market(market: str, dry_run: bool = True, pause: float = 0.5):
             sys.stderr.write(msg + "\n")
             break
         time.sleep(pause)
+    if no_data and run_empty < 15:
+        # Yahoo's refusals are mostly passing: one slower pass over them
+        retry, no_data = list(no_data), []
+        sys.stderr.write(f"  rebuild {market}: second pass over {len(retry)} tickers Yahoo refused\n")
+        print(f"Second pass over {len(retry)} tickers Yahoo refused the first time:")
+        time.sleep(30)
+        for t in retry:
+            try:
+                n = repair_history(t, dry_run=dry_run, reader=reader)
+                if n is None:
+                    no_data.append(t)
+                elif n:
+                    changed += 1
+            except Exception as e:
+                print(f"    {t}: FAILED ({str(e)[:80]})")
+                empty.append(t)
+            time.sleep(3)
     reader.close()
     print(f"Rebuild {market}: {changed} of {len(tickers)} tickers "
           f"{'would change' if dry_run else 'changed'}"
