@@ -1,5 +1,5 @@
 """
-MiniTradeIQ — Signal Journal (Phase D)
+MiniTradeIQ - Signal Journal (Phase D)
 =======================================
 Records every signal the app generates, then scores itself as time passes.
 
@@ -9,7 +9,7 @@ horizon: 71% positive, median +12% excess, n=34."
 
 Design principles:
   - Record at the MOMENT of the signal, never reconstructed later
-    (reconstruction invites hindsight bias — the signal you *would* have
+    (reconstruction invites hindsight bias - the signal you *would* have
     given is not the signal you *did* give).
   - Score against the market, not raw returns, for the same reason the
     base-rate engine does.
@@ -33,7 +33,7 @@ import pandas as pd
 import numpy as np
 from data_store import _conn
 
-JOURNAL_BUILD = "2026-12-27 (progress written to the file as it happens; database connection time limit with retry; DCF verdicts the model refuses to rate are recorded as Not Rated; UTF-8 output on Windows)"
+JOURNAL_BUILD = "2027-01-01 (score looks each signal up in its own ticker's sorted prices: minutes instead of over an hour; 2026-12-27: progress written to the file as it happens; database connection time limit with retry; DCF verdicts the model refuses to rate are recorded as Not Rated; UTF-8 output on Windows)"
 
 # Windows consoles and redirected files default to cp1252, which cannot
 # print the status symbols; the 25 Dec run crashed on its final summary.
@@ -90,7 +90,7 @@ def init_table():
 def record_signal(ticker: str, market: str, source: str, signal: str,
                   price: float = None, conviction: str = None,
                   detail: dict = None, signal_date=None):
-    """Record one signal. Safe to call repeatedly — one row per
+    """Record one signal. Safe to call repeatedly - one row per
     (date, ticker, source); re-running a day's snapshot updates in place
     rather than duplicating."""
     import json
@@ -129,7 +129,7 @@ def snapshot_quality_signals(limit: int = None):
     if limit:
         companies = companies[:limit]
 
-    # Last stored price per ticker — a Quality grade does not depend on
+    # Last stored price per ticker - a Quality grade does not depend on
     # price, so fetching 1,000 live quotes just to stamp one on the record
     # would be ~30 minutes of API calls and rate-limit failures for nothing.
     conn = _connect_with_retry()
@@ -175,7 +175,7 @@ def snapshot_quality_signals(limit: int = None):
 # Records what the DCF said, on the day it said it. Two reasons this exists:
 #
 # 1. Until now the journal only tracked Quality, so the scorecard could never
-#    answer the question that actually matters — does the valuation model
+#    answer the question that actually matters - does the valuation model
 #    work? A DCF that is never recorded can never be wrong, which is a
 #    comfortable place to be and a useless one.
 #
@@ -205,7 +205,7 @@ def snapshot_dcf_signals(limit: int = None, market: str = None,
 
     Ordered by quality score so that a truncated run covers the companies
     most likely to matter. Lenders and insurers are refused by the validation
-    gate and counted as skipped, not as failures — that refusal is correct.
+    gate and counted as skipped, not as failures - that refusal is correct.
     """
     import httpx
 
@@ -244,7 +244,7 @@ def snapshot_dcf_signals(limit: int = None, market: str = None,
 
     print(f"Running DCF for {len(universe)} companies against {API_BASE}")
     print("(this calls the deployed model, so it is the same numbers the app "
-          "shows — expect roughly "
+          "shows - expect roughly "
           f"{len(universe) * (pause + 2) / 60:.0f} minutes)\n")
 
     recorded = skipped = failed = not_rated = 0
@@ -335,13 +335,13 @@ def snapshot_dcf_signals(limit: int = None, market: str = None,
         print(f"   {len(names):>3} × {why}")
         print(f"         {', '.join(names[:12])}{' …' if len(names) > 12 else ''}")
     if recorded:
-        print("   These are now scoreable — in 90 days "
+        print("   These are now scoreable - in 90 days "
               "`python signal_journal.py score` will tell you whether the "
               "DCF's Buy calls actually beat the market.")
 
 
 def _quick_quality(inc, bal, cf, info):
-    """Condensed quality score — mirrors /quality's components closely
+    """Condensed quality score - mirrors /quality's components closely
     enough for trend tracking. Returns (grade, score) or (None, None)."""
     def series(df, *kw):
         if df is None or df.empty:
@@ -392,10 +392,20 @@ def score_journal(min_age_days: int = 30, source: str = None):
     """How have recorded signals actually performed? Excess return vs the
     equal-weight market, same methodology as the base-rate engine."""
     cutoff = date.today() - timedelta(days=min_age_days)
+    t0 = time.time()
+    def stage(msg):
+        # each stage said as it starts, with the time so far (1 Jan 2027: a
+        # score blocked behind a signature rebuild showed nothing for 14 min)
+        line = f"[{time.time() - t0:5.0f}s] {msg}"
+        print(line)
+        sys.stderr.write(line + "\n")
+        sys.stderr.flush()
+    stage(f"signal_journal {JOURNAL_BUILD[:10]}: connecting to the database")
     conn = _connect_with_retry()
     try:
         with conn.cursor() as cur:
             cur.execute("SET statement_timeout = '120s'")
+            stage("reading signals")
             q = """SELECT signal_date, ticker, market, source, signal,
                           price_at_signal,
                           (detail->>'upside_pct')::float AS upside
@@ -410,12 +420,15 @@ def score_journal(min_age_days: int = 30, source: str = None):
             if not sigs:
                 print(f"No signals older than {min_age_days} days recorded yet.")
                 print("The journal scores itself only once signals have had "
-                      "time to play out — check back later.")
+                      "time to play out - check back later.")
                 return
 
+            stage(f"{len(sigs):,} signals read; reading prices from stock_signatures "
+                  "(waits if a signature rebuild is clearing the table)")
             cur.execute("""SELECT ticker, market, date, price
                            FROM stock_signatures WHERE price > 0""")
             prices = cur.fetchall()
+            stage(f"{len(prices):,} prices read; building the market benchmark")
     finally:
         conn.close()
 
@@ -443,29 +456,36 @@ def score_journal(min_age_days: int = 30, source: str = None):
                                       "upside"])
     # Extreme DCF upsides get their own row. Averaged in with ordinary Strong
     # Buys, the question "are +150% DCFs right or broken?" could never be
-    # answered — which is the whole reason they are being kept.
+    # answered - which is the whole reason they are being kept.
     extreme = ((sdf["source"] == "dcf") & (sdf["upside"] > 100)
                & sdf["signal"].isin(["Buy", "Strong Buy"]))
     sdf.loc[extreme, "signal"] = "Strong Buy >100%"
     sdf["signal_date"] = pd.to_datetime(sdf["signal_date"])
 
+    # Each ticker's prices sorted once, then each signal looked up by date.
+    # Filtering the whole price table once per signal took over an hour for
+    # about 100,000 signals (1 Jan 2027); the result is identical.
+    by_ticker = {t: (g["date"].values, g["price"].values)
+                 for t, g in pdf.sort_values(["ticker", "date"], kind="mergesort").groupby("ticker", sort=False)}
+    stage(f"scoring {len(sdf):,} signals against {len(pdf):,} prices of {len(by_ticker):,} tickers")
     results = {}
-    for _, r in sdf.iterrows():
-        series = pdf[pdf["ticker"] == r["ticker"]].sort_values("date")
-        if series.empty:
+    for r in sdf.itertuples(index=False):
+        arr = by_ticker.get(r.ticker)
+        if arr is None:
             continue
-        after = series[series["date"] >= r["signal_date"]]
-        if len(after) < 2:
+        dates, prices_t = arr
+        i = int(np.searchsorted(dates, np.datetime64(r.signal_date), side="left"))
+        if len(dates) - i < 2:
             continue
-        p0 = after["price"].iloc[0]
-        p1 = after["price"].iloc[-1]
-        d0, d1 = after["date"].iloc[0], after["date"].iloc[-1]
-        bmap = bmaps.get(r["market"], {})
+        p0 = prices_t[i]
+        p1 = prices_t[-1]
+        d0, d1 = pd.Timestamp(dates[i]), pd.Timestamp(dates[-1])
+        bmap = bmaps.get(r.market, {})
         b0, b1 = bmap.get(d0), bmap.get(d1)
         if not p0 or p0 <= 0 or not b0 or not b1 or b0 <= 0:
             continue
         excess = (p1 / p0 - 1) - (b1 / b0 - 1)
-        key = (r["source"], r["signal"])
+        key = (r.source, r.signal)
         results.setdefault(key, []).append(excess)
 
     print(f"\n{'='*70}")
@@ -485,7 +505,7 @@ def score_journal(min_age_days: int = 30, source: str = None):
               f"{(a > 0).mean()*100:>10.0f}%{marker}")
     print("\n  Excess = return vs equal-weight market over the same period.")
     print("  Samples under 20 are indicative only, not conclusive.")
-    print("  This scorecard is the honest record — it is not adjusted or")
+    print("  This scorecard is the honest record - it is not adjusted or")
     print("  filtered to look favourable.")
 
 
