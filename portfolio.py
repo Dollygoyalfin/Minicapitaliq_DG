@@ -28,6 +28,9 @@ Usage:
     python portfolio.py check --dry-run    # evaluate and print only
     python portfolio.py digest             # standing position report, always sends
     python portfolio.py digest --dry-run --market all
+    python portfolio.py review [--market india|us|all]    # names held back, with status
+    python portfolio.py review-add TICKER genuine|model_error "reason"
+                               [--expires YYYY-MM-DD] [--upside N]
 """
 
 import os
@@ -36,7 +39,7 @@ import json
 from datetime import date, timedelta
 from data_store import _conn
 
-PORTFOLIO_BUILD = "2026-09-27c (stale-price banner, extreme-DCF flag, require_dcf support)"
+PORTFOLIO_BUILD = "2027-01-02c (dcf_review.csv: a stock above +100% reviewed as genuine goes back on the shortlist; review and review-add commands; 2027-01-02b: shortlist leaves out DCF upside above +100%; builds on 2026-09-27c)"
 
 # Don't repeat the same alert for the same reason within this many days
 ALERT_COOLDOWN_DAYS = 7
@@ -58,10 +61,27 @@ BIG_MOVE_5D = float(os.environ.get("BIG_MOVE_5D", "10"))   # percent in a week
 # or to -100 to disable the gate entirely and screen on quality alone.
 MIN_DCF_UPSIDE = float(os.environ.get("MIN_DCF_UPSIDE", "0"))
 
-# Upside above this is flagged, not filtered. Chosen on 2026-09-27: keep such
-# names in the shortlist and the paper book, so the record shows whether
-# extreme DCF upsides turn out right, and score them as their own bucket.
+# Upside above this is left out of the shortlist and listed underneath for
+# review (Yllod, 2 Jan 2027). Until then (27 Sep 2026 rule) such names were
+# only flagged; the journal then showed DCF signals above +100% beat the
+# market 22% of the time, the worst bucket. Frozen paper books keep the rule
+# they started with (paper_portfolio LEGACY_RULES).
 EXTREME_DCF_UPSIDE = float(os.environ.get("EXTREME_DCF_UPSIDE", "100"))
+
+# The review of those names is recorded in dcf_review.csv (Yllod, 2 Jan 2027).
+# One row per review, never edited: the latest row for a ticker is its status.
+#   genuine     : back on the shortlist until expires_on, or until the upside
+#                 rises more than REVIEW_UPSIDE_BAND points above the upside
+#                 the review saw (a new reason for the number needs a new look)
+#   model_error : stays out; the cause becomes a DCF fix. Comes back for
+#                 review at expires_on, or when the upside moves more than the
+#                 band either way (usually a DCF fix landing).
+DCF_REVIEW_FILE = "dcf_review.csv"
+DCF_REVIEW_COLUMNS = ("ticker", "reviewed_on", "verdict", "reason",
+                      "expires_on", "upside_at_review", "dcf_build")
+REVIEW_VERDICTS = ("genuine", "model_error")
+REVIEW_DEFAULT_DAYS = 180
+REVIEW_UPSIDE_BAND = 25.0
 
 
 # ── Schema ───────────────────────────────────────────────────────────────────
@@ -662,9 +682,84 @@ def review_holdings(cur, holdings):
     return out
 
 
+def _review_path(path=None):
+    return path or os.path.join(os.path.dirname(os.path.abspath(__file__)),
+                                DCF_REVIEW_FILE)
+
+
+def dcf_reviews(path=None, warn=True):
+    """{ticker: latest review row} from dcf_review.csv. A missing file means
+    nothing has been reviewed. A row that cannot be read is skipped with a
+    warning, which leaves that stock out (awaiting review), the safe side."""
+    import csv
+    from datetime import date as _d
+    path = _review_path(path)
+    if not os.path.exists(path):
+        return {}
+    out = {}
+    with open(path, newline="", encoding="utf-8-sig") as f:
+        for n, r in enumerate(csv.DictReader(f), start=2):
+            r = {k.strip(): (v or "").strip() for k, v in r.items() if k}
+            if not any(r.values()):
+                continue
+            t, v = r.get("ticker", "").upper(), r.get("verdict", "").lower()
+            try:
+                rv = _d.fromisoformat(r.get("reviewed_on", ""))
+                ex = _d.fromisoformat(r["expires_on"]) if r.get("expires_on") else \
+                    rv + timedelta(days=REVIEW_DEFAULT_DAYS)
+                up = float(r["upside_at_review"]) if r.get("upside_at_review") else None
+            except (ValueError, KeyError) as e:
+                if warn:
+                    print(f"  {DCF_REVIEW_FILE} line {n} skipped: {e}", file=sys.stderr)
+                continue
+            if not t or v not in REVIEW_VERDICTS:
+                if warn:
+                    print(f"  {DCF_REVIEW_FILE} line {n} skipped: ticker '{t}', "
+                          f"verdict '{v}' (must be genuine or model_error)",
+                          file=sys.stderr)
+                continue
+            row = {"ticker": t, "reviewed_on": rv, "verdict": v,
+                   "reason": r.get("reason", ""), "expires_on": ex,
+                   "upside_at_review": up, "dcf_build": r.get("dcf_build", "")}
+            if t not in out or rv >= out[t]["reviewed_on"]:
+                out[t] = row          # same date: the later line wins
+    return out
+
+
+def review_status(ticker, upside, reviews, today=None):
+    """(allowed, label) for a stock whose DCF upside is above the limit."""
+    today = today or date.today()
+    r = reviews.get((ticker or "").upper())
+    if not r:
+        return False, "awaiting review"
+    when = f"{r['reviewed_on']:%d %b %Y}"
+    if r["expires_on"] < today:
+        return False, f"review of {when} expired {r['expires_on']:%d %b %Y}"
+    seen = r["upside_at_review"]
+    if seen is not None and upside is not None:
+        moved = upside - seen
+        if (r["verdict"] == "genuine" and moved > REVIEW_UPSIDE_BAND) or \
+           (r["verdict"] == "model_error" and abs(moved) > REVIEW_UPSIDE_BAND):
+            return False, (f"upside {seen:+.0f}% at the {when} review, now "
+                           f"{upside:+.0f}%: review again")
+    if r["verdict"] == "genuine":
+        return True, f"reviewed {when}: genuine"
+    why = f", {r['reason'][:60]}" if r["reason"] else ""
+    return False, f"reviewed {when}: model error{why}"
+
+
+def _reviewed_genuine(reviews, today=None):
+    """Tickers with an unexpired genuine review (the band is checked later,
+    against the current upside)."""
+    today = today or date.today()
+    return [t for t, r in reviews.items()
+            if r["verdict"] == "genuine" and r["expires_on"] >= today]
+
+
 def candidate_rows(cur, market: str, exclude=(), limit: int = 5,
                    min_quality: int = 65, min_dcf_upside: float = 0.0,
-                   dcf_max_age_days: int = 45, require_dcf: bool = False):
+                   dcf_max_age_days: int = 45, require_dcf: bool = False,
+                   max_dcf_upside: float = None, reviews=None):
     """The shortlist as data. Both the digest and the paper portfolio call
     this, so the paper book trades exactly the list you are shown - testing
     anything else would prove nothing about the list you act on.
@@ -683,8 +778,20 @@ def candidate_rows(cur, market: str, exclude=(), limit: int = 5,
 
     A stale DCF is treated as no DCF. A verdict from before the last set of
     model fixes is not evidence about today's price.
+
+    max_dcf_upside (Yllod, 2 Jan 2027): names above it are left out until a
+    person has reviewed them. The journal's record at the time: DCF signals
+    above +100% beat the market 22% of the time (121 signals), the worst
+    bucket. None = no upper limit (books frozen before the rule).
+    A stock above the limit with a current "genuine" review in dcf_review.csv
+    stays on the list, with the review named in its reasons. `reviews`
+    defaults to the file; pass {} to ignore it.
     """
     mkts = ("india", "us") if market == "all" else (market,)
+    if max_dcf_upside is not None and reviews is None:
+        reviews = dcf_reviews()
+    reviews = reviews or {}
+    passed = _reviewed_genuine(reviews) if max_dcf_upside is not None else []
     cur.execute("""
         WITH latest AS (
           SELECT DISTINCT ON (ticker) ticker, market, price,
@@ -725,11 +832,14 @@ def candidate_rows(cur, market: str, exclude=(), limit: int = 5,
           AND q.score >= %s
           AND COALESCE(f.n, 0) = 0
           AND (v.upside IS NULL OR v.upside >= %s)
+          AND (%s::float IS NULL OR v.upside IS NULL OR v.upside <= %s::float
+               OR c.ticker = ANY(%s))
           AND (%s = FALSE OR v.upside IS NOT NULL)
         ORDER BY (v.upside IS NULL), composite DESC
         LIMIT %s
     """, (dcf_max_age_days, list(mkts), min_quality, min_dcf_upside,
-          require_dcf, limit + len(exclude or ()) + 5))
+          max_dcf_upside, max_dcf_upside, passed,
+          require_dcf, limit + len(exclude or ()) + len(passed) + 5))
 
     exclude = set(exclude or ())
     out = []
@@ -737,6 +847,12 @@ def candidate_rows(cur, market: str, exclude=(), limit: int = 5,
          comp) in cur.fetchall():
         if tkr in exclude or not price:
             continue
+        review = None
+        if (max_dcf_upside is not None and upside is not None
+                and upside > max_dcf_upside):
+            ok, review = review_status(tkr, upside, reviews)
+            if not ok:
+                continue
         why = [f"quality {grade} ({int(score)})"]
         if mom is not None and mom >= 70:
             why.append(f"12m momentum top {100-int(mom)}%")
@@ -744,10 +860,12 @@ def candidate_rows(cur, market: str, exclude=(), limit: int = 5,
             why.append("above trend")
         if vol is not None and vol <= 35:
             why.append("low volatility")
+        if review:
+            why.append(f"DCF above {max_dcf_upside:+.0f}% {review}")
         out.append({"ticker": tkr, "name": name, "sector": sec,
                     "grade": grade, "quality": score, "price": float(price),
                     "dcf_upside": upside, "composite": float(comp),
-                    "reasons": why})
+                    "reasons": why, "review": review})
         if len(out) >= limit:
             break
     return out
@@ -756,29 +874,156 @@ def candidate_rows(cur, market: str, exclude=(), limit: int = 5,
 def find_candidates(cur, market: str, exclude, limit: int = 5,
                     min_quality: int = 65, min_dcf_upside: float = 0.0,
                     dcf_max_age_days: int = 45):
-    """The shortlist, formatted for a message."""
+    """The shortlist, formatted for a message. Names above EXTREME_DCF_UPSIDE
+    are left out and listed underneath with their review status, unless
+    dcf_review.csv holds a current "genuine" review (2 Jan 2027)."""
     out = []
-    for c in candidate_rows(cur, market, exclude, limit, min_quality,
-                            min_dcf_upside, dcf_max_age_days):
+    reviews = dcf_reviews()
+    shown = candidate_rows(cur, market, exclude, limit, min_quality,
+                           min_dcf_upside, dcf_max_age_days,
+                           max_dcf_upside=EXTREME_DCF_UPSIDE, reviews=reviews)
+    for c in shown:
         tkr = c["ticker"]
         short = tkr.replace(".NS", "")
         sym = "₹" if tkr.endswith(".NS") else "$"
         up = c["dcf_upside"]
         if up is None:
             val = "⚠ no recent DCF"
-        elif up > EXTREME_DCF_UPSIDE:
-            # Kept on the list by choice, but a quality company worth 2-3x
-            # its price is more often a model error (recent IPO growth
-            # extrapolated, cyclical peak margins) than a real bargain.
-            val = f"⚠ DCF {up:+.0f}% - implausibly high, check the model"
+        elif c.get("review"):
+            val = f"DCF {up:+.0f}% ({c['review']})"
         else:
             val = f"DCF {up:+.0f}%"
         name = (c["name"] or "").strip()
         label = f" - {name[:28]}" if name and name.upper() != short.upper() else ""
+        reasons = [r for r in c["reasons"] if not r.startswith("DCF above")]
         out.append(f"• *{short}*{label}  {sym}{c['price']:,.0f}\n"
-                   f"   {', '.join(c['reasons'])}\n"
+                   f"   {', '.join(reasons)}\n"
                    f"   {val}  ·  score {c['composite']:.0f}/100")
+    # held back by the upside limit, from the top of the ranking (the review
+    # list shows all of them: python portfolio.py review)
+    wide = candidate_rows(cur, market, exclude, limit + 10, min_quality,
+                          min_dcf_upside, dcf_max_age_days)
+    on_list = {c["ticker"] for c in shown}
+    held = [c for c in wide if c["dcf_upside"] is not None
+            and c["dcf_upside"] > EXTREME_DCF_UPSIDE
+            and c["ticker"] not in on_list
+            and not review_status(c["ticker"], c["dcf_upside"], reviews)[0]][:5]
+    if held:
+        out.append("_Left out (DCF upside above "
+                   f"{EXTREME_DCF_UPSIDE:+.0f}%, usually a model error):_ "
+                   + "; ".join(f"{c['ticker'].replace('.NS', '')} {c['dcf_upside']:+.0f}% "
+                               f"({review_status(c['ticker'], c['dcf_upside'], reviews)[1]})"
+                               for c in held))
     return out
+
+
+def review_list(market: str = "all"):
+    """Every stock the upside limit holds back from the shortlist, with its
+    review status, best-ranked first. Read-only."""
+    reviews = dcf_reviews()
+    conn = _conn()
+    try:
+        with conn.cursor() as cur:
+            wide = candidate_rows(cur, market, (), 500, min_dcf_upside=MIN_DCF_UPSIDE)
+            cur.execute("SELECT ticker FROM companies")
+            known = {r[0] for r in cur.fetchall()}
+            builds = {}
+            for c in wide:
+                if c["dcf_upside"] is not None and c["dcf_upside"] > EXTREME_DCF_UPSIDE:
+                    cur.execute("""SELECT signal_date, detail->>'dcf_build'
+                                   FROM signal_journal WHERE source='dcf' AND ticker=%s
+                                   ORDER BY signal_date DESC LIMIT 1""", (c["ticker"],))
+                    builds[c["ticker"]] = cur.fetchone()
+    finally:
+        conn.close()
+    rows = [(i + 1, c) for i, c in enumerate(wide)
+            if c["dcf_upside"] is not None and c["dcf_upside"] > EXTREME_DCF_UPSIDE]
+    print(f"\nStocks above the +{EXTREME_DCF_UPSIDE:.0f}% DCF upside limit that pass "
+          f"every other shortlist test ({market}): {len(rows)}")
+    print(f"Reviews read from {_review_path()} ({len(reviews)} ticker(s)).\n")
+    print(f"{'rank':>4}  {'ticker':<16}{'upside':>8}  {'DCF date':<11}{'build':<13}status")
+    print("-" * 96)
+    for rank, c in rows:
+        d = builds.get(c["ticker"]) or (None, None)
+        b = (d[1] or "").split(" ")[0]
+        ok, label = review_status(c["ticker"], c["dcf_upside"], reviews)
+        print(f"{rank:>4}  {c['ticker']:<16}{c['dcf_upside']:>+7.0f}%  "
+              f"{str(d[0] or ''):<11}{b:<13}{'ON LIST, ' if ok else ''}{label}")
+    stray = sorted(t for t in reviews if t not in known)
+    if stray:
+        print(f"\nWarning: {DCF_REVIEW_FILE} names ticker(s) not in companies: "
+              f"{', '.join(stray)} (Indian tickers need .NS)")
+    if rows:
+        print("\nRecord a verdict, for example:\n"
+              '  python portfolio.py review-add TICKER genuine "why the value holds up"\n'
+              '  python portfolio.py review-add TICKER model_error "cause, e.g. peak margin held"')
+    print()
+
+
+def review_add(ticker, verdict, reason, expires=None, upside=None):
+    """Append one review to dcf_review.csv. The upside and DCF build the
+    review saw are read from the journal, so a later change is detectable."""
+    import csv
+    verdict = (verdict or "").lower()
+    if verdict not in REVIEW_VERDICTS:
+        print(f"Verdict must be one of {', '.join(REVIEW_VERDICTS)}. Nothing written.")
+        return 2
+    if not (reason or "").strip():
+        print("A reason is required (it is the audit trail). Nothing written.")
+        return 2
+    t = ticker.upper().strip()
+    build = ""
+    conn = _conn()
+    try:
+        with conn.cursor() as cur:
+            cur.execute("SELECT ticker FROM companies WHERE ticker IN (%s, %s)",
+                        (t, t + ".NS"))
+            found = [r[0] for r in cur.fetchall()]
+            if t not in found:
+                if len(found) == 1:
+                    t = found[0]
+                else:
+                    print(f"{ticker} is not in companies. Nothing written.")
+                    return 2
+            cur.execute("""SELECT (detail->>'upside_pct')::float, detail->>'dcf_build'
+                           FROM signal_journal WHERE source='dcf' AND ticker=%s
+                           ORDER BY signal_date DESC LIMIT 1""", (t,))
+            row = cur.fetchone()
+    finally:
+        conn.close()
+    if row:
+        build = (row[1] or "").split(" ")[0]
+        if upside is None:
+            upside = row[0]
+    if upside is None:
+        print(f"No DCF upside on file for {t}; pass --upside N. Nothing written.")
+        return 2
+    today = date.today()
+    try:
+        ex = date.fromisoformat(expires) if expires else today + timedelta(days=REVIEW_DEFAULT_DAYS)
+    except ValueError:
+        print(f"--expires must be YYYY-MM-DD, got {expires}. Nothing written.")
+        return 2
+    if ex <= today:
+        print("--expires must be after today. Nothing written.")
+        return 2
+    path = _review_path()
+    new = not os.path.exists(path) or os.path.getsize(path) == 0
+    if not new:
+        with open(path, "rb") as f:
+            f.seek(-1, os.SEEK_END)
+            if f.read(1) not in (b"\n", b"\r"):
+                with open(path, "a", encoding="utf-8") as g:
+                    g.write("\n")
+    with open(path, "a", newline="", encoding="utf-8") as f:
+        w = csv.writer(f)
+        if new:
+            w.writerow(DCF_REVIEW_COLUMNS)
+        w.writerow([t, today.isoformat(), verdict, reason.strip(), ex.isoformat(),
+                    f"{upside:.1f}", build])
+    print(f"Recorded: {t} {verdict} (upside {upside:+.0f}%, build {build or '?'}), "
+          f"valid to {ex}. Commit {DCF_REVIEW_FILE} so the nightly run sees it.")
+    return 0
 
 
 def upcoming_for_digest(cur, held_tickers, days: int = 14):
@@ -977,12 +1222,13 @@ def digest(dry_run: bool = False, market: str = "india"):
                         "*Shortlist - what you don't own*\n" +
                         "\n".join(cands) +
                         f"\n_Filters: quality 65+, no red flag in 180d, "
-                        f"DCF upside ≥ {MIN_DCF_UPSIDE:.0f}%._")
+                        f"DCF upside {MIN_DCF_UPSIDE:.0f}% to "
+                        f"{EXTREME_DCF_UPSIDE:.0f}%._")
                 else:
                     sections.append(
                         "*Shortlist*\n_Nothing cleared the filters: quality "
-                        f"65+, no red flag in 180d, DCF upside ≥ "
-                        f"{MIN_DCF_UPSIDE:.0f}%._")
+                        f"65+, no red flag in 180d, DCF upside "
+                        f"{MIN_DCF_UPSIDE:.0f}% to {EXTREME_DCF_UPSIDE:.0f}%._")
 
                 record = _track_record(cur)
                 if record:
@@ -1056,6 +1302,32 @@ if __name__ == "__main__":
         set_targets(args[0], sa, bb)
     elif cmd == "check":
         check(dry_run="--dry-run" in args)
+    elif cmd == "review":
+        review_list(args[args.index("--market") + 1] if "--market" in args else "all")
+    elif cmd == "review-add":
+        opts = {}
+        pos = []
+        i = 0
+        while i < len(args):
+            if args[i] in ("--expires", "--upside") and i + 1 < len(args):
+                opts[args[i]] = args[i + 1]
+                i += 2
+            elif args[i].startswith("--"):
+                print(f"Unknown option {args[i]}. Nothing written.")
+                sys.exit(2)
+            else:
+                pos.append(args[i])
+                i += 1
+        if len(pos) != 3:
+            print('Usage: python portfolio.py review-add TICKER genuine|model_error "reason"'
+                  ' [--expires YYYY-MM-DD] [--upside N]')
+            sys.exit(2)
+        try:
+            up = float(opts["--upside"]) if "--upside" in opts else None
+        except ValueError:
+            print("--upside must be a number. Nothing written.")
+            sys.exit(2)
+        sys.exit(review_add(pos[0], pos[1], pos[2], opts.get("--expires"), up))
     elif cmd == "digest":
         mkt = args[args.index("--market") + 1] if "--market" in args else "india"
         digest(dry_run="--dry-run" in args, market=mkt)
