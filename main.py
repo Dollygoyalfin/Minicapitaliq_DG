@@ -951,7 +951,27 @@ def _equity_beta(raw_ticker, info, floor=0.50, ceiling=2.50, market=None,
     details = {"computed_beta": round(computed, 3) if computed is not None else None,
                "regression_r2": round(r2, 3) if r2 is not None else None,
                "bounds": [floor, ceiling]}
-    if computed is not None and r2 is not None and r2 >= 0.10:
+    # Lambda and beta (Yllod, 31 Dec 2026): Damodaran's lambda method pairs
+    # lambda with a global (bottom-up) industry beta. Our regression is
+    # against an Indian index, so an exporter's low regression beta already
+    # reflects its low exposure to India; with lambda < 1 on top, that
+    # exposure was taken out twice (COFORGE, LTM, PERSISTENT and six others
+    # fell below cost of debt + 1.5). With a valid lambda override below 1,
+    # the global industry beta is used instead of the regression.
+    _lam_global = False
+    if float(m.get("country_risk_premium") or 0.0) > 0:
+        try:
+            _lam_v, _ = _country_lambda(raw_ticker)
+            _lam_global = _lam_v < 1.0
+        except Exception:
+            _lam_global = False
+    if _lam_global:
+        _ind_pre = _damodaran_industry(info, industry_override)[0]
+        if not _ind_pre:
+            _lam_global = False
+            details["lambda_beta_note"] = ("lambda override below 1 but no Damodaran industry "
+                                           "match, so the own regression rule applies")
+    if computed is not None and r2 is not None and r2 >= 0.10 and not _lam_global:
         raw, source = computed, "computed from own price history (2y daily, R² >= 0.10)"
     else:
         ind, match, label = _damodaran_industry(info, industry_override)
@@ -959,7 +979,9 @@ def _equity_beta(raw_ticker, info, floor=0.50, ceiling=2.50, market=None,
             raw = FINANCIAL_LEVERED_BETAS[ind]
             source = f"industry beta: {ind} (Damodaran), levered"
             details.update({
-                "why": ("own regression R² below 0.10" if computed is not None
+                "why": ("lambda override below 1: global industry beta (Damodaran's pairing)"
+                        if _lam_global else
+                        "own regression R² below 0.10" if computed is not None
                         else "no own regression available"),
                 "industry": ind, "industry_match": match, "industry_label_used": label,
                 "levered_beta": raw, "industry_source": INDUSTRY_BETAS_SOURCE.replace(
@@ -974,7 +996,13 @@ def _equity_beta(raw_ticker, info, floor=0.50, ceiling=2.50, market=None,
             raw = bu * (1 + (1 - t) * de)
             source = f"industry beta: {ind} (Damodaran), re-levered"
             details.update({
-                "why": ("own regression R² below 0.10" if computed is not None
+                "why": (("lambda override below 1: Damodaran's lambda method pairs lambda with a "
+                         "global industry beta; a regression against the Indian index already "
+                         "reflects low exposure to India"
+                         + (f" (own regression {computed:.2f}, R² {r2:.2f}, not used)"
+                            if computed is not None and r2 is not None else ""))
+                        if _lam_global else
+                        "own regression R² below 0.10" if computed is not None
                         else "no own regression available"),
                 "industry": ind, "industry_match": match, "industry_label_used": label,
                 "unlevered_beta": bu, "debt_to_equity": round(de, 4),
@@ -2062,7 +2090,7 @@ def get_convergence(
 # ─────────────────────────────────────────────────────────────────────────────
 
 # Requires: from fmp_data_layer import get_company_data   (add this import to main.py)
-DCF_BUILD = "2026-12-31b (terminal-value check against the share of a company with the same growth path, constant cash margin, same WACC and terminal growth, + 10 points (Yllod, 31 Dec 2026; was the steady-state share at terminal growth from Year 1); cost-plus volume model from volume_inputs.csv: profit and plant follow volume, revenue and working capital follow volume x price, new plant only above the utilisation cap; 100-115% message no longer asks for a longer window at 10 years; beta clamped flag only when a bound applied; investments accounted for using the equity method added in the equity bridge; minority interest at or above total equity is not a data error when owners' equity is negative and the lines agree; default horizon 10 years (calibration of 31 Dec 2026: lowest median and 90th-percentile gap to price in both markets); listed stakes and listed subsidiaries' minority holders on shares held when entered, stake % otherwise; ROIC for the moat test and the capex-heavy exception on operating capital: CWIP left out except CWIP provably over 2 years old, strict ROIC shown alongside; minority holders of listed subsidiaries in holdings.csv at market value, the rest of the filed minority interest at book; under 2 years of revenue history: Not Meaningful unless a broker forecast for Years 1-2 or a given growth rate is used; documented lease figures from lease_inputs.csv; credit rating on borrowings only, lease-adjusted rating when lease-adjusted cover is below 1.5x; undocumented lease rate = government yield + 1 point; leases and borrowings each at their own rate; tax saving on debt at the marginal rate; India lease liabilities estimated from finance costs, bounded by lease payments, deducted as debt and in WACC; all 144 Yahoo industry labels mapped to Damodaran industries; cost of equity = risk-free + beta x mature-market premium + lambda x country risk premium, lambda 1 unless a documented override; actual cost of debt only up to the synthetic rate + 2 points and not below the risk-free rate; waste companies on Environmental & Waste Services; missing interest flagged; terminal value bands: capex-heavy exception only up to 100% of EV and with positive final-year FCFF; 100-115% forecast window too short; above 115% model breakdown; capex on producing assets: CWIP commissioned over 2 years, asset turnover fades to the historical median; terminal reinvestment = g / return on new capital, = WACC unless the ROIC moat test passes (then a 10-year fade to WACC); terminal sensitivity grid; broker forecast for Years 1-2 from forecasts.csv; cost of equity vs cost of debt and WACC-growth spread checks; terminal-value check against the steady-state share; terminal growth defaults to the rates table: India 5%, US 3%; working-capital check by industry; all three tabs take the DCF tab's inputs; one DCF engine for /dcf, /convergence and /reverse-dcf; sanity checks; missing years annualised; levered industry beta for financial firms; line-by-line working capital; maintenance + growth capex; industry beta on detailed industry, no floor on industry betas; synthetic cost of debt; no assumed debt; no MI cap; data-error gate)"
+DCF_BUILD = "2026-12-31c (with a documented lambda below 1 the beta is the Damodaran global industry beta, not the regression against the Indian index (Yllod, 31 Dec 2026); 2026-12-31b: terminal-value check against the share of a company with the same growth path, constant cash margin, same WACC and terminal growth, + 10 points (Yllod, 31 Dec 2026; was the steady-state share at terminal growth from Year 1); cost-plus volume model from volume_inputs.csv: profit and plant follow volume, revenue and working capital follow volume x price, new plant only above the utilisation cap; 100-115% message no longer asks for a longer window at 10 years; beta clamped flag only when a bound applied; investments accounted for using the equity method added in the equity bridge; minority interest at or above total equity is not a data error when owners' equity is negative and the lines agree; default horizon 10 years (calibration of 31 Dec 2026: lowest median and 90th-percentile gap to price in both markets); listed stakes and listed subsidiaries' minority holders on shares held when entered, stake % otherwise; ROIC for the moat test and the capex-heavy exception on operating capital: CWIP left out except CWIP provably over 2 years old, strict ROIC shown alongside; minority holders of listed subsidiaries in holdings.csv at market value, the rest of the filed minority interest at book; under 2 years of revenue history: Not Meaningful unless a broker forecast for Years 1-2 or a given growth rate is used; documented lease figures from lease_inputs.csv; credit rating on borrowings only, lease-adjusted rating when lease-adjusted cover is below 1.5x; undocumented lease rate = government yield + 1 point; leases and borrowings each at their own rate; tax saving on debt at the marginal rate; India lease liabilities estimated from finance costs, bounded by lease payments, deducted as debt and in WACC; all 144 Yahoo industry labels mapped to Damodaran industries; cost of equity = risk-free + beta x mature-market premium + lambda x country risk premium, lambda 1 unless a documented override; actual cost of debt only up to the synthetic rate + 2 points and not below the risk-free rate; waste companies on Environmental & Waste Services; missing interest flagged; terminal value bands: capex-heavy exception only up to 100% of EV and with positive final-year FCFF; 100-115% forecast window too short; above 115% model breakdown; capex on producing assets: CWIP commissioned over 2 years, asset turnover fades to the historical median; terminal reinvestment = g / return on new capital, = WACC unless the ROIC moat test passes (then a 10-year fade to WACC); terminal sensitivity grid; broker forecast for Years 1-2 from forecasts.csv; cost of equity vs cost of debt and WACC-growth spread checks; terminal-value check against the steady-state share; terminal growth defaults to the rates table: India 5%, US 3%; working-capital check by industry; all three tabs take the DCF tab's inputs; one DCF engine for /dcf, /convergence and /reverse-dcf; sanity checks; missing years annualised; levered industry beta for financial firms; line-by-line working capital; maintenance + growth capex; industry beta on detailed industry, no floor on industry betas; synthetic cost of debt; no assumed debt; no MI cap; data-error gate)"
 
  
 def _json_safe(fn):
