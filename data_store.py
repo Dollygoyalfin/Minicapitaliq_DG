@@ -239,6 +239,17 @@ CREATE TABLE IF NOT EXISTS standalone_statements (
     pipeline_build  TEXT,
     updated_at      TIMESTAMP DEFAULT NOW()
 );
+CREATE TABLE IF NOT EXISTS half_year_balance (
+    ticker          TEXT NOT NULL,
+    period_end      DATE NOT NULL,
+    basis           TEXT NOT NULL,
+    shares          DOUBLE PRECISION,
+    lines           JSONB NOT NULL,
+    source_url      TEXT,
+    pipeline_build  TEXT,
+    updated_at      TIMESTAMP DEFAULT NOW(),
+    PRIMARY KEY (ticker, period_end, basis)
+);
 """
 
 
@@ -876,6 +887,70 @@ def save_standalone(ticker: str, info: dict, yearly: dict, meta: dict,
                     updated_at = NOW();
             """, (ticker.upper(), _json.dumps(payload), latest, pipeline_build))
         conn.commit()
+
+
+def save_half_year(ticker: str, period_end, basis: str, lines: dict,
+                   shares: float = None, source_url: str = None,
+                   pipeline_build: str = None) -> None:
+    """Balance sheet at a half-year date (30 Sep, from the September
+    integrated filing), 2 Jan 2027. `lines` is {store column name: rupees}
+    as the India pipeline reads it; `shares` = paid-up capital / face value."""
+    import json as _json
+    _ensure_new_columns()
+    clean = {}
+    for k, v in (lines or {}).items():
+        try:
+            f = float(v)
+        except (TypeError, ValueError):
+            continue
+        if f == f:
+            clean[k] = f
+    t = ticker.upper()
+    if not t.endswith(".NS"):
+        t += ".NS"
+    with _conn() as conn:
+        with conn.cursor() as cur:
+            cur.execute("""
+                INSERT INTO half_year_balance (ticker, period_end, basis, shares, lines,
+                                               source_url, pipeline_build, updated_at)
+                VALUES (%s, %s, %s, %s, %s, %s, %s, NOW())
+                ON CONFLICT (ticker, period_end, basis) DO UPDATE SET
+                    shares = EXCLUDED.shares, lines = EXCLUDED.lines,
+                    source_url = EXCLUDED.source_url,
+                    pipeline_build = EXCLUDED.pipeline_build, updated_at = NOW();
+            """, (t, period_end, basis.lower(), shares, _json.dumps(clean), source_url,
+                  pipeline_build))
+        conn.commit()
+
+
+def get_half_year(ticker: str, basis: str = None, market: str = "india"):
+    """The latest stored half-year balance sheet ({'period_end', 'basis',
+    'shares', 'lines', 'source_url', 'updated_at'}), on `basis` when given;
+    None when there is none (or the table was never created)."""
+    t = ticker.upper()
+    if market.lower() == "india" and not t.endswith(".NS"):
+        t += ".NS"
+    try:
+        with _conn() as conn:
+            with conn.cursor(cursor_factory=psycopg2.extras.RealDictCursor) as cur:
+                if basis:
+                    cur.execute("""SELECT * FROM half_year_balance WHERE ticker = %s
+                                   AND basis = %s ORDER BY period_end DESC LIMIT 1""",
+                                (t, basis.lower()))
+                else:
+                    cur.execute("""SELECT * FROM half_year_balance WHERE ticker = %s
+                                   ORDER BY period_end DESC LIMIT 1""", (t,))
+                rec = cur.fetchone()
+    except psycopg2.errors.UndefinedTable:
+        return None
+    if not rec:
+        return None
+    lines = rec["lines"]
+    if isinstance(lines, str):
+        import json as _json
+        lines = _json.loads(lines)
+    return {"period_end": rec["period_end"], "basis": rec["basis"], "shares": rec["shares"],
+            "lines": lines, "source_url": rec["source_url"], "updated_at": rec["updated_at"]}
 
 
 def get_standalone(ticker: str, market: str = "india"):
