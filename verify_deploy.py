@@ -1,119 +1,85 @@
+"""Check that the files in this repo folder are the latest builds (2 Jan 2027).
+
+For every file: its own build stamp (at least the expected build), a marker
+only today's version has, and none of the OTHER modules' stamps. The last
+check catches a file saved under the wrong name, which is what happened on
+1 Jan 2027: signal_journal.py was saved over signature_engine.py, so the
+signature recompute after the price rebuild printed the journal's usage and
+"passed" doing nothing.
+
+    python verify_deploy.py            (in the repo folder; reads files only)
+Exit code 1 when anything is wrong.
 """
-Verify that what is DEPLOYED matches the latest builds.
-
-Run this in your repo folder. It prints the build stamp found in each local
-file next to the expected one, so a stale file is obvious rather than being
-discovered later through a puzzling bug — which has happened repeatedly in
-this project.
-
-Usage:  python verify_deploy.py
-"""
-
 import os
 import re
+import sys
 
-EXPECTED = {
-    # standalone modules
-    "sec_edgar_layer.py":                "2026-07-27a (working capital components)",
-    "india_data_pipeline.py":            "2026-07-27a (working capital components)",
-    "signature_engine.py":               "2026-07-27d (weekly sampling, ~80% smaller)",
-    "base_rate_engine.py":               "2026-07-27a (equal-weight index from returns, weekly)",
-    "news_engine.py":                    "2026-07-27j (fraction scaling + NumberOfShares denominator)",
-    "us_events_engine.py":               "2026-07-27a (8-K item codes)",
-    "signal_journal.py":                 "2026-07-26b (store-only, no live price calls)",
-    "portfolio.py":                      "2026-07-27c (full digest + screen)",
-    "audit_store.py":                    "2026-07-25c (build census)",
+if hasattr(sys.stdout, "reconfigure"):
+    sys.stdout.reconfigure(encoding="utf-8", errors="replace")
+
+# file: (stamp variable, minimum build, marker text that today's version has)
+FILES = {
+    "main.py":                ("DCF_BUILD",            "2027-01-02a", "terminal_ronic"),
+    "price_refresh.py":       ("PRICE_BUILD",          "2027-01-01j", "def _dividend_adjusted"),
+    "data_store.py":          (None,                   None,          "def price_source_since"),
+    "signature_engine.py":    ("SIGNATURE_BUILD",      "2027-01-01",  "BETA_MAX_DAILY_MOVE"),
+    "signal_journal.py":      ("JOURNAL_BUILD",        "2027-01-01",  "by_ticker"),
+    "sec_edgar_layer.py":     ("SEC_LAYER_BUILD",      "2027-01-02a", "InterestPaidNet"),
+    "india_data_pipeline.py": ("INDIA_PIPELINE_BUILD", "2026-12-31c", "restated_years.csv"),
+    "paper_portfolio.py":     ("PAPER_BUILD",          "2026-12-31c", "def _tri_decode"),
+    "ingest.py":              (None,                   None,          "from price_refresh import rebuild_market"),
+    "archive_tickers.py":     (None,                   None,          "def _column_types"),
+    "fix_industry.py":        (None,                   None,          "CDSL.NS"),
+    "compare_defaults.py":    (None,                   None,          "MARGIN_VARIANTS"),
+    "gap_decomp.py":          (None,                   None,          "failed_in_a_row"),
+    "overnight.py":           (None,                   None,          "bridge_check.py"),
+    "bridge_check.py":        (None,                   None,          "bridge"),
+    "price_sources.csv":      (None,                   None,          "NSE.NS"),
+    "acquisitions.csv":       (None,                   None,          "TORNTPHARM"),
+    "restated_years.csv":     (None,                   None,          "COHANCE"),
+    os.path.join(".github", "workflows", "price_rebuild.yml"): (None, None, "SIGNATURE_BUILD"),
+    os.path.join(".github", "workflows", "bridge_check.yml"):  (None, None, "bridge_check.py"),
 }
-
-# These are pasted INTO main.py, so their stamps must be found there
-MAIN_PY_BLOCKS = {
-    "GATE_BUILD":        "2026-07-27 (bank refusal, partial-year tolerance)",
-    "DCF_BUILD":         "2026-07-27 (margin-based costs, growth fade, asset intensity, DSO/DIO/DPO, computed beta)",
-    "VALUATION_BUILD":   "2026-07-27 (normalised EPS, terminal growth <= risk free)",
-    "QUALITY_BUILD":     "2026-07-27 (promoter encumbrance + corporate events)",
-    "TECHNICALS_BUILD":  "2026-07-27 (RSI/DMA from signatures)",
-    "EVENTS_BUILD":      "2026-07-27 (india + US 8-K)",
-    "IDEAS_BUILD":       "2026-07-27 (5 strategies, sector/PE filters, composite score)",
-    "BASERATES_BUILD":   "2026-07-27 (weekly horizons, equal-weight index from returns)",
-}
-
-# Marker strings that must exist — catches a file that has the right stamp
-# but is missing content (e.g. pasted partially)
-CONTENT_CHECKS = {
-    "data_store.py":      ["accounts_receivable", "get_sector_depreciation_rates"],
-    "fmp_data_layer.py":  ["_ingest_budget_available"],
-    "index.html":         ["tab-ideas", "tab-reversedcf", "tab-technicals",
-                           "Corporate Events", "safeFetch"],
-    "service_worker.js":  ["minitradeiq-shell-v3"],
-}
+# stamps that belong to one file only: finding one elsewhere means a mix-up
+OWN_STAMPS = {v[0]: f for f, v in FILES.items() if v[0]}
 
 
-def stamp_in(path, pattern=r'_BUILD = "([^"]*)"'):
-    if not os.path.exists(path):
-        return None
-    m = re.search(pattern, open(path, encoding="utf-8", errors="ignore").read())
+def stamp(text, var):
+    m = re.search(rf'^{var}\s*=\s*\(?\s*"([^"]*)"', text, re.M)
     return m.group(1) if m else None
 
 
-ok = warn = 0
-print("=" * 78)
-print("STANDALONE MODULES")
-print("=" * 78)
-for fn, want in EXPECTED.items():
-    got = stamp_in(fn)
-    if got is None:
-        print(f"  MISSING   {fn}")
-        warn += 1
-    elif got == want:
-        print(f"  OK        {fn}")
-        ok += 1
-    else:
-        print(f"  STALE     {fn}")
-        print(f"              have: {got}")
-        print(f"              want: {want}")
-        warn += 1
-
-print()
-print("=" * 78)
-print("BLOCKS INSIDE main.py")
-print("=" * 78)
-if not os.path.exists("main.py"):
-    print("  main.py not found in this folder")
-else:
-    main = open("main.py", encoding="utf-8", errors="ignore").read()
-    for var, want in MAIN_PY_BLOCKS.items():
-        m = re.search(rf'{var} = "([^"]*)"', main)
-        if not m:
-            print(f"  MISSING   {var}  — block not pasted into main.py")
-            warn += 1
-        elif m.group(1) == want:
-            print(f"  OK        {var}")
-            ok += 1
+def main():
+    bad = 0
+    print(f"{'file':<42} {'result':<8} detail")
+    for f, (var, need, marker) in FILES.items():
+        if not os.path.exists(f):
+            print(f"{f:<42} {'MISSING':<8}")
+            bad += 1
+            continue
+        text = open(f, encoding="utf-8", errors="replace").read()
+        problems = []
+        got = None
+        if var:
+            got = stamp(text, var)
+            if not got:
+                problems.append(f"no {var}")
+            elif got[:len(need)] < need:
+                problems.append(f"{var} {got[:11]} is older than {need}")
+        if marker and marker not in text:
+            problems.append(f"missing '{marker}' (an older version?)")
+        if f.endswith(".py"):
+            for other_var, other_file in OWN_STAMPS.items():
+                if other_file != f and re.search(rf'^{other_var}\s*=', text, re.M):
+                    problems.append(f"contains {other_var}: this looks like {other_file} saved under the wrong name")
+        if problems:
+            bad += 1
+            print(f"{f:<42} {'WRONG':<8} " + "; ".join(problems))
         else:
-            print(f"  STALE     {var}")
-            print(f"              have: {m.group(1)}")
-            print(f"              want: {want}")
-            warn += 1
+            print(f"{f:<42} {'ok':<8} " + (got[:11] if got else ""))
+    print(f"\n{'All files are the expected builds.' if not bad else f'{bad} file(s) need replacing before the next run.'}")
+    sys.exit(1 if bad else 0)
 
-print()
-print("=" * 78)
-print("CONTENT CHECKS (files without build stamps)")
-print("=" * 78)
-for fn, markers in CONTENT_CHECKS.items():
-    if not os.path.exists(fn):
-        print(f"  MISSING   {fn}")
-        warn += 1
-        continue
-    body = open(fn, encoding="utf-8", errors="ignore").read()
-    missing = [m for m in markers if m not in body]
-    if missing:
-        print(f"  STALE     {fn}  — missing: {', '.join(missing)}")
-        warn += 1
-    else:
-        print(f"  OK        {fn}")
-        ok += 1
 
-print()
-print("=" * 78)
-print(f"  {ok} up to date, {warn} need attention")
-print("=" * 78)
+if __name__ == "__main__":
+    main()
