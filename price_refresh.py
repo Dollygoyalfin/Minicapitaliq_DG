@@ -50,9 +50,15 @@ import time
 import zipfile
 import csv
 from datetime import date, timedelta
+
+# Results are written line by line even when redirected to a file (Windows
+# otherwise holds about 8 KB back, so "> rebuild_dry.txt" looked empty for
+# the first hour of a rebuild).
+if hasattr(sys.stdout, "reconfigure"):
+    sys.stdout.reconfigure(encoding="utf-8", errors="replace", line_buffering=True)
 from data_store import _conn
 
-PRICE_BUILD = ("2027-01-01d (from the price_sources.csv date the other exchange's close always wins and stale old-exchange rows are deleted; no Yahoo fallback fetch of a moved ticker's old symbol; 2027-01-01c: tickers listed only on another exchange priced from it (price_sources.csv: HERCULES on BSE); 2027-01-01b: US closes split-only like NSE, not dividend-adjusted; rebuild us moves the stored US history; rebuild covers the whole stored history; 2027-01-01: refresh starts after the last day with full coverage; split repair rebuilds the whole stored history on a split-only basis and never stores today's bar; REIT and InvIT series kept; 2026-10-06: DB reconnect; no mid-session US closes)")
+PRICE_BUILD = ("2027-01-01g (an unknown option stops the run, so a mistyped --dry-run never writes; 2027-01-01f: repair asks Yahoo from a start date, not a period: 6y is not a Yahoo period and came back empty for every ticker; 2027-01-01e: rebuild shows progress and time left on the screen; results written line by line when redirected; 2027-01-01d: from the price_sources.csv date the other exchange's close always wins and stale old-exchange rows are deleted; no Yahoo fallback fetch of a moved ticker's old symbol; 2027-01-01c: tickers listed only on another exchange priced from it (price_sources.csv: HERCULES on BSE); 2027-01-01b: US closes split-only like NSE, not dividend-adjusted; rebuild us moves the stored US history; rebuild covers the whole stored history; 2027-01-01: refresh starts after the last day with full coverage; split repair rebuilds the whole stored history on a split-only basis and never stores today's bar; REIT and InvIT series kept; 2026-10-06: DB reconnect; no mid-session US closes)")
 
 MAX_BACKFILL_DAYS = 90      # never try to heal more than this in one run
 STALE_AFTER_DAYS = 5        # calendar days; covers a weekend plus a holiday
@@ -506,15 +512,18 @@ def _keep_tol(ticker: str) -> float:
     return REPAIR_KEEP_TOL_YAHOO if _yahoo_sourced(ticker) else REPAIR_KEEP_TOL
 
 
-def _yahoo_split_only(ticker: str, years: int):
-    """Yahoo's daily closes adjusted for splits and bonuses only
+def _yahoo_split_only(ticker: str, start: date):
+    """Yahoo's daily closes from `start`, adjusted for splits and bonuses only
     (auto_adjust=False: 'Close' is split-adjusted, 'Adj Close' would add
-    dividends), and its split list {ex_date: ratio}."""
+    dividends), and its split list {ex_date: ratio}. Asked by start date:
+    Yahoo accepts only fixed periods (1y, 2y, 5y, 10y, max...), and the
+    "6y" this used to build for a 5.3-year history came back empty for
+    every ticker (rebuild of 1 Jan 2027)."""
     import yfinance as yf
     _quiet_yfinance()
     sub = None
     for sym in _price_sources().get(ticker.upper(), [ticker]):   # BSE-only tickers
-        sub = yf.download(sym, period=f"{years}y", interval="1d",
+        sub = yf.download(sym, start=str(start), interval="1d",
                           auto_adjust=False, actions=True, progress=False)
         if sub is not None and not sub.empty:
             break
@@ -651,15 +660,17 @@ def repair_history(ticker: str, years: int = 5, dry_run: bool = False):
             oldest = cur.fetchone()[0]
     finally:
         conn.close()
-    if oldest:
-        span = (date.today() - oldest).days / 365.25
-        if span > years:
-            years = min(int(span) + 1, 30)
-    yahoo, splits = _yahoo_split_only(ticker, years)
-    if oldest:                     # never add rows older than the stored history
-        yahoo = {d: v for d, v in yahoo.items() if d >= oldest or d > date.today() - timedelta(days=int(5 * 365.25))}
+    # `years` back, or from the oldest stored close when the store reaches
+    # further; never rows older than the stored history
+    start = date.today() - timedelta(days=int(years * 365.25))
+    if oldest and oldest < start:
+        start = oldest
+    yahoo, splits = _yahoo_split_only(ticker, start)
     if not yahoo:
-        return 0
+        # said out loud: a rebuild blocked by Yahoo used to run for an hour
+        # and write nothing at all (1 Jan 2027)
+        print(f"    {ticker}: Yahoo returned nothing (rate limit, or no such symbol); skipped")
+        return None
     first = min(yahoo)
     conn = _conn()
     try:
@@ -697,21 +708,43 @@ def rebuild_market(market: str, dry_run: bool = True, pause: float = 1.5):
     tickers = sorted(universe(market))
     print(f"Rebuild {market}: {len(tickers)} tickers"
           + (" (dry run, nothing written)" if dry_run else ""))
-    changed, empty = 0, []
+    changed, empty, no_data, run_empty = 0, [], [], 0
+    t0 = time.time()
     for i, t in enumerate(tickers, 1):
+        if i == 1 or i % 10 == 0 or i == len(tickers):
+            # progress on the screen (stderr) even when results go to a file
+            el = time.time() - t0
+            left = el / (i - 1) * (len(tickers) - i + 1) if i > 1 else None
+            sys.stderr.write(f"  rebuild {market}: {i}/{len(tickers)} tickers, "
+                             f"{el/60:.0f} min so far"
+                             + (f", about {left/60:.0f} min left" if left is not None else "")
+                             + "\n")
+            sys.stderr.flush()
         try:
             n = repair_history(t, dry_run=dry_run)
-            if n:
-                changed += 1
-            elif n == 0:
-                pass
+            if n is None:
+                no_data.append(t)
+                run_empty += 1
+            else:
+                run_empty = 0
+                if n:
+                    changed += 1
         except Exception as e:
             print(f"    {t}: FAILED ({str(e)[:80]})")
             empty.append(t)
+            run_empty += 1
+        if run_empty >= 15:
+            msg = (f"STOPPED after {i} of {len(tickers)}: the last {run_empty} tickers got "
+                   f"nothing from Yahoo, which means it is rate-limiting this computer. "
+                   f"Wait an hour (or switch network) and run the same command again.")
+            print(msg)
+            sys.stderr.write(msg + "\n")
+            break
         time.sleep(pause)
     print(f"Rebuild {market}: {changed} of {len(tickers)} tickers "
           f"{'would change' if dry_run else 'changed'}"
-          + (f"; failed: {', '.join(empty[:20])}" if empty else ""))
+          + (f"; failed: {', '.join(empty[:20])}" if empty else "")
+          + (f"; no Yahoo data: {len(no_data)} ({', '.join(no_data[:20])})" if no_data else ""))
 
 
 def split_guard():
@@ -787,9 +820,18 @@ if __name__ == "__main__":
     print(f"price_refresh {PRICE_BUILD}")
     cmd = sys.argv[1] if len(sys.argv) > 1 else "all"
     dry = "--dry-run" in sys.argv
+    # A mistyped flag ("--dry-ru", 1 Jan 2027) used to run the command for
+    # real. Any other flag now stops before anything is read or written.
+    bad = [a for a in sys.argv[1:] if a.startswith("-") and a != "--dry-run"]
+    if bad:
+        print(f"Unknown option {', '.join(bad)}: nothing was run. The only option is --dry-run.")
+        sys.exit(2)
     if cmd == "repair" and len(sys.argv) > 2:
         t = sys.argv[2].upper()
         n = repair_history(t, dry_run=dry)
+        if n is None:
+            print(f"{t}: nothing changed (no Yahoo data)")
+            sys.exit(1)
         print(f"{t}: {n:,} rows {'would change' if dry else 'written or deleted'}")
         sys.exit(0)
     if cmd == "rebuild" and len(sys.argv) > 2:
