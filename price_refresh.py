@@ -36,6 +36,7 @@ Usage:
     python price_refresh.py repair TICKER [--dry-run]
                                        # rebuild one ticker's history (see below)
     python price_refresh.py rebuild india [--dry-run]
+    python price_refresh.py rebuild us [--dry-run]      # US onto split-only closes (once)
                                        # one-off: every India ticker, split-only
 
 Prices are stored as traded, adjusted for splits and bonuses only (not for
@@ -51,7 +52,7 @@ import csv
 from datetime import date, timedelta
 from data_store import _conn
 
-PRICE_BUILD = ("2027-01-01 (refresh starts after the last day with full coverage; split repair rebuilds the whole stored history on a split-only basis and never stores today's bar; REIT and InvIT series kept; 2026-10-06: DB reconnect; no mid-session US closes)")
+PRICE_BUILD = ("2027-01-01b (US closes split-only like NSE, not dividend-adjusted; rebuild us moves the stored US history; rebuild covers the whole stored history; 2027-01-01: refresh starts after the last day with full coverage; split repair rebuilds the whole stored history on a split-only basis and never stores today's bar; REIT and InvIT series kept; 2026-10-06: DB reconnect; no mid-session US closes)")
 
 MAX_BACKFILL_DAYS = 90      # never try to heal more than this in one run
 STALE_AFTER_DAYS = 5        # calendar days; covers a weekend plus a holiday
@@ -318,8 +319,14 @@ def refresh_yfinance(tickers, start: date, batch: int = 25,
     for i in range(0, len(tickers), batch):
         chunk = tickers[i:i + batch]
         try:
+            # Split-only closes (auto_adjust=False: 'Close' is adjusted for
+            # splits, not dividends), the same basis as the NSE bhavcopy.
+            # Dividend-adjusted closes (auto_adjust=True, used until 1 Jan
+            # 2027) would count dividends twice in any book that credits them
+            # on the ex-date, and Yahoo re-adjusts them after every ex-date,
+            # so stored rows drifted away from each other.
             data = yf.download(" ".join(chunk), start=str(start), interval="1d",
-                               group_by="ticker", auto_adjust=True,
+                               group_by="ticker", auto_adjust=False,
                                threads=threads, progress=False)
         except Exception as e:
             print(f"  batch {i//batch+1}/{nb}: failed ({str(e)[:80]})")
@@ -417,7 +424,20 @@ def detect_splits(days_back: int = 10, threshold: float = 0.40):
 
 REPAIR_KEEP_TOL = 0.005    # a stored close within 0.5% of Yahoo's is kept (NSE's
                            # official close vs Yahoo's last trade)
+REPAIR_KEEP_TOL_YAHOO = 0.0005   # markets whose stored rows are Yahoo's own (US):
+                           # any larger gap is the old dividend adjustment
 REPAIR_FIT_TOL = 0.25      # a row must sit within 25% of its neighbours once scaled
+
+
+def _yahoo_sourced(ticker: str) -> bool:
+    """US rows come from Yahoo itself; India rows from the NSE bhavcopy."""
+    return not ticker.upper().endswith((".NS", ".BO"))
+
+
+def _keep_tol(ticker: str) -> float:
+    """NSE's official close sits a little off Yahoo's last trade, so near
+    matches are kept. A US row is Yahoo's own close, so only rounding is kept."""
+    return REPAIR_KEEP_TOL_YAHOO if _yahoo_sourced(ticker) else REPAIR_KEEP_TOL
 
 
 def _yahoo_split_only(ticker: str, years: int):
@@ -445,13 +465,16 @@ def _yahoo_split_only(ticker: str, years: int):
     return closes, splits
 
 
-def plan_repair(stored: dict, yahoo: dict, splits: dict, today: date):
+def plan_repair(stored: dict, yahoo: dict, splits: dict, today: date,
+                keep_tol: float = REPAIR_KEEP_TOL, trust_yahoo: bool = False):
     """Pure function. stored / yahoo: {date: (close, volume)}; splits:
     {ex_date: ratio}. Returns (upserts [(date, close, volume)], deletes
     [date], notes {reason: count}) that put the series on a split-only basis:
       - a date Yahoo has: Yahoo's close, unless the stored one is within
-        0.5% of it (kept); a Yahoo close that cannot be explained by a split
-        or a dividend against the stored one (over 25% off both) is not used;
+        keep_tol of it (kept; 0.5% for NSE closes, rounding only for US); a Yahoo close that cannot be explained by a split
+        or a dividend against the stored one (over 25% off both) is not used,
+        except with trust_yahoo (US: the stored row is Yahoo's own, and five
+        years of dividend adjustment on a high yielder passes 25%);
       - a date only stored (Yahoo's NSE history has gaps): divided by the
         splits after it when that brings it in line with its neighbours,
         kept when it already is, deleted when neither fits (a bad print);
@@ -485,11 +508,12 @@ def plan_repair(stored: dict, yahoo: dict, splits: dict, today: date):
         y = yahoo.get(d)
         if y and s:
             sc, yc = s[0], y[0]
-            if abs(sc / yc - 1) <= REPAIR_KEEP_TOL:
+            if abs(sc / yc - 1) <= keep_tol:
                 note("kept (matches Yahoo)")
                 continue
             f = factor_after(d)
-            if abs(sc / f / yc - 1) <= REPAIR_FIT_TOL or abs(sc / yc - 1) <= REPAIR_FIT_TOL:
+            if (trust_yahoo or abs(sc / f / yc - 1) <= REPAIR_FIT_TOL
+                    or abs(sc / yc - 1) <= REPAIR_FIT_TOL):
                 ups.append((d, yc, y[1]))
                 note("replaced by Yahoo split-only close")
             else:
@@ -518,8 +542,22 @@ def plan_repair(stored: dict, yahoo: dict, splits: dict, today: date):
 def repair_history(ticker: str, years: int = 5, dry_run: bool = False):
     """Rebuild one ticker's stored history on a split-only basis (see
     plan_repair). Returns the number of rows written or deleted (planned,
-    with dry_run)."""
+    with dry_run). The Yahoo window covers the whole stored history when
+    that is longer than `years` (the store reaches back to late 2021)."""
+    conn = _conn()
+    try:
+        with conn.cursor() as cur:
+            cur.execute("SELECT MIN(date) FROM price_history WHERE ticker=%s", (ticker,))
+            oldest = cur.fetchone()[0]
+    finally:
+        conn.close()
+    if oldest:
+        span = (date.today() - oldest).days / 365.25
+        if span > years:
+            years = min(int(span) + 1, 30)
     yahoo, splits = _yahoo_split_only(ticker, years)
+    if oldest:                     # never add rows older than the stored history
+        yahoo = {d: v for d, v in yahoo.items() if d >= oldest or d > date.today() - timedelta(days=int(5 * 365.25))}
     if not yahoo:
         return 0
     first = min(yahoo)
@@ -531,7 +569,8 @@ def repair_history(ticker: str, years: int = 5, dry_run: bool = False):
             stored = {d: (float(c), v) for d, c, v in cur.fetchall() if c}
     finally:
         conn.close()
-    ups, dels, notes = plan_repair(stored, yahoo, splits, date.today())
+    ups, dels, notes = plan_repair(stored, yahoo, splits, date.today(), _keep_tol(ticker),
+                                   trust_yahoo=_yahoo_sourced(ticker))
     summary = ", ".join(f"{k} {v}" for k, v in sorted(notes.items()))
     split_txt = ", ".join(f"{d} x{r:g}" for d, r in sorted(splits.items())) or "none"
     print(f"    {ticker}: splits {split_txt}; {summary}"
