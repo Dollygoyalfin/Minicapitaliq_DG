@@ -250,6 +250,8 @@ CREATE TABLE IF NOT EXISTS half_year_balance (
     updated_at      TIMESTAMP DEFAULT NOW(),
     PRIMARY KEY (ticker, period_end, basis)
 );
+ALTER TABLE half_year_balance ADD COLUMN IF NOT EXISTS ytd_days INTEGER;
+ALTER TABLE half_year_balance ADD COLUMN IF NOT EXISTS shares_note TEXT;
 """
 
 
@@ -891,10 +893,14 @@ def save_standalone(ticker: str, info: dict, yearly: dict, meta: dict,
 
 def save_half_year(ticker: str, period_end, basis: str, lines: dict,
                    shares: float = None, source_url: str = None,
-                   pipeline_build: str = None) -> None:
-    """Balance sheet at a half-year date (30 Sep, from the September
-    integrated filing), 2 Jan 2027. `lines` is {store column name: rupees}
-    as the India pipeline reads it; `shares` = paid-up capital / face value."""
+                   pipeline_build: str = None, ytd_days: int = None,
+                   shares_note: str = None) -> None:
+    """Interim balance sheet (2 Jan 2027; 30 Sep for March year ends, 30 Jun
+    for December year ends). `lines` is {store column name: rupees} as the
+    India pipeline reads it; `shares` = paid-up capital / face value when it
+    passed the pipeline's check, else None with `shares_note` saying why;
+    `ytd_days` = length of the filing's year-to-date period (3 Jan 2027),
+    which tells the DCF how far into the year the balance sheet falls."""
     import json as _json
     _ensure_new_columns()
     clean = {}
@@ -912,14 +918,17 @@ def save_half_year(ticker: str, period_end, basis: str, lines: dict,
         with conn.cursor() as cur:
             cur.execute("""
                 INSERT INTO half_year_balance (ticker, period_end, basis, shares, lines,
-                                               source_url, pipeline_build, updated_at)
-                VALUES (%s, %s, %s, %s, %s, %s, %s, NOW())
+                                               source_url, pipeline_build, ytd_days,
+                                               shares_note, updated_at)
+                VALUES (%s, %s, %s, %s, %s, %s, %s, %s, %s, NOW())
                 ON CONFLICT (ticker, period_end, basis) DO UPDATE SET
                     shares = EXCLUDED.shares, lines = EXCLUDED.lines,
                     source_url = EXCLUDED.source_url,
-                    pipeline_build = EXCLUDED.pipeline_build, updated_at = NOW();
+                    pipeline_build = EXCLUDED.pipeline_build,
+                    ytd_days = EXCLUDED.ytd_days, shares_note = EXCLUDED.shares_note,
+                    updated_at = NOW();
             """, (t, period_end, basis.lower(), shares, _json.dumps(clean), source_url,
-                  pipeline_build))
+                  pipeline_build, ytd_days, shares_note))
         conn.commit()
 
 
@@ -950,7 +959,8 @@ def get_half_year(ticker: str, basis: str = None, market: str = "india"):
         import json as _json
         lines = _json.loads(lines)
     return {"period_end": rec["period_end"], "basis": rec["basis"], "shares": rec["shares"],
-            "lines": lines, "source_url": rec["source_url"], "updated_at": rec["updated_at"]}
+            "lines": lines, "source_url": rec["source_url"], "updated_at": rec["updated_at"],
+            "ytd_days": rec.get("ytd_days"), "shares_note": rec.get("shares_note")}
 
 
 def get_standalone(ticker: str, market: str = "india"):
