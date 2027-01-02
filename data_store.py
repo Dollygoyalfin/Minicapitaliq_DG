@@ -251,6 +251,16 @@ CREATE TABLE IF NOT EXISTS half_year_balance (
     PRIMARY KEY (ticker, period_end, basis)
 );
 ALTER TABLE half_year_balance ADD COLUMN IF NOT EXISTS ytd_days INTEGER;
+ALTER TABLE companies ADD COLUMN IF NOT EXISTS shares_as_of DATE;
+CREATE TABLE IF NOT EXISTS corporate_splits (
+    ticker      TEXT NOT NULL,
+    ex_date     DATE NOT NULL,
+    ratio       DOUBLE PRECISION NOT NULL,
+    source      TEXT,
+    note        TEXT,
+    detected_at TIMESTAMP DEFAULT NOW(),
+    PRIMARY KEY (ticker, ex_date)
+);
 ALTER TABLE half_year_balance ADD COLUMN IF NOT EXISTS shares_note TEXT;
 """
 
@@ -317,9 +327,10 @@ def _upsert_company_inner(info: dict, ticker: str, market: str, data_source: str
                     (ticker, name, sector, industry, market, cik,
                      shares_outstanding, beta, total_debt, total_cash,
                      book_value, eps, data_source, pipeline_build,
-                     industry_yahoo, industry_nse_basic, industry_detail_updated, updated_at)
+                     industry_yahoo, industry_nse_basic, industry_detail_updated, updated_at,
+                     shares_as_of)
                 VALUES (%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,
-                        CASE WHEN %s THEN NOW() ELSE NULL END, NOW())
+                        CASE WHEN %s THEN NOW() ELSE NULL END, NOW(), %s)
                 ON CONFLICT (ticker) DO UPDATE SET
                     name = EXCLUDED.name,
                     sector = EXCLUDED.sector,
@@ -330,6 +341,10 @@ def _upsert_company_inner(info: dict, ticker: str, market: str, data_source: str
                     -- (28 Dec 2026: insurer filings have no face value or EPS)
                     shares_outstanding = COALESCE(EXCLUDED.shares_outstanding,
                                                   companies.shares_outstanding),
+                    -- the date the share count is as of moves with the count
+                    -- (3 Jan 2027: splits after it are applied by the DCF)
+                    shares_as_of = CASE WHEN EXCLUDED.shares_outstanding IS NOT NULL
+                                        THEN EXCLUDED.shares_as_of ELSE companies.shares_as_of END,
                     beta = EXCLUDED.beta,
                     total_debt = EXCLUDED.total_debt,
                     total_cash = EXCLUDED.total_cash,
@@ -351,6 +366,7 @@ def _upsert_company_inner(info: dict, ticker: str, market: str, data_source: str
                 info.get("trailingEps"), data_source, _current_build(market),
                 info.get("_industry_yahoo"), info.get("_industry_nse_basic"),
                 bool(info.get("_industry_yahoo") or info.get("_industry_nse_basic")),
+                info.get("_shares_as_of"),
             ))
         conn.commit()
 
@@ -724,7 +740,9 @@ def get_from_store(ticker: str, market: str = "us"):
 
     if not income_rows:
         return None
-    return _frames_from_rows(company, income_rows, balance_rows, cashflow_rows)
+    out = _frames_from_rows(company, income_rows, balance_rows, cashflow_rows)
+    _apply_splits_safe(out[0], raw_ticker, market)
+    return out
 
 
 def _frames_from_rows(company, income_rows, balance_rows, cashflow_rows):
@@ -814,6 +832,7 @@ def _frames_from_rows(company, income_rows, balance_rows, cashflow_rows):
         "industryYahoo":      company.get("industry_yahoo"),
         "industryNseBasic":   company.get("industry_nse_basic"),
         "sharesOutstanding":  company["shares_outstanding"],
+        "_shares_as_of":      company.get("shares_as_of"),
         "beta":               company["beta"] or 1.0,
         "totalDebt":          company["total_debt"],
         "totalCash":          company["total_cash"],
@@ -836,15 +855,22 @@ def _frames_from_rows(company, income_rows, balance_rows, cashflow_rows):
         "_data_checks":       {str(r["fiscal_year"]): r.get("data_checks") for r in balance_rows},
         "_npa_basis":         {str(r["fiscal_year"]): r.get("npa_basis") for r in balance_rows},
     }
-
     return info, income_df, balance_df, cashflow_df
+
+
+def _apply_splits_safe(info, ticker, market):
+    try:
+        apply_splits(info, ticker, market)
+    except Exception as e:                      # never block a read
+        info["_shares_split_note"] = f"splits not checked ({str(e)[:80]})"
+    return info
 
 
 # ── Standalone statements for the sum of the parts ─────────────────────────────
 
 _SA_COMPANY_KEYS = ("name", "sector", "industry", "industry_yahoo", "industry_nse_basic",
                     "shares_outstanding", "beta", "total_debt", "total_cash",
-                    "book_value", "eps", "cik", "data_source")
+                    "book_value", "eps", "cik", "data_source", "shares_as_of")
 
 
 def save_standalone(ticker: str, info: dict, yearly: dict, meta: dict,
@@ -869,7 +895,9 @@ def save_standalone(ticker: str, info: dict, yearly: dict, meta: dict,
                "beta": _num(info.get("beta")), "total_debt": _num(info.get("totalDebt")),
                "total_cash": _num(info.get("totalCash")),
                "book_value": _num(info.get("bookValue")), "eps": _num(info.get("trailingEps")),
-               "cik": None, "data_source": data_source}
+               "cik": None, "data_source": data_source,
+               # the count's date, for splits after it (3 Jan 2027)
+               "shares_as_of": (str(info["_shares_as_of"]) if info.get("_shares_as_of") else None)}
     years = {}
     for fy, rec in yearly.items():
         row = {k: _num(v) for k, v in rec.items()
@@ -889,6 +917,187 @@ def save_standalone(ticker: str, info: dict, yearly: dict, meta: dict,
                     updated_at = NOW();
             """, (ticker.upper(), _json.dumps(payload), latest, pipeline_build))
         conn.commit()
+
+
+# ── Price-only companies (3 Jan 2027) ────────────────────────────────────────
+# A listed company with no usable annual year yet (HEGAM and HEGRAPHITE, from
+# the HEG demerger of 1 Sep 2026): a companies row with data_source
+# 'price_only', so prices, signatures and news are tracked, and no
+# statements, so no valuation is shown until its first clean annual year.
+PRICE_ONLY = "price_only"
+
+
+def ensure_price_only_company(ticker: str, market: str, name: str = None,
+                              note: str = None) -> str:
+    """Create the row, or mark an existing one price-only (its statements are
+    removed by the pipeline, which knows why). Company-level figures from an
+    earlier business (shares, debt, cash, book value, EPS) are cleared.
+    Returns 'created' or 'marked'."""
+    _ensure_new_columns()                 # shares_as_of (3 Jan 2027)
+    t = ticker.upper()
+    with _conn() as conn:
+        with conn.cursor() as cur:
+            cur.execute("SELECT 1 FROM companies WHERE ticker = %s", (t,))
+            existed = cur.fetchone() is not None
+            cur.execute("""
+                INSERT INTO companies (ticker, name, market, data_source, updated_at)
+                VALUES (%s, %s, %s, %s, NOW())
+                ON CONFLICT (ticker) DO UPDATE SET
+                    data_source = EXCLUDED.data_source,
+                    name = COALESCE(companies.name, EXCLUDED.name),
+                    shares_outstanding = NULL, shares_as_of = NULL,
+                    total_debt = NULL, total_cash = NULL,
+                    book_value = NULL, eps = NULL, updated_at = NOW()
+            """, (t, name or t.replace(".NS", ""), market.lower(), PRICE_ONLY))
+        conn.commit()
+    return "marked" if existed else "created"
+
+
+def is_price_only(ticker: str, market: str = "india"):
+    """(True, data_source) when the company is tracked for prices only."""
+    t = ticker.upper()
+    if market.lower() == "india" and not t.endswith(".NS"):
+        t += ".NS"
+    try:
+        with _conn() as conn:
+            with conn.cursor() as cur:
+                cur.execute("SELECT data_source FROM companies WHERE ticker = %s", (t,))
+                r = cur.fetchone()
+    except Exception:
+        return False
+    return bool(r and r[0] == PRICE_ONLY)
+
+
+# ── Splits and bonus issues (3 Jan 2027) ─────────────────────────────────────
+# Stored prices are split-adjusted (split-only), so today's price is on the
+# post-split basis; a share count taken before a split or bonus is not. The
+# DCF multiplies the count by every ratio whose ex-date is strictly after the
+# date the count is as of (Bosch: 1 share -> 20 on 23 Dec 2026, after the
+# 30 Sep 2026 count). ratio = shares after / shares before.
+SPLIT_SAME_ACTION_DAYS = 3
+
+
+def save_split(ticker: str, ex_date, ratio: float, source: str, note: str = None) -> bool:
+    """Insert or refresh one event; True when it was not stored before.
+    An event already stored within 3 days is the same action under another
+    source's date (Yahoo and NSE can differ by a day): it is not stored
+    twice, or the DCF would apply it twice. NSE's date wins over Yahoo's."""
+    import datetime as _dt
+    _ensure_new_columns()
+    if isinstance(ex_date, str):
+        ex_date = _dt.date.fromisoformat(ex_date[:10])
+    t = ticker.upper()
+    with _conn() as conn:
+        with conn.cursor() as cur:
+            cur.execute("""SELECT ex_date, ratio, source, detected_at FROM corporate_splits
+                           WHERE ticker = %s AND ex_date <> %s
+                             AND ex_date BETWEEN %s AND %s""",
+                        (t, ex_date, ex_date - _dt.timedelta(days=SPLIT_SAME_ACTION_DAYS),
+                         ex_date + _dt.timedelta(days=SPLIT_SAME_ACTION_DAYS)))
+            near = cur.fetchone()
+            if near:
+                n_date, n_ratio, n_src, n_at = near
+                if str(source).startswith("NSE") and not str(n_src or "").startswith("NSE"):
+                    cur.execute("DELETE FROM corporate_splits WHERE ticker = %s AND ex_date = %s",
+                                (t, n_date))
+                    cur.execute("""INSERT INTO corporate_splits
+                                       (ticker, ex_date, ratio, source, note, detected_at)
+                                   VALUES (%s, %s, %s, %s, %s, %s)""",
+                                (t, ex_date, float(ratio), source,
+                                 note or f"{n_src} had {n_date} x{n_ratio:g}", n_at))
+                    conn.commit()
+                return False
+            cur.execute("""
+                INSERT INTO corporate_splits (ticker, ex_date, ratio, source, note, detected_at)
+                VALUES (%s, %s, %s, %s, %s, NOW())
+                ON CONFLICT (ticker, ex_date) DO UPDATE SET
+                    ratio = EXCLUDED.ratio, source = EXCLUDED.source, note = EXCLUDED.note
+                WHERE NOT (COALESCE(corporate_splits.source, '') LIKE 'NSE%%'
+                           AND COALESCE(EXCLUDED.source, '') NOT LIKE 'NSE%%')
+                RETURNING (xmax = 0)
+            """, (t, ex_date, float(ratio), source, note))
+            row = cur.fetchone()            # None: an NSE row was kept
+            new = bool(row[0]) if row else False
+        conn.commit()
+    return new
+
+
+def new_splits_since(hours: int = 72) -> int:
+    """How many events were first recorded in the last `hours` (the signature
+    update then rebuilds in full, so older weekly rows move to the new basis)."""
+    try:
+        with _conn() as conn:
+            with conn.cursor() as cur:
+                cur.execute("""SELECT COUNT(*) FROM corporate_splits
+                               WHERE detected_at > NOW() - (%s || ' hours')::interval""", (hours,))
+                return int(cur.fetchone()[0])
+    except psycopg2.errors.UndefinedTable:
+        return 0
+
+
+def splits_after(ticker: str, as_of, market: str = "india", upto=None):
+    """[(ex_date, ratio)] with ex_date strictly after as_of (and on or before
+    `upto` when given), oldest first; [] when none (or no table yet)."""
+    t = ticker.upper()
+    if market.lower() == "india" and not t.endswith(".NS"):
+        t += ".NS"
+    if as_of is None:
+        return []
+    try:
+        with _conn() as conn:
+            with conn.cursor() as cur:
+                cur.execute("""SELECT ex_date, ratio FROM corporate_splits
+                               WHERE ticker = %s AND ex_date > %s
+                                 AND (%s::date IS NULL OR ex_date <= %s::date)
+                               ORDER BY ex_date""",
+                            (t, as_of, upto, upto))
+                return [(r[0], float(r[1])) for r in cur.fetchall()]
+    except psycopg2.errors.UndefinedTable:
+        return []
+
+
+def apply_splits(info: dict, ticker: str, market: str) -> dict:
+    """Share count moved to today's basis (3 Jan 2027, decided with Yllod):
+    multiplied by every split or bonus whose EX-DATE is strictly after the
+    date the count is as of (the balance-sheet date, the cover-page date, or
+    the filing date for a count implied from EPS, which is restated up to
+    the filing), so one already in the count is never applied again.
+    Per-share EPS and book value are divided by the same factor.
+
+    Idempotent: the adjusted count is then as of the latest applied ex-date,
+    so writing this info back to the store (ingest.py) and reading it again
+    adds nothing. The filed count stays in _shares_raw / _shares_raw_as_of."""
+    raw, as_of = info.get("sharesOutstanding"), info.get("_shares_as_of")
+    info.setdefault("_shares_raw", raw)
+    info.setdefault("_shares_raw_as_of", as_of)
+    if not raw or raw <= 0:
+        return info
+    if as_of is None:
+        import datetime as _dt
+        recent = splits_after(ticker, _dt.date.today() - _dt.timedelta(days=550), market)
+        if recent:
+            info["_shares_split_note"] = (
+                f"{len(recent)} split or bonus event(s) since {recent[0][0]}, but the share "
+                f"count has no date (stored before 3 Jan 2027), so none is applied; "
+                f"re-ingest the company")
+        return info
+    ev = splits_after(ticker, as_of, market)
+    if not ev:
+        return info
+    f = 1.0
+    for _d, r in ev:
+        f *= r
+    info["sharesOutstanding"] = raw * f
+    for k in ("trailingEps", "bookValue"):
+        if info.get(k):
+            info[k] = info[k] / f
+    info["_shares_as_of"] = ev[-1][0]
+    info["_shares_split_factor"] = f
+    info["_shares_splits"] = [(str(d), r) for d, r in ev]
+    info["_shares_split_note"] = (
+        f"filed count {raw / 1e7:,.2f} cr ({raw:,.0f}) as of {as_of} x {f:g} for "
+        + ", ".join(f"x{r:g} ex {d}" for d, r in ev))
+    return info
 
 
 def save_half_year(ticker: str, period_end, basis: str, lines: dict,
@@ -988,6 +1197,7 @@ def get_standalone(ticker: str, market: str = "india"):
         return None
     info, inc, bal, cf = _frames_from_rows(company, rows, rows, rows)
     info["_data_source"] = f"standalone ({company.get('data_source')})"
+    _apply_splits_safe(info, t, market)
     return (info, inc, bal, cf, {"updated_at": str(rec.get("updated_at")),
                                  "latest_fy": rec.get("latest_fy"),
                                  "pipeline_build": rec.get("pipeline_build")})
