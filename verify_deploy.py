@@ -39,16 +39,21 @@ FILES = {
     "portfolio.py":           ("PORTFOLIO_BUILD",      "2027-01-03a", "def _plain"),
     "audit_store.py":         ("AUDIT_BUILD",          "2026-12-28a", None),
     "fmp_data_layer.py":      (None,                   None,          "from data_store import apply_splits"),
-    "forecast_check.py":      (None,                   None,          "SEASONAL_GAP"),
+    "forecast_check.py":      (None,                   None,          "CHECK, reviewed: kept"),
     "index.html":             (None,                   None,          "safeFetch"),
     "service_worker.js":      (None,                   None,          "minitradeiq-shell-v3"),
     "bridge_check.py":        (None,                   None,          "bridge"),
     "price_sources.csv":      (None,                   None,          "NSE.NS"),
     "acquisitions.csv":       (None,                   None,          "revenue path grows from"),
+    "forecasts.csv":          (None,                   None,          "reviewed 3 Jan 2027"),
     "dcf_review.csv":         (None,                   None,          "ticker,reviewed_on,verdict"),
     "restated_years.csv":     (None,                   None,          "COALINDIA,2025"),
-    os.path.join(".github", "workflows", "price_rebuild.yml"): (None, None, "signatures, splits]"),
+    os.path.join(".github", "workflows", "price_rebuild.yml"): (None, None, "queue: max"),
     os.path.join(".github", "workflows", "bridge_check.yml"):  (None, None, "bridge_check.py"),
+    # one waiting run per group unless queue: max (3 Jan 2027)
+    os.path.join(".github", "workflows", "nightly_refresh.yml"): (None, None, "queue: max"),
+    os.path.join(".github", "workflows", "full_backfill.yml"):   (None, None, "queue: max"),
+    os.path.join(".github", "workflows", "overnight.yml"):       (None, None, "queue: max"),
 }
 # Blocks pasted INTO main.py (each must be there, at least this build)
 MAIN_BLOCKS = {
