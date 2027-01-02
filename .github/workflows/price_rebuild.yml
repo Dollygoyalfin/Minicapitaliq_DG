@@ -35,6 +35,10 @@ on:
 concurrency:
   group: ${{ inputs.dry_run && inputs.action != 'signatures' && format('price-rebuild-dry-{0}', github.run_id) || 'supabase-writes' }}
   cancel-in-progress: false
+  # queue: max (3 Jan 2027): without it GitHub keeps ONE waiting run per
+  # group and cancels it when another arrives (a backfill waiting behind
+  # another job was cancelled by the next dispatch or the nightly run)
+  queue: max
 
 jobs:
   rebuild:
