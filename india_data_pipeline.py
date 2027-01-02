@@ -19,7 +19,7 @@ Requirements: httpx, pdfplumber (fallback only)
 Env: GROQ_API_KEY (fallback only)
 """
 
-INDIA_PIPELINE_BUILD = "2027-01-02a (half-year balance sheet at 30 Sep from the September integrated filing, on the stored basis: halfyear and halfyear-all commands; 2026-12-31c: restated prior year from restated_years.csv when the integrated filing carries no prior-year column (NSE integrated XBRL has the current year only; COHANCE), same gates; 2026-12-31b: restated prior year from the latest filing's comparative column for companies reshaped by a merger (COHANCE): used when every core line is there and the year really was restated, otherwise the latest year is the first clean year; empty NSE answer says to check the symbol; investments accounted for using the equity method stored: associates and joint ventures, and subsidiaries at cost in standalone statements; asset managers filing in the NBFC format: revenue = fee income, balance sheet built from the filing (all investments to the bridge, operating lines as working capital, no Yahoo balance sheet or years); NBFC-format filers labelled Credit Services or Mortgage Finance are lenders whatever the finance-cost share (SBI Card, IFCI); NSE feed failure stores nothing instead of Yahoo-only data; net revenue for banks and lender NBFCs, interest paid out of revenue and expenses; bank NPAs stored, standalone filing when the consolidated one reports none; bank profit before tax and interest expended stored; no Yahoo years for lenders; SIEMENS from FY2026 and ASTERDM from FY2024, first years of today's business; owners' profit checked against EPS x shares, swapped tags corrected; whole-filing scale errors rescaled when EPS proves them; Yahoo share count when the filings have none; basis rule: consolidated when it covers the latest year and 3+ years; years on the other basis deleted; negative owners' equity not flagged as a data error; old unsourced years deleted after a successful run; bank and insurer book value, profit and revenue tags; no PDF fallback for banks, NBFCs and insurers; parent profit of 0 replaced by total less minority; insurers' 0 dividends stored as not reported; standalone statements for the sum of the parts, kept apart from the main store; dividends paid stored from the cash flow statement; lease payments stored from the cash flow statement; rejected years deleted from the store; UTF-8 output; known year-end changes: ACC and Ambuja from FY2024; no Yahoo fill for a year left out as a short period; year-end month confirmed from the filing; earlier filing used when the latest is missing or empty; parts check only when every part is reported; NSE quote 403 stops after first; integrated filing FY2025+, exact XBRL tags, line-by-line balance sheet, one reporting basis, detailed industry)"
+INDIA_PIPELINE_BUILD = "2027-01-03a (interim balance sheet from the newest quarterly filing that has one (30 Jun for December year ends), with the filing's year-to-date length stored; share count kept only when within 15% of the annual or Yahoo count; 2027-01-02a: half-year balance sheet at 30 Sep from the September integrated filing, on the stored basis: halfyear and halfyear-all commands; 2026-12-31c: restated prior year from restated_years.csv when the integrated filing carries no prior-year column (NSE integrated XBRL has the current year only; COHANCE), same gates; 2026-12-31b: restated prior year from the latest filing's comparative column for companies reshaped by a merger (COHANCE): used when every core line is there and the year really was restated, otherwise the latest year is the first clean year; empty NSE answer says to check the symbol; investments accounted for using the equity method stored: associates and joint ventures, and subsidiaries at cost in standalone statements; asset managers filing in the NBFC format: revenue = fee income, balance sheet built from the filing (all investments to the bridge, operating lines as working capital, no Yahoo balance sheet or years); NBFC-format filers labelled Credit Services or Mortgage Finance are lenders whatever the finance-cost share (SBI Card, IFCI); NSE feed failure stores nothing instead of Yahoo-only data; net revenue for banks and lender NBFCs, interest paid out of revenue and expenses; bank NPAs stored, standalone filing when the consolidated one reports none; bank profit before tax and interest expended stored; no Yahoo years for lenders; SIEMENS from FY2026 and ASTERDM from FY2024, first years of today's business; owners' profit checked against EPS x shares, swapped tags corrected; whole-filing scale errors rescaled when EPS proves them; Yahoo share count when the filings have none; basis rule: consolidated when it covers the latest year and 3+ years; years on the other basis deleted; negative owners' equity not flagged as a data error; old unsourced years deleted after a successful run; bank and insurer book value, profit and revenue tags; no PDF fallback for banks, NBFCs and insurers; parent profit of 0 replaced by total less minority; insurers' 0 dividends stored as not reported; standalone statements for the sum of the parts, kept apart from the main store; dividends paid stored from the cash flow statement; lease payments stored from the cash flow statement; rejected years deleted from the store; UTF-8 output; known year-end changes: ACC and Ambuja from FY2024; no Yahoo fill for a year left out as a short period; year-end month confirmed from the filing; earlier filing used when the latest is missing or empty; parts check only when every part is reported; NSE quote 403 stops after first; integrated filing FY2025+, exact XBRL tags, line-by-line balance sheet, one reporting basis, detailed industry)"
 
 import os
 import io
@@ -2192,8 +2192,11 @@ HALF_YEAR_LINES = (
 
 
 def half_year_filings(symbol: str) -> list:
-    """September-quarter integrated filings: [(period_end, basis, xbrl url,
-    filed timestamp)], newest first."""
+    """Quarterly integrated filings (every quarter end, 3 Jan 2027; was 30
+    Sep only): [(period_end, basis, xbrl url, filed timestamp)], newest
+    first. Which of them carries a balance sheet depends on the company's
+    year end (30 Sep for March, 30 Jun for December); ingest_half_year reads
+    the newest that does."""
     from urllib.parse import urlencode
     params = {"index": "equities", "type": "Integrated Filing- Financials",
               "page": 1, "size": 100, "symbol": symbol}
@@ -2205,7 +2208,7 @@ def half_year_filings(symbol: str) -> list:
         if not _is_xbrl_url(r.get("xbrl")):
             continue
         d = _parse_date(str(r.get("qe_Date", "")))
-        if d and d.month == 9 and d.day == 30:
+        if d and (d.month, d.day) in ((3, 31), (6, 30), (9, 30), (12, 31)):
             out.append((d, _basis_of(r.get("consolidated")), r["xbrl"].strip(),
                         _row_ts(r.get("broadcast_Date") or r.get("creation_Date")
                                 or r.get("revised_Date"))))
@@ -2225,39 +2228,92 @@ def read_half_year(xml_bytes: bytes, period_end: date) -> dict:
             "missing": [k for k in need if k not in lines]}
 
 
+HALF_YEAR_SHARE_TOL = 0.15      # Yllod, 2 Jan 2027
+HALF_YEAR_MAX_TRIES = 3         # newest quarterly filings read per company
+
+
+def check_half_year_shares(shares, annual, yahoo_fn):
+    """(shares or None, note). The interim count is kept when within 15% of
+    the annual count or of Yahoo's current count (Yahoo asked only when the
+    annual count does not agree). A count off by more from both is a
+    misread (paid-up capital or face value in the wrong scale: BAJAJFINSV
+    0.01 cr, GODREJPROP 1.00 cr on 2 Jan 2027) and is not stored, so the DCF
+    keeps the annual count. A real bonus or split since the year end moves
+    Yahoo's count too, so it passes."""
+    if not shares or shares <= 0:
+        return None, "no share count in the filing"
+    if annual and abs(shares / annual - 1) <= HALF_YEAR_SHARE_TOL:
+        return shares, None
+    yh = None
+    try:
+        yh = yahoo_fn()
+    except Exception:
+        yh = None
+    if yh and abs(shares / yh - 1) <= HALF_YEAR_SHARE_TOL:
+        return shares, None
+    ref = "; ".join(x for x in (f"annual {annual / 1e7:,.2f} cr" if annual else "",
+                                f"Yahoo {yh / 1e7:,.2f} cr" if yh else "") if x) or "no reference count"
+    return None, (f"filing gives {shares / 1e7:,.2f} cr shares, more than "
+                  f"{HALF_YEAR_SHARE_TOL:.0%} from {ref}: not stored, annual count kept")
+
+
 def ingest_half_year(symbol: str, basis: str = None, dry_run: bool = False):
-    """Latest September balance sheet on the company's stored basis. Returns
-    a one-line report; saves unless dry_run."""
+    """Latest interim balance sheet on the company's stored basis: the
+    newest quarterly filing (of the last HALF_YEAR_MAX_TRIES) that holds a
+    balance sheet and covers part of a year (30 Sep for March year ends,
+    30 Jun for December year ends). Stores the year-to-date length and a
+    checked share count. Returns a one-line report; saves unless dry_run."""
     sym = symbol.upper().replace(".NS", "")
-    if basis is None:
-        try:
-            import data_store as _ds
-            got = _ds.get_from_store(sym, "india")
-            fb = (got[0].get("_filing_basis") or {}) if got else {}
+    annual = None
+    try:
+        import data_store as _ds
+        got = _ds.get_from_store(sym, "india")
+        info0 = got[0] if got else {}
+        annual = info0.get("sharesOutstanding")
+        if basis is None:
+            fb = info0.get("_filing_basis") or {}
             latest = max(fb) if fb else None
             basis = (str(fb.get(latest) or "").lower().split("(")[0].strip() or None) if latest else None
-        except Exception:
-            basis = None
+    except Exception:
+        pass
     if basis not in ("consolidated", "standalone"):
         return f"{sym}: no stored annual basis, skipped"
     cands = [c for c in half_year_filings(sym) if c[1] == basis]
     if not cands:
-        return f"{sym}: no {basis} September filing on NSE"
-    d, _b, url, _ts = cands[0]
-    got = read_half_year(_nse_get(url).content, d)
-    if not got["lines"]:
-        return f"{sym}: {basis} filing for {d} has no balance sheet at {d}"
+        return f"{sym}: no {basis} quarterly filing on NSE"
+    tried = []
+    for d, _b, url, _ts in cands[:HALF_YEAR_MAX_TRIES]:
+        xml = _nse_get(url).content
+        ytd = xbrl_duration_days(xml)
+        if ytd is not None and ytd >= 350:
+            tried.append(f"{d} covers a full year")
+            continue
+        got = read_half_year(xml, d)
+        if not got["lines"].get("total_equity"):
+            tried.append(f"{d} has no balance sheet")
+            continue
+        if ytd is None:
+            tried.append(f"{d} gives no year-to-date dates")
+            continue
+        break
+    else:
+        return f"{sym}: no interim balance sheet in the latest {basis} filings ({'; '.join(tried)})"
+    shares, note = check_half_year_shares(got["shares"], annual,
+                                          lambda: _yahoo_share_count(sym + ".NS"))
     if not dry_run:
         import data_store as _ds
-        _ds.save_half_year(sym, d, basis, got["lines"], got["shares"], url,
-                           INDIA_PIPELINE_BUILD[:11])
+        _ds.save_half_year(sym, d, basis, got["lines"], shares, url,
+                           INDIA_PIPELINE_BUILD[:11], ytd_days=int(ytd), shares_note=note)
     L = got["lines"]
     cr = lambda k: (f"{L[k] / 1e7:,.0f}" if k in L else "-")
-    return (f"{sym}: {basis} {d}: shares {got['shares'] / 1e7:,.2f} cr, " if got["shares"] else
-            f"{sym}: {basis} {d}: shares -, ") + \
-           (f"cash {cr('cash')}, debt {cr('total_debt')}, minority {cr('minority_interest')}, "
+    months = round(ytd / 30.44)
+    return (f"{sym}: {basis} {d} ({months} months into the year): "
+            + (f"shares {shares / 1e7:,.2f} cr, " if shares else "shares -, ")
+            + f"cash {cr('cash')}, debt {cr('total_debt')}, minority {cr('minority_interest')}, "
             f"equity {cr('total_equity')} (Rs cr)"
             + (f"; missing {', '.join(got['missing'])}" if got["missing"] else "")
+            + (f"; SHARES: {note}" if note and got["shares"] else "")
+            + (f"; skipped {'; '.join(tried)}" if tried else "")
             + ("  [dry run, nothing written]" if dry_run else ""))
 
 
@@ -2278,15 +2334,20 @@ if __name__ == "__main__":
               + (" | dry run" if dry else ""))
         ok = 0
         for i, sym in enumerate(syms, 1):
-            try:
-                line = ingest_half_year(sym, dry_run=dry)
-                ok += (": shares " in line)
-            except Exception as e:
-                line = f"{sym}: FAILED ({str(e)[:100]})"
+            line = None
+            for _attempt in (1, 2):           # a dropped database connection
+                try:                          # is retried once (LODHA, 2 Jan)
+                    line = ingest_half_year(sym, dry_run=dry)
+                    break
+                except Exception as e:
+                    line = f"{sym}: FAILED ({str(e)[:100]})"
+                    if _attempt == 1:
+                        time.sleep(5)
+            ok += (" months into the year)" in line)
             print(f"  {line}")
             sys.stderr.write(f"  half-year {i}/{len(syms)} {sym}\n")
             time.sleep(1.0)
-        print(f"Half-year balance sheets: {ok} of {len(syms)} read")
+        print(f"Interim balance sheets: {ok} of {len(syms)} read")
         sys.exit(0)
     sym = sys.argv[1] if len(sys.argv) > 1 else "RELIANCE"
     print(f"Fetching annual filings for {sym}...")
