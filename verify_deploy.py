@@ -19,13 +19,13 @@ if hasattr(sys.stdout, "reconfigure"):
 
 # file: (stamp variable, minimum build, marker text that today's version has)
 FILES = {
-    "main.py":                ("DCF_BUILD",            "2027-01-03a", "def _interim_record"),
-    "price_refresh.py":       ("PRICE_BUILD",          "2027-01-01j", "def _dividend_adjusted"),
-    "data_store.py":          (None,                   None,          "ytd_days"),
-    "signature_engine.py":    ("SIGNATURE_BUILD",      "2027-01-03a", "last_in_week"),
+    "main.py":                ("DCF_BUILD",            "2027-01-03b", "def _splits_since"),
+    "price_refresh.py":       ("PRICE_BUILD",          "2027-01-03b", "def _nse_split_events"),
+    "data_store.py":          (None,                   None,          "def apply_splits"),
+    "signature_engine.py":    ("SIGNATURE_BUILD",      "2027-01-03b", "new_splits_since"),
     "signal_journal.py":      ("JOURNAL_BUILD",        "2027-01-01",  "by_ticker"),
-    "sec_edgar_layer.py":     ("SEC_LAYER_BUILD",      "2027-01-02a", "InterestPaidNet"),
-    "india_data_pipeline.py": ("INDIA_PIPELINE_BUILD", "2027-01-03a", "def check_half_year_shares"),
+    "sec_edgar_layer.py":     ("SEC_LAYER_BUILD",      "2027-01-03a", "def implied_shares"),
+    "india_data_pipeline.py": ("INDIA_PIPELINE_BUILD", "2027-01-03c", "shares_as_of"),
     "paper_portfolio.py":     ("PAPER_BUILD",          "2027-01-03a", "def _week_aligned"),
     "ingest.py":              (None,                   None,          "from price_refresh import rebuild_market"),
     "archive_tickers.py":     (None,                   None,          "def _column_types"),
@@ -38,7 +38,8 @@ FILES = {
     "us_events_engine.py":    ("US_EVENTS_BUILD",      "2026-07-27a", None),
     "portfolio.py":           ("PORTFOLIO_BUILD",      "2027-01-03a", "def _plain"),
     "audit_store.py":         ("AUDIT_BUILD",          "2026-12-28a", None),
-    "fmp_data_layer.py":      (None,                   None,          "_ingest_budget_available"),
+    "fmp_data_layer.py":      (None,                   None,          "from data_store import apply_splits"),
+    "forecast_check.py":      (None,                   None,          "def judge"),
     "index.html":             (None,                   None,          "safeFetch"),
     "service_worker.js":      (None,                   None,          "minitradeiq-shell-v3"),
     "bridge_check.py":        (None,                   None,          "bridge"),
@@ -46,12 +47,12 @@ FILES = {
     "acquisitions.csv":       (None,                   None,          "revenue path grows from"),
     "dcf_review.csv":         (None,                   None,          "ticker,reviewed_on,verdict"),
     "restated_years.csv":     (None,                   None,          "COHANCE"),
-    os.path.join(".github", "workflows", "price_rebuild.yml"): (None, None, "SIGNATURE_BUILD"),
+    os.path.join(".github", "workflows", "price_rebuild.yml"): (None, None, "signatures, splits]"),
     os.path.join(".github", "workflows", "bridge_check.yml"):  (None, None, "bridge_check.py"),
 }
 # Blocks pasted INTO main.py (each must be there, at least this build)
 MAIN_BLOCKS = {
-    "DCF_BUILD": "2027-01-03a", "SOTP_BUILD": "2026-12-31b", "RIM_BUILD": "2027-01-03a",
+    "DCF_BUILD": "2027-01-03b", "SOTP_BUILD": "2026-12-31b", "RIM_BUILD": "2027-01-03b",
     "GATE_BUILD": "2026-10-08", "VALUATION_BUILD": "2026-07-27c", "MARKET_INPUTS_BUILD": "2026-12-13",
     "AI_VERDICT_BUILD": "2026-09-26", "CALENDAR_ENDPOINTS_BUILD": "2026-09-27",
     "COMMODITY_BUILD": "2026-07-27b", "IPO_BUILD": "2026-07-27",
