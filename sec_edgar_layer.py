@@ -20,7 +20,7 @@ Usage:
     info, income_df, balance_df, cashflow_df = get_sec_company_data("AAPL")
 """
 
-SEC_LAYER_BUILD = "2027-01-02a (interest paid from the cash flow statement fills a year without a tagged interest expense, for filers that tag it in other years (NVR 2025); 2027-01-01a: pre-tax income rebuilt from net income + tax when no pre-tax line is tagged; cost of goods excluding D&A read, with D&A added to total expenses when the identity shows it sits outside operating expenses (CASY); 2026-12-28g: a bank's Revenues line judged as a whole against the net series, so real growth is kept: Robinhood, Schwab 2020, VICI; bank revenue on one definition, net interest income + non-interest income: the reported net revenue line first, then the net components, a Revenues line only when it is not the gross sum; gap-fill nearest year first; industry revenue preferred when the standard series misses recent years; no SEC revenue for the latest year raises so the fallback source is used; years ending in the first week of January belong to the year before; SYY read from its predecessor CIK until the new parent files a 10-K; bank revenue needs both interest and non-interest income; dividends paid stored; current marketable securities as current investments, out of working capital; Yahoo detailed industry stored at ingest; per-year tag merge; pretax-based expense fallback; debt double count fixed)"
+SEC_LAYER_BUILD = "2027-01-03a (share count: every class on the latest cover-page date summed (one filing), checked against profit / basic EPS on one basis (to common after preferred, else continuing operations); replaced by the implied count beyond 5%, noted from 3%; its as-of date kept for splits after it (Mastercard: 122.5 million stored against about 865 million Class A); 2027-01-02a: interest paid from the cash flow statement fills a year without a tagged interest expense, for filers that tag it in other years (NVR 2025); 2027-01-01a: pre-tax income rebuilt from net income + tax when no pre-tax line is tagged; cost of goods excluding D&A read, with D&A added to total expenses when the identity shows it sits outside operating expenses (CASY); 2026-12-28g: a bank's Revenues line judged as a whole against the net series, so real growth is kept: Robinhood, Schwab 2020, VICI; bank revenue on one definition, net interest income + non-interest income: the reported net revenue line first, then the net components, a Revenues line only when it is not the gross sum; gap-fill nearest year first; industry revenue preferred when the standard series misses recent years; no SEC revenue for the latest year raises so the fallback source is used; years ending in the first week of January belong to the year before; SYY read from its predecessor CIK until the new parent files a 10-K; bank revenue needs both interest and non-interest income; dividends paid stored; current marketable securities as current investments, out of working capital; Yahoo detailed industry stored at ingest; per-year tag merge; pretax-based expense fallback; debt double count fixed)"
 
 
 import time
@@ -1315,7 +1315,9 @@ def get_sec_company_data(ticker: str):
     equity_latest = latest(balance_df, "Total Stockholders Equity")
 
     # Shares outstanding from SEC (dei taxonomy)
-    shares = _get_shares_outstanding(facts)
+    shares, shares_as_of, shares_note = _get_shares_outstanding(facts, with_detail=True)
+    if shares_note:
+        print(f"  {ticker}: shares: {shares_note}")
 
     # Sector from SEC submissions (SIC code) - needed for Relative Valuation
     sector = "Unknown"
@@ -1338,6 +1340,8 @@ def get_sec_company_data(ticker: str):
         "totalCash":          total_cash,
         "netIncome":          latest(income_df, "Net Income"),
         "sharesOutstanding":  shares,
+        "_shares_as_of":      shares_as_of,
+        "_shares_note":       shares_note,
         # Price fields - filled by _enrich_with_price() below
         "currentPrice":       None,
         "regularMarketPrice": None,
@@ -1404,45 +1408,136 @@ def _us_yahoo_industry(ticker: str):
         return None
 
 
-def _get_shares_outstanding(facts: dict):
-    """Get shares outstanding from SEC dei taxonomy or us-gaap."""
+SHARE_CHECK_NOTE = 0.03      # Yllod, 2 Jan 2027: variance below this is ordinary
+SHARE_CHECK_REPLACE = 0.05   # (buybacks, period end vs weighted average); above
+                             # this the cover-page count is not used
+
+
+def _annual_fact(us_gaap: dict, tag: str, unit_prefix: str):
+    """{fiscal year end: (value, filed)} for full-year 10-K / 20-F facts of one tag,
+    the latest filing's value when a year was filed more than once."""
+    out = {}
+    node = us_gaap.get(tag) or {}
+    for unit, rows in (node.get("units") or {}).items():
+        if not unit.startswith(unit_prefix):
+            continue
+        for x in rows:
+            if x.get("val") is None or not str(x.get("form", "")).startswith(("10-K", "20-F")):
+                continue
+            st, en = x.get("start"), x.get("end")
+            if not (st and en):
+                continue
+            try:
+                from datetime import date as _d
+                days = (_d.fromisoformat(en) - _d.fromisoformat(st)).days
+            except ValueError:
+                continue
+            if not 350 <= days <= 380:
+                continue
+            prev = out.get(en)
+            if prev is None or str(x.get("filed", "")) >= prev[1]:
+                out[en] = (float(x["val"]), str(x.get("filed", "")))
+    return out                           # {end: (value, filed date)}
+
+
+def implied_shares(us_gaap: dict):
+    """(shares, as-of date, basis) = profit / basic EPS for the latest
+    full year, numerator and EPS on ONE basis: to common shareholders (after
+    preferred dividends, discontinued operations included on both sides),
+    else continuing operations on both sides, else net income / EPS (may be
+    off by preferred dividends). None when EPS is too small to divide by.
+    The as-of date is the FILING date, not the year end: EPS is restated for
+    a split or bonus that happens after the year end but before the accounts
+    are issued (ASC 260), so a split between the two is already in it."""
+    pairs = (("NetIncomeLossAvailableToCommonStockholdersBasic", "EarningsPerShareBasic",
+              "profit to common / basic EPS"),
+             ("IncomeLossFromContinuingOperations", "IncomeLossFromContinuingOperationsPerBasicShare",
+              "continuing profit / continuing basic EPS"),
+             ("NetIncomeLoss", "EarningsPerShareBasic",
+              "net income / basic EPS (may include preferred dividends)"))
+    for num_tag, eps_tag, basis in pairs:
+        num = _annual_fact(us_gaap, num_tag, "USD")
+        eps = _annual_fact(us_gaap, eps_tag, "USD")
+        common = sorted(set(num) & set(eps), reverse=True)
+        if not common:
+            continue
+        en = common[0]
+        (n, _f1), (e, f2) = num[en], eps[en]
+        if abs(e) < 0.05 or not n:
+            return None, en, f"{basis}: EPS {e} too small to divide by"
+        return abs(n / e), (f2 or en), f"{basis}, FY ending {en}"
+    return None, None, "no profit and EPS pair for the same year"
+
+
+def _cover_page_shares(facts: dict):
+    """(total shares, as-of date) from dei EntityCommonStockSharesOutstanding:
+    every class reported for the latest date, from one filing, summed.
+    SEC's company facts drop the class, so a two-class company (Mastercard
+    A and B, Alphabet A, B and C) shows several values on one date; taking
+    any single one of them undercounts."""
     dei = facts.get("facts", {}).get("dei", {})
-    for tag in ["EntityCommonStockSharesOutstanding"]:
-        if tag in dei:
-            units = dei[tag].get("units", {})
-            shares_data = units.get("shares", [])
-            if shares_data:
-                # Most recent value
-                latest = sorted(shares_data, key=lambda x: x.get("end", ""), reverse=True)
-                for item in latest:
-                    if item.get("val"):
-                        return float(item["val"])
+    rows = [x for x in ((dei.get("EntityCommonStockSharesOutstanding") or {})
+                        .get("units", {}).get("shares", [])) if x.get("val") and x.get("end")]
+    if not rows:
+        return None, None
+    end = max(x["end"] for x in rows)
+    same = [x for x in rows if x["end"] == end]
+    last_filed = max(str(x.get("filed", "")) for x in same)
+    one = [x for x in same if str(x.get("filed", "")) == last_filed]
+    accn = one[0].get("accn")
+    one = [x for x in one if x.get("accn") == accn]
+    vals = sorted({float(x["val"]) for x in one})
+    return sum(vals), end
 
-    # Fallback 1: us-gaap instant share counts
+
+def _get_shares_outstanding(facts: dict, with_detail: bool = False):
+    """Shares outstanding (3 Jan 2027). Cover-page count (all classes summed)
+    checked against profit / basic EPS for the latest full year; beyond 5%
+    the implied count is used. with_detail=True returns (shares, as-of date,
+    note)."""
     us_gaap = facts.get("facts", {}).get("us-gaap", {})
-    for tag in ["CommonStockSharesOutstanding", "CommonStockSharesIssued"]:
-        if tag in us_gaap:
-            units = us_gaap[tag].get("units", {})
-            shares_data = units.get("shares", [])
-            if shares_data:
-                latest = sorted(shares_data, key=lambda x: x.get("end", ""), reverse=True)
-                for item in latest:
-                    if item.get("val"):
-                        return float(item["val"])
-
-    # Fallback 2: weighted-average shares (every filer reports this; handles
-    # dual-class companies like META where dei share counts don't resolve)
-    for tag in ["WeightedAverageNumberOfSharesOutstandingBasic",
-                "WeightedAverageNumberOfDilutedSharesOutstanding"]:
-        if tag in us_gaap:
-            units = us_gaap[tag].get("units", {})
-            shares_data = units.get("shares", [])
-            annual = [x for x in shares_data
-                      if str(x.get("form", "")).startswith(("10-K", "20-F")) and x.get("val")]
-            if annual:
-                latest = sorted(annual, key=lambda x: x.get("end", ""), reverse=True)
-                return float(latest[0]["val"])
-    return None
+    shares, as_of, note = None, None, None
+    cover, cover_date = _cover_page_shares(facts)
+    imp, imp_end, imp_basis = implied_shares(us_gaap)
+    if cover:
+        shares, as_of = cover, cover_date
+        if imp:
+            gap = cover / imp - 1
+            if abs(gap) > SHARE_CHECK_REPLACE:
+                shares, as_of = imp, imp_end
+                note = (f"cover-page count {cover:,.0f} ({cover_date}) is {gap:+.1%} from "
+                        f"{imp_basis} {imp:,.0f}: implied count used (as of filing {imp_end})")
+            elif abs(gap) > SHARE_CHECK_NOTE:
+                note = (f"cover-page count {cover:,.0f} is {gap:+.1%} from {imp_basis} "
+                        f"{imp:,.0f}: kept (within 5%)")
+    if shares is None:
+        # us-gaap instant counts, then the implied count, then weighted average
+        for tag in ["CommonStockSharesOutstanding", "CommonStockSharesIssued"]:
+            rows = [x for x in ((us_gaap.get(tag) or {}).get("units", {}).get("shares", []))
+                    if x.get("val") and x.get("end")]
+            if rows:
+                x = max(rows, key=lambda r: (r["end"], str(r.get("filed", ""))))
+                shares, as_of = float(x["val"]), x["end"]
+                break
+        if shares and imp and abs(shares / imp - 1) > SHARE_CHECK_REPLACE:
+            note = (f"balance-sheet count {shares:,.0f} is {shares / imp - 1:+.1%} from "
+                    f"{imp_basis}: implied count used")
+            shares, as_of = imp, imp_end
+        if shares is None and imp:
+            shares, as_of, note = imp, imp_end, f"no share count tag: {imp_basis}"
+    if shares is None:
+        for tag in ["WeightedAverageNumberOfSharesOutstandingBasic",
+                    "WeightedAverageNumberOfDilutedSharesOutstanding"]:
+            wa = _annual_fact(us_gaap, tag, "shares")
+            if wa:
+                en = max(wa)
+                # restated for splits up to the filing, like EPS
+                shares, as_of = wa[en][0], (wa[en][1] or en)
+                note = f"weighted average ({tag}, FY ending {en})"
+                break
+    if with_detail:
+        return shares, as_of, note
+    return shares
 
 
 def _enrich_with_price(ticker: str, info: dict) -> dict:
