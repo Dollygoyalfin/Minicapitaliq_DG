@@ -77,7 +77,7 @@ if hasattr(sys.stdout, "reconfigure"):
 
 from data_store import _conn
 
-PAPER_BUILD = ("2027-01-02b (a stock above the upside limit with a current genuine review in dcf_review.csv passes, as on the digest; 2027-01-02a: new books leave out DCF upside above +100%; 2026-12-31c (Nifty 50 TRI answer read when single-quoted, and quoted in the log when unreadable; 2026-12-31b: new books charge itemised Indian costs: zero "
+PAPER_BUILD = ("2027-01-03a (a held stock whose latest DCF is Not Rated fails the DCF test as not rated, as on the shortlist; 2027-01-02b: a stock above the upside limit with a current genuine review in dcf_review.csv passes, as on the digest; 2027-01-02a: new books leave out DCF upside above +100%; 2026-12-31c (Nifty 50 TRI answer read when single-quoted, and quoted in the log when unreadable; 2026-12-31b: new books charge itemised Indian costs: zero "
                "brokerage on delivery, STT, stamp duty, exchange, SEBI and IPFT fees, "
                "GST, DP charge per sale, slippage; dividends credited on the ex-date "
                "in every book; time-weighted return, XIRR of the money in trades and "
@@ -612,7 +612,7 @@ def why_not_kept(cur, ticker, R, rank_of, entry):
     if not fresh:
         if _rule(R, "require_dcf"):
             failed.append(f"no DCF in the last {DCF_MAX_AGE_DAYS} days")
-    elif d[1] is None:
+    elif d[1] is None or d[3] == "Not Rated":
         failed.append(f"DCF not rated ({d[3]})")
     elif d[1] < R["min_dcf_upside"]:
         failed.append(f"DCF upside {d[1]:+.0f}% below the {R['min_dcf_upside']:+.0f}% minimum")
@@ -1058,9 +1058,24 @@ def _universe_prices(cur, market, start, end):
     return pd.DataFrame(rows, columns=["ticker", "date", "price"])
 
 
+def _week_aligned(df):
+    """Signature rows are each stock's last trading day of the week (3 Jan
+    2027), so one week can hold several dates (Thursday in a holiday week,
+    Tuesday for a stock suspended mid-week). Put every row on its week's
+    latest date before lining stocks up, so a stock is never missing from a
+    week just because its row sits on another day."""
+    import pandas as pd
+    df = df.copy()
+    d = pd.to_datetime(df["date"])
+    wk = d - pd.to_timedelta(d.dt.weekday, unit="D")
+    df["date"] = d.groupby(wk).transform("max").dt.date
+    return df
+
+
 def equal_weight_return(df, start):
     """Pure function. df has ticker/date/price. The base is the last bar on
     or before `start` - the price the market stood at when the book began."""
+    df = _week_aligned(df)
     wide = df.pivot_table(index="date", columns="ticker", values="price",
                           aggfunc="last").sort_index()
     if wide.empty:
@@ -1078,6 +1093,7 @@ def equal_weight_return(df, start):
 def equal_weight_index(df):
     """Pure function. {date: index level} of the equal-weight index, from the
     mean of per-stock weekly returns."""
+    df = _week_aligned(df)
     wide = df.pivot_table(index="date", columns="ticker", values="price",
                           aggfunc="last").sort_index()
     if wide.empty:
