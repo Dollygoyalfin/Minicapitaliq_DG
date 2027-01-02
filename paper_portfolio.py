@@ -60,7 +60,8 @@ Usage:
     python paper_portfolio.py trades [--book NAME]
     python paper_portfolio.py new-book NAME       # start a book under new rules
     python paper_portfolio.py reset NAME          # only if nothing has filled yet
-    python paper_portfolio.py tri-update          # store Nifty 50 TRI closes (niftyindices.com)
+    python paper_portfolio.py tri-update          # store Nifty 50 TRI closes (niftyindices.com),
+                                                  # and the approximate TRI from NSE's daily index file
 """
 
 import sys
@@ -77,7 +78,7 @@ if hasattr(sys.stdout, "reconfigure"):
 
 from data_store import _conn
 
-PAPER_BUILD = ("2027-01-03a (a held stock whose latest DCF is Not Rated fails the DCF test as not rated, as on the shortlist; 2027-01-02b: a stock above the upside limit with a current genuine review in dcf_review.csv passes, as on the digest; 2027-01-02a: new books leave out DCF upside above +100%; 2026-12-31c (Nifty 50 TRI answer read when single-quoted, and quoted in the log when unreadable; 2026-12-31b: new books charge itemised Indian costs: zero "
+PAPER_BUILD = ("2027-01-03b (approximate Nifty 50 TRI from NSE's daily index file when the official TRI is not stored: closing value x (1 + dividend yield x days / 365), stored as NIFTY 50 TRI_APPROX and labelled approximate in the report (Yllod, 2 Jan 2027); 2027-01-03a: a held stock whose latest DCF is Not Rated fails the DCF test as not rated, as on the shortlist; 2027-01-02b: a stock above the upside limit with a current genuine review in dcf_review.csv passes, as on the digest; 2027-01-02a: new books leave out DCF upside above +100%; 2026-12-31c (Nifty 50 TRI answer read when single-quoted, and quoted in the log when unreadable; 2026-12-31b: new books charge itemised Indian costs: zero "
                "brokerage on delivery, STT, stamp duty, exchange, SEBI and IPFT fees, "
                "GST, DP charge per sale, slippage; dividends credited on the ex-date "
                "in every book; time-weighted return, XIRR of the money in trades and "
@@ -197,6 +198,15 @@ def init_tables():
                     index_name TEXT NOT NULL,
                     date       DATE NOT NULL,
                     tri        DOUBLE PRECISION NOT NULL,
+                    PRIMARY KEY (index_name, date)
+                );
+                -- 2 Jan 2027: NSE daily index file (closing value, dividend
+                -- yield), the inputs of the approximate TRI
+                CREATE TABLE IF NOT EXISTS index_daily (
+                    index_name TEXT NOT NULL,
+                    date       DATE NOT NULL,
+                    close      DOUBLE PRECISION NOT NULL,
+                    div_yield  DOUBLE PRECISION,
                     PRIMARY KEY (index_name, date)
                 );
             """)
@@ -1021,22 +1031,172 @@ def update_tri():
     return n
 
 
-def tri_return(cur, start, end, max_gap_days=7):
+# ── Approximate TRI (Yllod, 2 Jan 2027) ─────────────────────────────────────
+# niftyindices blocks cloud servers and, from the laptop, still answered with
+# a page instead of data. NSE's own daily file of every index
+# (ind_close_all_DDMMYYYY.csv on nsearchives, as the bhavcopy) carries the
+# closing value and the dividend yield, so:
+#   TRI(t) = TRI(t-1) x [ P(t) / P(t-1) + y(t-1) / 100 x days / 365 ]
+# y = NSE's dividend yield, a trailing 12-month figure in %, accrued by
+# CALENDAR days over 365: one year of accrual then adds exactly one year's
+# yield whatever the number of trading days (India has about 246-250, so
+# dividing by 252 per trading day would fall about 2% of the yield short a
+# year) and weekends and holidays carry their share. The real TRI reinvests
+# each dividend on its ex-date; spreading it evenly moves the timing within
+# the year, not the total. Stored apart (NIFTY 50 TRI_APPROX) so the official
+# series can replace it; the report says which one it used.
+TRI_APPROX_INDEX = "NIFTY 50 TRI_APPROX"
+IND_FILE_NAME = "Nifty 50"
+IND_FILE_URL = "https://nsearchives.nseindia.com/content/indices/ind_close_all_{d:%d%m%Y}.csv"
+
+
+def parse_ind_close_all(raw: bytes, index_name: str = IND_FILE_NAME):
+    """Pure function. NSE's daily index file -> (date, close, dividend yield %)
+    for one index, or None when it is not in the file. Columns found by name
+    (Index Name, Index Date, Closing Index Value, Div Yield); a yield of "-"
+    or blank reads as None."""
+    import csv as _csv, io as _io
+    from datetime import datetime as _dtm
+    text = raw.decode("utf-8-sig", errors="replace")
+    rd = _csv.DictReader(_io.StringIO(text))
+    cols = {(c or "").strip().lower(): c for c in (rd.fieldnames or [])}
+    def col(*keys):
+        for k, c in cols.items():
+            if all(x in k for x in keys):
+                return c
+        return None
+    c_name, c_date = col("index", "name"), col("index", "date")
+    c_close, c_dy = col("closing"), col("div", "yield")
+    if not (c_name and c_date and c_close):
+        raise ValueError(f"unrecognised index file columns: {list(cols)[:8]}")
+    for r in rd:
+        if (r.get(c_name) or "").strip().lower() != index_name.lower():
+            continue
+        ds = (r.get(c_date) or "").strip()
+        d = None
+        for fmt in ("%d-%m-%Y", "%d-%b-%Y", "%d/%m/%Y", "%Y-%m-%d", "%d-%B-%Y"):
+            try:
+                d = _dtm.strptime(ds, fmt).date()
+                break
+            except ValueError:
+                continue
+        try:
+            close = float(str(r.get(c_close)).replace(",", ""))
+        except (TypeError, ValueError):
+            return None
+        try:
+            dy = float(str(r.get(c_dy)).replace(",", "")) if c_dy else None
+        except (TypeError, ValueError):
+            dy = None
+        return (d, close, dy) if d and close > 0 else None
+    return None
+
+
+def approx_tri_series(rows):
+    """Pure function. [(date, close, dividend yield %)] in any order ->
+    [(date, approximate TRI)], starting at the first close. A missing yield
+    adds nothing for that stretch (said by the caller)."""
+    rows = sorted(r for r in rows if r[1] and r[1] > 0)
+    out = []
+    for i, (d, p, y) in enumerate(rows):
+        if i == 0:
+            tri = p
+        else:
+            d0, p0, y0 = rows[i - 1]
+            tri = tri * (p / p0 + ((y0 or 0.0) / 100.0) * (d - d0).days / 365.0)
+        out.append((d, tri))
+    return out
+
+
+def update_tri_approx(max_days=400):
+    """Fetch NSE's daily index file for every weekday after the last one
+    stored (from 14 days before the oldest book on the first run), store the
+    Nifty 50 close and yield, then rebuild the approximate TRI from all
+    stored days. A holiday has no file (skipped); every weekday failing
+    means NSE is unreachable (reported)."""
+    import time
+    init_tables()
+    from india_data_pipeline import _nse_get
+    conn = _conn()
+    try:
+        with conn.cursor() as cur:
+            cur.execute("SELECT MIN(start_date) FROM paper_books")
+            first = cur.fetchone()[0] or date.today() - timedelta(days=365)
+            cur.execute("SELECT MAX(date) FROM index_daily WHERE index_name=%s", (IND_FILE_NAME,))
+            have = cur.fetchone()[0]
+            start = (have + timedelta(days=1)) if have else first - timedelta(days=14)
+            days = [start + timedelta(days=i) for i in range(min((date.today() - start).days + 1, max_days))
+                    if (start + timedelta(days=i)).weekday() < 5]
+            got, missing, errors = 0, 0, []
+            for d in days:
+                try:
+                    row = parse_ind_close_all(_nse_get(IND_FILE_URL.format(d=d), retries=1).content)
+                except Exception as e:
+                    missing += 1
+                    if len(errors) < 2:
+                        errors.append(f"{d}: {str(e)[:80]}")
+                    continue
+                if not row:
+                    missing += 1
+                    continue
+                fd, close, dy = row
+                if fd != d:
+                    errors.append(f"{d}: file dated {fd}, not stored")
+                    continue
+                cur.execute("""INSERT INTO index_daily (index_name, date, close, div_yield)
+                               VALUES (%s,%s,%s,%s) ON CONFLICT (index_name, date)
+                               DO UPDATE SET close=EXCLUDED.close, div_yield=EXCLUDED.div_yield""",
+                            (IND_FILE_NAME, d, close, dy))
+                got += 1
+                time.sleep(0.5)
+            if days and got == 0 and len(days) >= 3:
+                print(f"  Nifty 50 TRI (approximate): NSE's index file unreachable for all "
+                      f"{len(days)} weekdays ({'; '.join(errors)})")
+            cur.execute("""SELECT date, close, div_yield FROM index_daily WHERE index_name=%s
+                           ORDER BY date""", (IND_FILE_NAME,))
+            rows = cur.fetchall()
+            series = approx_tri_series(rows)
+            no_y = sum(1 for r in rows[:-1] if r[2] is None)
+            cur.execute("DELETE FROM index_tri WHERE index_name=%s", (TRI_APPROX_INDEX,))
+            for d, v in series:
+                cur.execute("INSERT INTO index_tri (index_name, date, tri) VALUES (%s,%s,%s)",
+                            (TRI_APPROX_INDEX, d, v))
+        conn.commit()
+    finally:
+        conn.close()
+    print(f"  Nifty 50 TRI (approximate): {got} new day(s) from NSE's index file "
+          f"({missing} weekday(s) without a file: holidays or not yet published); "
+          f"{len(series)} days in the series"
+          + (f"; {no_y} day(s) without a dividend yield" if no_y else ""))
+    return got
+
+
+def tri_return(cur, start, end, max_gap_days=7, index_name=None):
     """Nifty 50 TRI return from the close on/before `start` to the close
     on/before `end`; None when either close is missing or more than a week
-    away from its date."""
+    away from its date. Both ends from one series."""
     cur.execute("SELECT to_regclass('index_tri') IS NOT NULL")
     if not cur.fetchone()[0]:
         return None
     levels = []
     for d in (start, end):
         cur.execute("""SELECT date, tri FROM index_tri WHERE index_name=%s AND date <= %s
-                       ORDER BY date DESC LIMIT 1""", (TRI_INDEX, d))
+                       ORDER BY date DESC LIMIT 1""", (index_name or TRI_INDEX, d))
         r = cur.fetchone()
         if not r or (d - r[0]).days > max_gap_days:
             return None
         levels.append(r[1])
     return levels[1] / levels[0] - 1
+
+
+def tri_return_best(cur, start, end):
+    """(return, approximate?) from the official TRI when it covers both
+    dates, else from the approximate one; (None, False) when neither does."""
+    r = tri_return(cur, start, end)
+    if r is not None:
+        return r, False
+    r = tri_return(cur, start, end, index_name=TRI_APPROX_INDEX)
+    return (r, True) if r is not None else (None, False)
 
 
 # ── Reporting ────────────────────────────────────────────────────────────────
@@ -1233,7 +1393,7 @@ def report_data(book: str = DEFAULT_BOOK):
             index = equal_weight_index(df_p) if df_p is not None else {}
             pick_rows, picks = picks_vs_market(for_picks, index, cost)
             models = _model_changes(cur, R["market"], b["start_date"], date.today())
-            tri = tri_return(cur, first_nav_date, last_nav_date)
+            tri, tri_approx = tri_return_best(cur, first_nav_date, last_nav_date)
     finally:
         conn.close()
 
@@ -1255,7 +1415,8 @@ def report_data(book: str = DEFAULT_BOOK):
     elif bench is None and tri is None:
         verdict = "No benchmark available for the period."
     else:
-        _b, _name = (tri, "the Nifty 50 TRI") if tri is not None else (bench, "the equal-weight market")
+        _b, _name = ((tri, "the Nifty 50 TRI" + (" (approximate)" if tri_approx else ""))
+                     if tri is not None else (bench, "the equal-weight market"))
         ex = (ret - _b) * 100
         verdict = (f"After {days} days the book is "
                    f"{'AHEAD of' if ex > 0 else 'BEHIND'} {_name} by "
@@ -1283,6 +1444,9 @@ def report_data(book: str = DEFAULT_BOOK):
         "trades_xirr_pct": round(trades_xirr * 100, 2) if trades_xirr is not None else None,
         "dividends_received": round(div_total, 2),
         "nifty50_tri_return_pct": round(tri * 100, 2) if tri is not None else None,
+        "nifty50_tri_basis": (None if tri is None else
+                              "approximate: NSE closing value + dividend yield x days / 365"
+                              if tri_approx else "official (niftyindices)"),
         "excess_vs_nifty50_tri_pct": round((ret - tri) * 100, 2) if tri is not None else None,
         "costs": (cost if isinstance(cost, dict) else {"flat_pct_per_side": cost}),
         "benchmark_return_pct": round(bench * 100, 2) if bench is not None else None,
@@ -1357,7 +1521,8 @@ def print_report(book: str = DEFAULT_BOOK):
     print(f"Dividends      ₹{d['dividends_received']:,.2f} received (gross)")
     if d["nifty50_tri_return_pct"] is not None:
         print(f"Nifty 50 TRI   {d['nifty50_tri_return_pct']:+.2f}%   (excess "
-              f"{d['excess_vs_nifty50_tri_pct']:+.2f} points)")
+              f"{d['excess_vs_nifty50_tri_pct']:+.2f} points)"
+              + ("   approximate: price + dividend yield" if (d.get("nifty50_tri_basis") or "").startswith("approx") else ""))
     else:
         print("Nifty 50 TRI   not stored for these dates (run tri-update)")
     if d["benchmark_return_pct"] is not None:
@@ -1484,6 +1649,10 @@ if __name__ == "__main__":
             run(bk, force="--force" in a, dry_run="--dry-run" in a)
     elif cmd == "tri-update":
         update_tri()
+        try:
+            update_tri_approx()
+        except Exception as e:
+            print(f"  Nifty 50 TRI (approximate): failed ({str(e)[:120]})")
     elif cmd == "report":
         print_report(book)
     elif cmd == "trades":
