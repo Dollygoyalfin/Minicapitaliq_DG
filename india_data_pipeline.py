@@ -19,7 +19,7 @@ Requirements: httpx, pdfplumber (fallback only)
 Env: GROQ_API_KEY (fallback only)
 """
 
-INDIA_PIPELINE_BUILD = "2027-01-03a (interim balance sheet from the newest quarterly filing that has one (30 Jun for December year ends), with the filing's year-to-date length stored; share count kept only when within 15% of the annual or Yahoo count; 2027-01-02a: half-year balance sheet at 30 Sep from the September integrated filing, on the stored basis: halfyear and halfyear-all commands; 2026-12-31c: restated prior year from restated_years.csv when the integrated filing carries no prior-year column (NSE integrated XBRL has the current year only; COHANCE), same gates; 2026-12-31b: restated prior year from the latest filing's comparative column for companies reshaped by a merger (COHANCE): used when every core line is there and the year really was restated, otherwise the latest year is the first clean year; empty NSE answer says to check the symbol; investments accounted for using the equity method stored: associates and joint ventures, and subsidiaries at cost in standalone statements; asset managers filing in the NBFC format: revenue = fee income, balance sheet built from the filing (all investments to the bridge, operating lines as working capital, no Yahoo balance sheet or years); NBFC-format filers labelled Credit Services or Mortgage Finance are lenders whatever the finance-cost share (SBI Card, IFCI); NSE feed failure stores nothing instead of Yahoo-only data; net revenue for banks and lender NBFCs, interest paid out of revenue and expenses; bank NPAs stored, standalone filing when the consolidated one reports none; bank profit before tax and interest expended stored; no Yahoo years for lenders; SIEMENS from FY2026 and ASTERDM from FY2024, first years of today's business; owners' profit checked against EPS x shares, swapped tags corrected; whole-filing scale errors rescaled when EPS proves them; Yahoo share count when the filings have none; basis rule: consolidated when it covers the latest year and 3+ years; years on the other basis deleted; negative owners' equity not flagged as a data error; old unsourced years deleted after a successful run; bank and insurer book value, profit and revenue tags; no PDF fallback for banks, NBFCs and insurers; parent profit of 0 replaced by total less minority; insurers' 0 dividends stored as not reported; standalone statements for the sum of the parts, kept apart from the main store; dividends paid stored from the cash flow statement; lease payments stored from the cash flow statement; rejected years deleted from the store; UTF-8 output; known year-end changes: ACC and Ambuja from FY2024; no Yahoo fill for a year left out as a short period; year-end month confirmed from the filing; earlier filing used when the latest is missing or empty; parts check only when every part is reported; NSE quote 403 stops after first; integrated filing FY2025+, exact XBRL tags, line-by-line balance sheet, one reporting basis, detailed industry)"
+INDIA_PIPELINE_BUILD = "2027-01-03d (presentation restatement (COALINDIA, levies presented as revenue and expenses from FY2026): the restated year from restated_years.csv, earlier years' revenue x (restated / as-filed revenue) and expenses + the same rupees, profit unchanged, marked synthetic (Yllod, 2 Jan 2027); 2027-01-03c: the date the share count is as of is stored with it (filing year end, or the day of a Yahoo count), so the DCF can apply splits and bonuses after it; 2027-01-03b: read_ytd_revenue: revenue for the longest period ending at a quarterly filing's date, for the broker forecast check; HEGAM and HEGRAPHITE from FY2027 (HEG demerger effective 1 Sep 2026): a company with no year from its first year of today's business is kept as a price-only row and its older years removed; 2027-01-03a: interim balance sheet from the newest quarterly filing that has one (30 Jun for December year ends), with the filing's year-to-date length stored; share count kept only when within 15% of the annual or Yahoo count; 2027-01-02a: half-year balance sheet at 30 Sep from the September integrated filing, on the stored basis: halfyear and halfyear-all commands; 2026-12-31c: restated prior year from restated_years.csv when the integrated filing carries no prior-year column (NSE integrated XBRL has the current year only; COHANCE), same gates; 2026-12-31b: restated prior year from the latest filing's comparative column for companies reshaped by a merger (COHANCE): used when every core line is there and the year really was restated, otherwise the latest year is the first clean year; empty NSE answer says to check the symbol; investments accounted for using the equity method stored: associates and joint ventures, and subsidiaries at cost in standalone statements; asset managers filing in the NBFC format: revenue = fee income, balance sheet built from the filing (all investments to the bridge, operating lines as working capital, no Yahoo balance sheet or years); NBFC-format filers labelled Credit Services or Mortgage Finance are lenders whatever the finance-cost share (SBI Card, IFCI); NSE feed failure stores nothing instead of Yahoo-only data; net revenue for banks and lender NBFCs, interest paid out of revenue and expenses; bank NPAs stored, standalone filing when the consolidated one reports none; bank profit before tax and interest expended stored; no Yahoo years for lenders; SIEMENS from FY2026 and ASTERDM from FY2024, first years of today's business; owners' profit checked against EPS x shares, swapped tags corrected; whole-filing scale errors rescaled when EPS proves them; Yahoo share count when the filings have none; basis rule: consolidated when it covers the latest year and 3+ years; years on the other basis deleted; negative owners' equity not flagged as a data error; old unsourced years deleted after a successful run; bank and insurer book value, profit and revenue tags; no PDF fallback for banks, NBFCs and insurers; parent profit of 0 replaced by total less minority; insurers' 0 dividends stored as not reported; standalone statements for the sum of the parts, kept apart from the main store; dividends paid stored from the cash flow statement; lease payments stored from the cash flow statement; rejected years deleted from the store; UTF-8 output; known year-end changes: ACC and Ambuja from FY2024; no Yahoo fill for a year left out as a short period; year-end month confirmed from the filing; earlier filing used when the latest is missing or empty; parts check only when every part is reported; NSE quote 403 stops after first; integrated filing FY2025+, exact XBRL tags, line-by-line balance sheet, one reporting basis, detailed industry)"
 
 import os
 import io
@@ -668,7 +668,8 @@ def _parse_date(s: str):
     return None
 
 
-def parse_xbrl(xml_bytes: bytes, period_end: date, comparative: bool = False) -> dict:
+def parse_xbrl(xml_bytes: bytes, period_end: date, comparative: bool = False,
+               dur_ctx: str = None) -> dict:
     """
     Extract facts from an Ind-AS XBRL instance.
 
@@ -741,6 +742,11 @@ def parse_xbrl(xml_bytes: bytes, period_end: date, comparative: bool = False) ->
         primary_dur = "FourD"
     if not comparative and "OneI" not in contexts and counts.get("OneI", 0) > counts.get(primary_inst, 0):
         primary_inst = "OneI"
+    if dur_ctx is not None:
+        # a named duration context chosen by the caller (read_ytd_revenue):
+        # in a quarterly filing the quarter and the year to date can carry
+        # the same number of facts, so "most facts" cannot tell them apart
+        primary_dur = dur_ctx
     keep = {c for c in (primary_dur, primary_inst) if c is not None}
 
     # ── Facts from the primary contexts only ─────────────────────────────────
@@ -785,10 +791,12 @@ def _sum_parts(*vals):
     return sum(vals) if vals else None
 
 
-def extract_financials_from_xbrl(xml_bytes: bytes, period_end: date, comparative: bool = False) -> dict:
+def extract_financials_from_xbrl(xml_bytes: bytes, period_end: date, comparative: bool = False,
+                                 dur_ctx: str = None) -> dict:
     """Map XBRL facts to store fields (absolute rupees), exact tags only.
-    comparative=True reads the filing's prior-year column instead."""
-    f = parse_xbrl(xml_bytes, period_end, comparative=comparative)
+    comparative=True reads the filing's prior-year column instead; dur_ctx
+    names the duration context to read (read_ytd_revenue)."""
+    f = parse_xbrl(xml_bytes, period_end, comparative=comparative, dur_ctx=dur_ctx)
 
     # Filer structure: banks/NBFCs file a different statement from corporates
     is_bank = any(k in f for k in ("interestearned", "interestexpended",
@@ -1438,6 +1446,15 @@ KNOWN_YEAR_END_CHANGES = {
     "SIEMENS":   2026,    # energy business demerged to Siemens Energy India in 2025;
                           # FY2025 was a 6-month changeover period
     "ASTERDM":   2024,    # GCC (Gulf) business separated; FY2023 and earlier include it
+    # Decided with Yllod, 1-2 Jan 2027: HEG demerged its graphite electrode
+    # business (about 99% of FY2026 revenue) into HEG Limited, effective
+    # 1 Sep 2026, record date 7 Sep. The old listed company is HEG Advanced
+    # Materials (HEGAM, same legal entity renamed); HEG Limited lists as
+    # HEGRAPHITE. Until FY2027 results (May 2027) both are price-only rows.
+    # FY2027 itself needs a look when it arrives: HEGAM's holds the graphite
+    # business for April to August, HEGRAPHITE's is 7 months.
+    "HEGAM":      2027,
+    "HEGRAPHITE": 2027,
 }
 # Companies reshaped by a merger whose latest annual filing restates the
 # prior year (decided with Yllod, 31 Dec 2026). The prior year is taken from
@@ -1522,11 +1539,80 @@ def _restated_input(symbol: str, fy: int, basis: str):
     return out, None
 
 
+# Presentation restatements (Yllod, 2 Jan 2027): a company changed how it
+# presents revenue and costs, restating only the prior year (Coal India
+# FY2026: levies where it acts as principal moved into revenue and other
+# expenses, FY2025 restated by retrospective regrouping). Unlike a merger,
+# the earlier years are the same business on the old presentation, so they
+# are kept and moved to the new one instead of dropped:
+#   restated year:  the lines given in restated_years.csv replace the filed
+#                   ones (the audited restated comparative);
+#   earlier years:  revenue x k, total expenses + (k - 1) x revenue, where
+#                   k = restated revenue / as-filed revenue of the restated
+#                   year; profit, tax and every other line unchanged. This
+#                   assumes the regrouped share of revenue was the same in
+#                   those years (synthetic: marked in the year's source).
+# The restated year must still be on the old presentation in the store
+# (as-filed revenue at least 0.5% from the restated one), else nothing is
+# done. {symbol: (restated fiscal year, reason)}
+PRESENTATION_RESTATEMENT = {
+    "COALINDIA": (2025, "levies presented as revenue and expenses from FY2026 "
+                        "(retrospective regrouping, audited results FY2026 note 12)"),
+}
+
+
+def apply_presentation_restatement(symbol: str, basis: str, yearly: dict):
+    """Pure apart from reading restated_years.csv: changes `yearly` in place.
+    Returns a one-line report, or None when the company has no entry."""
+    ent = PRESENTATION_RESTATEMENT.get(symbol.upper())
+    if not ent:
+        return None
+    fy, why = ent
+    rec = yearly.get(fy)
+    if not rec or not rec.get("revenue"):
+        return f"{why}: FY{fy} not in this run, nothing restated"
+    csv_rec, note = _restated_input(symbol, fy, basis)
+    if csv_rec is None:
+        return f"{why}: {note}; years left as filed"
+    if not csv_rec.get("revenue"):
+        return f"{why}: restated_years.csv has no FY{fy} revenue; years left as filed"
+    as_filed = rec["revenue"]
+    k = csv_rec["revenue"] / as_filed
+    if abs(k - 1) < 0.005:
+        return f"{why}: FY{fy} revenue already on the new presentation; nothing to do"
+    src = csv_rec.pop("_restated_source", "")
+    for f, v in csv_rec.items():
+        rec[f] = v
+    if "total_expenses" not in csv_rec and rec.get("total_expenses") is not None:
+        rec["total_expenses"] += csv_rec["revenue"] - as_filed
+    rec["_source"] = f"{rec.get('_source', '')} + restated_years.csv ({', '.join(sorted(csv_rec))}: {src})"[:500]
+    done = []
+    for y in sorted(yearly):
+        if y >= fy:
+            continue
+        d = yearly[y]
+        r = d.get("revenue")
+        if not r:
+            continue
+        d["revenue"] = r * k
+        if d.get("total_expenses") is not None:
+            d["total_expenses"] += r * (k - 1)
+        d["_source"] = (f"{d.get('_source', '')} + revenue x{k:.4f} and expenses + the same "
+                        f"(FY{fy} restated presentation, synthetic)")[:500]
+        done.append(y)
+    return (f"{why}: FY{fy} restated from restated_years.csv (revenue {as_filed / 1e7:,.2f} -> "
+            f"{csv_rec['revenue'] / 1e7:,.2f} cr, k = {k:.4f}); "
+            + (f"FY{', FY'.join(str(y) for y in done)} revenue x k, expenses + the same, profit unchanged (synthetic)"
+               if done else "no earlier years"))
+
+
 FIRST_YEAR_REASON = {
     "AMBUJACEM": "year end changed",
     "ACC":       "year end changed",
     "SIEMENS":   "energy business demerged",
     "ASTERDM":   "Gulf business separated",
+    "HEGAM":     "graphite business demerged to HEG Limited (HEGRAPHITE) on 1 Sep 2026",
+    "HEGRAPHITE": "new company from the HEG demerger (effective 1 Sep 2026)",
 }
 
 
@@ -1677,6 +1763,7 @@ def ingest_india_own(ticker: str, basis_override: str = None, save=None) -> bool
         print(f"  ❌ {symbol}: NSE feeds unreachable, nothing stored (stored rows kept): {e}")
         return False
     first_fy = KNOWN_YEAR_END_CHANGES.get(symbol)
+    _dropped = []
     if first_fy:
         _dropped = sorted((y for y in all_filings if y < first_fy), reverse=True)
         all_filings = {y: v for y, v in all_filings.items() if y >= first_fy}
@@ -1687,7 +1774,9 @@ def ingest_india_own(ticker: str, basis_override: str = None, save=None) -> bool
     basis, basis_note = choose_basis(all_filings, years)
     if basis_override:
         basis, basis_note = basis_override, f"{basis_override} requested (sum of the parts)"
-    if not years:
+    if not years and first_fy and _dropped:
+        print(f"  {symbol}: no annual filing from FY{first_fy} yet")
+    elif not years:
         print(f"  ⚠ {symbol}: NSE answered with no annual filings for this symbol (check the NSE "
               f"symbol is right; otherwise a new listing or BSE-only), trying yfinance only")
     else:
@@ -1722,6 +1811,9 @@ def ingest_india_own(ticker: str, basis_override: str = None, save=None) -> bool
                     data["_source"] = cand["source"]
                     data["_basis"] = basis
                     data["_file"] = str(cand["xbrl"])
+                    data["_period_end"] = period_end
+                    _f = cand.get("filed")
+                    data["_filed"] = _f.date() if isinstance(_f, datetime) and _f.year > 1900 else None
                     if data.get("net_npa") is not None:
                         data["npa_basis"] = f"{basis} filing"
                     yearly[fy] = data
@@ -1955,6 +2047,23 @@ def ingest_india_own(ticker: str, basis_override: str = None, save=None) -> bool
         print(f"  yfinance not used: {basis} basis (yfinance is consolidated)")
 
     if not yearly:
+        if first_fy:
+            # A company whose business today has no annual year yet (a
+            # demerger): keep it as a price-only row, so prices, signatures
+            # and news are tracked, and remove years from the earlier
+            # business (they describe a different company).
+            try:
+                import data_store as _ds
+                n_del = delete_statement_years(store_ticker, before=first_fy)
+                how = _ds.ensure_price_only_company(store_ticker, "india", symbol,
+                                                    FIRST_YEAR_REASON.get(symbol))
+                print(f"  {symbol}: no annual year from FY{first_fy} yet "
+                      f"({FIRST_YEAR_REASON.get(symbol, 'first year of the current business')}); "
+                      f"price-only row {how}"
+                      + (f", {n_del} earlier year(s) removed" if n_del else ""))
+            except Exception as e:
+                print(f"  {symbol}: could not set the price-only row ({e})")
+            return False
         print(f"  ❌ {symbol}: no usable years from NSE or yfinance")
         return False
 
@@ -1981,6 +2090,13 @@ def ingest_india_own(ticker: str, basis_override: str = None, save=None) -> bool
             print(f"  PDF fallback merged")
 
     # ── 3) Checks, logged and stored per year ───────────────────────────────
+    # Presentation restatement (Coal India; 2 Jan 2027): after every
+    # source has added its years (Yahoo years too are moved to the new basis)
+    if not basis_override:
+        _pr = apply_presentation_restatement(symbol, basis, yearly)
+        if _pr:
+            print(f"  {_pr}")
+
     meta = {}
     for y in got_years:
         chk = balance_sheet_checks(yearly[y])
@@ -2061,11 +2177,14 @@ def ingest_india_own(ticker: str, basis_override: str = None, save=None) -> bool
     # The old method (net income / EPS) divided TOTAL profit (including
     # minority holders, and for yfinance years continuing profit only) by
     # EPS, which misstated the share count.
-    shares, shares_basis = None, None
+    shares, shares_basis, shares_as_of = None, None, None
     for y in got_years:
         pu, fv = yearly[y].get("paid_up_capital"), yearly[y].get("face_value")
         if pu and fv and fv > 0 and 1e5 < pu / fv < 1e12:
             shares, shares_basis = pu / fv, f"paid-up capital / face value, FY{y}"
+            # as of the balance-sheet date of that filing (3 Jan 2027): splits
+            # and bonuses with a later ex-date are applied by the DCF
+            shares_as_of = yearly[y].get("_period_end")
             break
     if shares is None:
         for y in got_years:
@@ -2074,6 +2193,10 @@ def ingest_india_own(ticker: str, basis_override: str = None, save=None) -> bool
                 cand = ni / ep
                 if 1e5 < abs(cand) < 1e12:
                     shares, shares_basis = abs(cand), f"parent net income / basic EPS, FY{y}"
+                    # EPS is restated for a split or bonus between the year
+                    # end and the approval of the accounts (Ind AS 33 para
+                    # 64), so this count is as of the filing, not the year end
+                    shares_as_of = yearly[y].get("_filed") or yearly[y].get("_period_end")
                     break
     # Insurer filings carry neither a face value nor an EPS tag, and
     # BSE-only companies (ABBOTINDIA, MCX) have no NSE filing at all:
@@ -2084,6 +2207,7 @@ def ingest_india_own(ticker: str, basis_override: str = None, save=None) -> bool
         ysh = _yahoo_share_count(store_ticker)
         if ysh:
             shares, shares_basis = ysh, "Yahoo share count (none in the filings)"
+            shares_as_of = date.today()          # Yahoo's count is current
     # Cross-check where both are available for the same year
     y0 = got_years[0]
     pu, fv = yearly[y0].get("paid_up_capital"), yearly[y0].get("face_value")
@@ -2105,6 +2229,7 @@ def ingest_india_own(ticker: str, basis_override: str = None, save=None) -> bool
         "sector":            sector,
         "industry":          industry,
         "sharesOutstanding": shares,
+        "_shares_as_of":     shares_as_of,
         "beta":              1.0,
         "totalDebt":         L.get("total_debt"),
         "totalCash":         cash_total,
@@ -2228,6 +2353,51 @@ def read_half_year(xml_bytes: bytes, period_end: date) -> dict:
             "missing": [k for k in need if k not in lines]}
 
 
+def read_ytd_revenue(xml_bytes: bytes, period_end: date) -> dict:
+    """Revenue for the year to date and for the quarter in one quarterly
+    filing (3 Jan 2027, for the broker forecast check). The year to date is
+    the LONGEST dated duration context ending at period_end, the quarter the
+    shortest; each is read with the same revenue rules as the annual read.
+    Returns {'ytd_revenue', 'ytd_days', 'quarter_revenue', 'quarter_days'},
+    values None when the filing does not allow a sure read (no dated
+    contexts, or a year-to-date figure below the quarter's)."""
+    out = {"ytd_revenue": None, "ytd_days": None, "quarter_revenue": None, "quarter_days": None}
+    try:
+        root = ET.fromstring(xml_bytes)
+    except Exception:
+        return out
+    spans = {}
+    for el in root.iter():
+        if _local(el.tag) != "context":
+            continue
+        st = en = None
+        for ch in el.iter():
+            lc = _local(ch.tag)
+            if lc == "startdate":
+                st = _parse_date(ch.text)
+            elif lc == "enddate":
+                en = _parse_date(ch.text)
+        if st and en and en == period_end:
+            spans[el.get("id")] = (en - st).days + 1
+    if not spans:
+        return out
+    # segment contexts share the dates: keep the context with the most
+    # facts for each length
+    from collections import Counter
+    counts = Counter(el.get("contextRef") for el in root.iter() if el.get("contextRef") in spans)
+    by_len = {}
+    for cid, d in spans.items():
+        if d not in by_len or counts.get(cid, 0) > counts.get(by_len[d], 0):
+            by_len[d] = cid
+    long_d, short_d = max(by_len), min(by_len)
+    ytd = extract_financials_from_xbrl(xml_bytes, period_end, dur_ctx=by_len[long_d]).get("revenue")
+    qtr = extract_financials_from_xbrl(xml_bytes, period_end, dur_ctx=by_len[short_d]).get("revenue")
+    if ytd is not None and qtr is not None and ytd < qtr * 0.999:
+        return out
+    out.update(ytd_revenue=ytd, ytd_days=long_d, quarter_revenue=qtr, quarter_days=short_d)
+    return out
+
+
 HALF_YEAR_SHARE_TOL = 0.15      # Yllod, 2 Jan 2027
 HALF_YEAR_MAX_TRIES = 3         # newest quarterly filings read per company
 
@@ -2264,12 +2434,15 @@ def ingest_half_year(symbol: str, basis: str = None, dry_run: bool = False):
     30 Jun for December year ends). Stores the year-to-date length and a
     checked share count. Returns a one-line report; saves unless dry_run."""
     sym = symbol.upper().replace(".NS", "")
-    annual = None
+    annual, annual_as_of = None, None
     try:
         import data_store as _ds
         got = _ds.get_from_store(sym, "india")
         info0 = got[0] if got else {}
-        annual = info0.get("sharesOutstanding")
+        # the FILED count and its date: the store read moves the count to
+        # today's basis, but the interim is compared at its own date
+        annual = info0.get("_shares_raw", info0.get("sharesOutstanding"))
+        annual_as_of = info0.get("_shares_raw_as_of", info0.get("_shares_as_of"))
         if basis is None:
             fb = info0.get("_filing_basis") or {}
             latest = max(fb) if fb else None
@@ -2298,8 +2471,20 @@ def ingest_half_year(symbol: str, basis: str = None, dry_run: bool = False):
         break
     else:
         return f"{sym}: no interim balance sheet in the latest {basis} filings ({'; '.join(tried)})"
-    shares, note = check_half_year_shares(got["shares"], annual,
-                                          lambda: _yahoo_share_count(sym + ".NS"))
+    # Like for like (3 Jan 2027): the annual count moved by splits and
+    # bonuses between its date and the interim date, Yahoo's current count
+    # moved back by those after the interim date.
+    f_before, f_after = 1.0, 1.0
+    try:
+        import data_store as _ds
+        for _d, r in (_ds.splits_after(sym, annual_as_of, "india", upto=d) if annual_as_of else []):
+            f_before *= r
+        for _d, r in _ds.splits_after(sym, d, "india"):
+            f_after *= r
+    except Exception:
+        pass
+    _yh = lambda: (lambda v: v / f_after if v else v)(_yahoo_share_count(sym + ".NS"))
+    shares, note = check_half_year_shares(got["shares"], annual * f_before if annual else annual, _yh)
     if not dry_run:
         import data_store as _ds
         _ds.save_half_year(sym, d, basis, got["lines"], shares, url,
