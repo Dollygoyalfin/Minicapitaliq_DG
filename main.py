@@ -1526,7 +1526,7 @@ def get_convergence(
     projection_years: int = Query(10),
     beta_floor: float = Query(0.50),
     beta_ceiling: float = Query(2.50),
-    margin_basis: str = Query("current"),
+    margin_basis: Optional[str] = Query(None),
 ):
     """
     Convergence Engine - 5 valuation methods aggregated into one consensus signal.
@@ -2090,7 +2090,7 @@ def get_convergence(
 # ─────────────────────────────────────────────────────────────────────────────
 
 # Requires: from fmp_data_layer import get_company_data   (add this import to main.py)
-DCF_BUILD = "2027-01-02a (acquisitions.csv: sourced pro-forma base-year revenue for base-year capital ratios when an acquisition was consolidated late in the year (TORNTPHARM/JB); history growth needs at least 3 year-on-year rates; forecast basis compared on the basis word only (MCX); 2027-01-01a: margin_basis=rolling5 option for calibration: each projected year's margin is the average of the 5 years before it, projected years included; default unchanged (current); 2026-12-31c: with a documented lambda below 1 the beta is the Damodaran global industry beta, not the regression against the Indian index (Yllod, 31 Dec 2026); 2026-12-31b: terminal-value check against the share of a company with the same growth path, constant cash margin, same WACC and terminal growth, + 10 points (Yllod, 31 Dec 2026; was the steady-state share at terminal growth from Year 1); cost-plus volume model from volume_inputs.csv: profit and plant follow volume, revenue and working capital follow volume x price, new plant only above the utilisation cap; 100-115% message no longer asks for a longer window at 10 years; beta clamped flag only when a bound applied; investments accounted for using the equity method added in the equity bridge; minority interest at or above total equity is not a data error when owners' equity is negative and the lines agree; default horizon 10 years (calibration of 31 Dec 2026: lowest median and 90th-percentile gap to price in both markets); listed stakes and listed subsidiaries' minority holders on shares held when entered, stake % otherwise; ROIC for the moat test and the capex-heavy exception on operating capital: CWIP left out except CWIP provably over 2 years old, strict ROIC shown alongside; minority holders of listed subsidiaries in holdings.csv at market value, the rest of the filed minority interest at book; under 2 years of revenue history: Not Meaningful unless a broker forecast for Years 1-2 or a given growth rate is used; documented lease figures from lease_inputs.csv; credit rating on borrowings only, lease-adjusted rating when lease-adjusted cover is below 1.5x; undocumented lease rate = government yield + 1 point; leases and borrowings each at their own rate; tax saving on debt at the marginal rate; India lease liabilities estimated from finance costs, bounded by lease payments, deducted as debt and in WACC; all 144 Yahoo industry labels mapped to Damodaran industries; cost of equity = risk-free + beta x mature-market premium + lambda x country risk premium, lambda 1 unless a documented override; actual cost of debt only up to the synthetic rate + 2 points and not below the risk-free rate; waste companies on Environmental & Waste Services; missing interest flagged; terminal value bands: capex-heavy exception only up to 100% of EV and with positive final-year FCFF; 100-115% forecast window too short; above 115% model breakdown; capex on producing assets: CWIP commissioned over 2 years, asset turnover fades to the historical median; terminal reinvestment = g / return on new capital, = WACC unless the ROIC moat test passes (then a 10-year fade to WACC); terminal sensitivity grid; broker forecast for Years 1-2 from forecasts.csv; cost of equity vs cost of debt and WACC-growth spread checks; terminal-value check against the steady-state share; terminal growth defaults to the rates table: India 5%, US 3%; working-capital check by industry; all three tabs take the DCF tab's inputs; one DCF engine for /dcf, /convergence and /reverse-dcf; sanity checks; missing years annualised; levered industry beta for financial firms; line-by-line working capital; maintenance + growth capex; industry beta on detailed industry, no floor on industry betas; synthetic cost of debt; no assumed debt; no MI cap; data-error gate)"
+DCF_BUILD = "2027-01-03a (default operating margin by sector: rolling 5-year margin for Energy and Basic Materials, latest year otherwise (Yllod, 2 Jan 2027); acquisitions.csv pro-forma revenue is also the base the revenue path grows from; interim balance sheet (India, from india_data_pipeline halfyear): equity bridge and share count at the interim date, value rolled forward to that date with only the rest of Year 1 counted; 2027-01-02a: acquisitions.csv: sourced pro-forma base-year revenue for base-year capital ratios when an acquisition was consolidated late in the year (TORNTPHARM/JB); history growth needs at least 3 year-on-year rates; forecast basis compared on the basis word only (MCX); 2027-01-01a: margin_basis=rolling5 option for calibration: each projected year's margin is the average of the 5 years before it, projected years included; default unchanged (current); 2026-12-31c: with a documented lambda below 1 the beta is the Damodaran global industry beta, not the regression against the Indian index (Yllod, 31 Dec 2026); 2026-12-31b: terminal-value check against the share of a company with the same growth path, constant cash margin, same WACC and terminal growth, + 10 points (Yllod, 31 Dec 2026; was the steady-state share at terminal growth from Year 1); cost-plus volume model from volume_inputs.csv: profit and plant follow volume, revenue and working capital follow volume x price, new plant only above the utilisation cap; 100-115% message no longer asks for a longer window at 10 years; beta clamped flag only when a bound applied; investments accounted for using the equity method added in the equity bridge; minority interest at or above total equity is not a data error when owners' equity is negative and the lines agree; default horizon 10 years (calibration of 31 Dec 2026: lowest median and 90th-percentile gap to price in both markets); listed stakes and listed subsidiaries' minority holders on shares held when entered, stake % otherwise; ROIC for the moat test and the capex-heavy exception on operating capital: CWIP left out except CWIP provably over 2 years old, strict ROIC shown alongside; minority holders of listed subsidiaries in holdings.csv at market value, the rest of the filed minority interest at book; under 2 years of revenue history: Not Meaningful unless a broker forecast for Years 1-2 or a given growth rate is used; documented lease figures from lease_inputs.csv; credit rating on borrowings only, lease-adjusted rating when lease-adjusted cover is below 1.5x; undocumented lease rate = government yield + 1 point; leases and borrowings each at their own rate; tax saving on debt at the marginal rate; India lease liabilities estimated from finance costs, bounded by lease payments, deducted as debt and in WACC; all 144 Yahoo industry labels mapped to Damodaran industries; cost of equity = risk-free + beta x mature-market premium + lambda x country risk premium, lambda 1 unless a documented override; actual cost of debt only up to the synthetic rate + 2 points and not below the risk-free rate; waste companies on Environmental & Waste Services; missing interest flagged; terminal value bands: capex-heavy exception only up to 100% of EV and with positive final-year FCFF; 100-115% forecast window too short; above 115% model breakdown; capex on producing assets: CWIP commissioned over 2 years, asset turnover fades to the historical median; terminal reinvestment = g / return on new capital, = WACC unless the ROIC moat test passes (then a 10-year fade to WACC); terminal sensitivity grid; broker forecast for Years 1-2 from forecasts.csv; cost of equity vs cost of debt and WACC-growth spread checks; terminal-value check against the steady-state share; terminal growth defaults to the rates table: India 5%, US 3%; working-capital check by industry; all three tabs take the DCF tab's inputs; one DCF engine for /dcf, /convergence and /reverse-dcf; sanity checks; missing years annualised; levered industry beta for financial firms; line-by-line working capital; maintenance + growth capex; industry beta on detailed industry, no floor on industry betas; synthetic cost of debt; no assumed debt; no MI cap; data-error gate)"
 
  
 def _json_safe(fn):
@@ -2254,6 +2254,55 @@ WC_LONG_CYCLE_INDUSTRIES = {
 _ACQ_CACHE = {"mtime": None, "rows": {}}
 
 
+# Default operating margin by sector (Yllod, 2 Jan 2027). Calibration of
+# 2 Jan on 282 companies: in Energy and Basic Materials the rolling 5-year
+# margin cut the median gap to price from 113% to 76% (values off by more
+# than 2x from 55% to 39% of companies); elsewhere it made no difference
+# (101% vs 104%) and failed where the window holds loss or COVID years of a
+# business that has since changed. An explicit margin_basis always wins.
+MARGIN_ROLLING_SECTORS = {"Energy", "Basic Materials"}
+
+
+def _interim_record(raw_ticker, market, info, base_fy):
+    """The latest interim balance sheet for this company, on the store's
+    reporting basis, when it falls inside the year after the latest annual
+    year (base_fy). Returns (record with 'months' added, None) or
+    (None, reason). India only: the pipeline stores it from the company's
+    quarterly integrated filing (30 Sep for March year ends, 30 Jun for
+    December year ends), with the filing's year-to-date length in days."""
+    if str(market).lower() != "india" or not base_fy:
+        return None, None
+    basis = (str((info.get("_filing_basis") or {}).get(str(base_fy)) or "")
+             .lower().split("(")[0].strip())
+    if basis not in ("consolidated", "standalone"):
+        return None, "the store does not record this company's reporting basis"
+    try:
+        from data_store import get_half_year
+        rec = get_half_year(raw_ticker, basis=basis, market="india")
+    except Exception as e:
+        return None, f"could not be read ({str(e)[:80]})"
+    if not rec:
+        return None, "none stored (python india_data_pipeline.py halfyear-all)"
+    ytd = rec.get("ytd_days")
+    if not ytd:
+        return None, ("stored without the filing's months into the year (before 3 Jan 2027); "
+                      "rerun python india_data_pipeline.py halfyear-all")
+    months = int(round(float(ytd) / 30.44))
+    if not 1 <= months <= 11:
+        return None, f"the filing covers {ytd} days, not part of a year"
+    pe = rec["period_end"]
+    y, m = pe.year, pe.month - months
+    while m <= 0:
+        m += 12
+        y -= 1
+    if y != int(base_fy):
+        return None, (f"{pe} is {months} months after a year ending in {y}, not the latest "
+                      f"annual year FY{base_fy} (an older interim period, or a newer annual "
+                      f"year than the store holds)")
+    rec = dict(rec, months=months, basis=basis)
+    return rec, None
+
+
 def _load_acquisitions():
     path = os.path.join(os.path.dirname(os.path.abspath(__file__)), "acquisitions.csv")
     try:
@@ -2383,8 +2432,13 @@ def get_dcf(
     # NALCO it drove a 40.7% margin to 52.4% by year 5 and 61.8% by year 10,
     # far outside anything the company has ever achieved, with no assumption
     # having been made anywhere. Now the margin is an explicit input.
-    margin_basis: str    = Query("current",
-                                 description="current | average | median | rolling5 | custom"),
+    margin_basis: Optional[str] = Query(None,
+                                 description="current | average | median | rolling5 | custom; "
+                                             "default: rolling5 for Energy and Basic Materials, "
+                                             "current otherwise"),
+    interim_balance: bool = Query(True, description=(
+        "India: use the latest interim balance sheet (30 Sep for March year ends) for the "
+        "equity bridge and share count, and value the company at that date")),
     # Fitting a fixed/variable cost split on 4-6 annual observations can clear
     # an R2 threshold by chance, and when it fires it reintroduces margin drift
     # through operating leverage - the very effect the margin fix removed.
@@ -3606,7 +3660,34 @@ def get_dcf(
                 out.append(v)
             return out
 
-        proj_rev_list  = project_fading(base_rev, revenue_growth,
+        # Pro-forma base (acquisitions.csv, Yllod 1-2 Jan 2027): when an
+        # acquisition was consolidated for only part of the base year, its
+        # full-year revenue is the base the revenue path grows from, and the
+        # base for the capital ratios further down.
+        try:
+            _base_fy_acq = int(str(year_labels[0])[:4])
+        except (TypeError, ValueError):
+            _base_fy_acq = None
+        _pf_k, _acq_info = 1.0, None
+        _acq = (_load_acquisitions().get((raw_ticker.upper().replace(".NS", ""), _base_fy_acq))
+                if _base_fy_acq else None)
+        if _acq and base_rev and base_rev > 0:
+            _rep_ok = (not _acq["reported_revenue_cr"]
+                       or abs(_acq["reported_revenue_cr"] * 1e7 / base_rev - 1) <= 0.02)
+            if _rep_ok and _acq["pro_forma_revenue_cr"] * 1e7 > base_rev:
+                _pf_k = _acq["pro_forma_revenue_cr"] * 1e7 / base_rev
+                _acq_info = dict(_acq, fiscal_year=_base_fy_acq, factor=round(_pf_k, 4),
+                                 used_for="base revenue the revenue path grows from (unless a "
+                                          "broker forecast sets Years 1-2), base-year "
+                                          "working-capital days, other operating items, asset "
+                                          "turnover and Year 1 growth capex")
+            else:
+                _acq_info = dict(_acq, fiscal_year=_base_fy_acq, used=False,
+                                 why_not_used=("reported revenue in acquisitions.csv is more than 2% "
+                                               "from the stored base year" if not _rep_ok else
+                                               "pro-forma revenue is not above the reported revenue"))
+
+        proj_rev_list  = project_fading(base_rev * _pf_k, revenue_growth,
                                         terminal_growth_rate, projection_years)
         growth_path    = [round(revenue_growth if projection_years == 1
                           else revenue_growth + (terminal_growth_rate - revenue_growth)
@@ -3648,7 +3729,8 @@ def get_dcf(
                                             f"store's {_store_basis}")
             else:
                 _r1 = _y1r["revenue_cr"] * 1e7
-                _g1 = _r1 / base_rev - 1 if base_rev else None
+                # growth on the pro-forma base: like for like after an acquisition
+                _g1 = _r1 / (base_rev * _pf_k) - 1 if base_rev else None
                 _two = _y2r is not None and _y2r["basis"] == _store_basis
                 _g2 = (_y2r["revenue_cr"] * 1e7 / _r1 - 1) if _two else None
                 if _g1 is not None:
@@ -3756,6 +3838,12 @@ def get_dcf(
         # years: the window is as long as the history. The terminal year
         # continues the same rule.
         margin_path = None
+        _margin_basis_source = "given"
+        if margin_basis is None:
+            margin_basis = ("rolling5" if (info.get("sector") or "") in MARGIN_ROLLING_SECTORS
+                            else "current")
+            _margin_basis_source = ("sector default (rolling 5-year margin for Energy and "
+                                    "Basic Materials, latest year otherwise)")
         if margin_basis == "rolling5" and hist_margins:
             _win = list(reversed(hist_margins[:5]))           # oldest -> newest
             _n_w = len(_win)
@@ -3899,23 +3987,7 @@ def get_dcf(
         # the same lines, so Year 1 compares like with like.
         base_rev0  = revenue_series[0]
         base_opex0 = opex_series[0] if opex_series and opex_series[0] else None
-        # Pro-forma factor for base-year capital ratios (acquisitions.csv)
-        _pf_k, _acq_info = 1.0, None
-        _acq = (_load_acquisitions().get((raw_ticker.upper().replace(".NS", ""), _base_fy))
-                if _base_fy else None)
-        if _acq and base_rev0 and base_rev0 > 0:
-            _rep_ok = (not _acq["reported_revenue_cr"]
-                       or abs(_acq["reported_revenue_cr"] * 1e7 / base_rev0 - 1) <= 0.02)
-            if _rep_ok and _acq["pro_forma_revenue_cr"] * 1e7 > base_rev0:
-                _pf_k = _acq["pro_forma_revenue_cr"] * 1e7 / base_rev0
-                _acq_info = dict(_acq, fiscal_year=_base_fy, factor=round(_pf_k, 4),
-                                 used_for="base-year working-capital days, other operating items, "
-                                          "asset turnover and Year 1 growth capex")
-            else:
-                _acq_info = dict(_acq, fiscal_year=_base_fy, used=False,
-                                 why_not_used=("reported revenue in acquisitions.csv is more than 2% "
-                                               "from the stored base year" if not _rep_ok else
-                                               "pro-forma revenue is not above the reported revenue"))
+        # Pro-forma factor (_pf_k, _acq_info): set before the revenue path
         _cogs_share = (cogs_series[0] / base_opex0) if (_has_cogs and base_opex0) else None
         cost_base_label = ("cost of revenue" if _cogs_share
                            else "total operating expenses (no cost-of-revenue line)")
@@ -4390,6 +4462,57 @@ def get_dcf(
         # ── Enterprise & Equity Value ─────────────────────────────────────────
         enterprise_value = total_pv_fcff + pv_terminal_value
 
+        # ── Interim balance sheet (Yllod, 1-2 Jan 2027) ──────────────────────
+        # The annual balance sheet can be most of a year old (31 Mar for an
+        # Indian company valued in January). When the store holds the
+        # company's interim balance sheet (30 Sep), the company is valued AT
+        # that date: the equity bridge and the share count come from it, only
+        # the part of Year 1 after it is counted (the rest has already
+        # happened and sits in that balance sheet), and the cash flows are
+        # discounted from it. Value at the interim date:
+        #   (EV at year end - s x PV of Year 1) x (1 + WACC)^s,
+        #   s = months elapsed / 12
+        # which counts (1 - s) of Year 1 at (1 - s) years, Year k at k - s.
+        _itm, _itm_why = (None, None)
+        _itm_info = {"used": False}
+        if interim_balance:
+            _itm, _itm_why = _interim_record(raw_ticker, market, info, _base_fy)
+        _itm_lines = (_itm or {}).get("lines") or {}
+        if _itm is not None:
+            _need = [k for k in ("cash", "total_debt", "total_equity") if _itm_lines.get(k) is None]
+            _eq_a = None
+            _eq_r = find_row(balance_df, "total equity") or find_row(balance_df, "stockholders equity")
+            _bc0 = _bal_col_for(0)
+            if _eq_r and _bc0 is not None:
+                _eq_a = safe_float(balance_df, _eq_r, _bc0)
+            _eq_h = _itm_lines.get("total_equity_incl_nci") or _itm_lines.get("total_equity")
+            if _need:
+                _itm_why = f"interim balance sheet lacks {', '.join(_need)}"
+                _itm = None
+            elif _eq_a and _eq_h and not 0.5 <= _eq_h / _eq_a <= 2.0:
+                _itm_why = (f"interim equity {_eq_h:,.0f} is {_eq_h / _eq_a:.2f}x the annual "
+                            f"{_eq_a:,.0f}: possible misread, annual balance sheet kept")
+                _itm = None
+        if _itm is not None:
+            _s_el = _itm["months"] / 12.0
+            _pv1 = pv_fcffs[0] if pv_fcffs else 0.0
+
+            def _roll(_ev):
+                return (_ev - _s_el * _pv1) * ((1 + wacc) ** _s_el)
+            _itm_info = {"used": True, "period_end": str(_itm["period_end"]),
+                         "months_after_year_end": _itm["months"], "basis": _itm["basis"],
+                         "year_1_counted": round(1 - _s_el, 4),
+                         "enterprise_value_at_year_end": round(enterprise_value, 2),
+                         "source": _itm.get("source_url")}
+        else:
+            def _roll(_ev):
+                return _ev
+            if interim_balance and _itm_why:
+                _itm_info["why_not_used"] = _itm_why
+            elif not interim_balance:
+                _itm_info["why_not_used"] = "interim_balance=false"
+        enterprise_value_valued = _roll(enterprise_value)
+
         investments_row   = (find_row(balance_df, "long term investments")
                              or find_row(balance_df, "investments"))
         minority_row      = (find_row(balance_df, "minority interest")
@@ -4413,6 +4536,13 @@ def get_dcf(
                           + (" + inferred cash-like amount" if _inferred_cashlike else ""))
         else:
             cash_basis = "company total cash (no balance-sheet cash line)"
+        if _itm is not None:
+            _L = _itm_lines
+            total_cash = ((_L.get("cash") or 0.0) + (_L.get("current_investments") or 0.0)
+                          + (0.0 if exclude_bank_balances else (_L.get("other_bank_balances") or 0.0)))
+            cash_basis = (f"interim balance sheet {_itm['period_end']}: cash + current investments"
+                          + (" + other bank balances" if not exclude_bank_balances else ""))
+            investments_raw = _L.get("long_term_investments") or 0.0
 
         # Avoid double-counting: only add investments if different from total_cash
         # yfinance sometimes returns same value for both
@@ -4425,6 +4555,8 @@ def get_dcf(
         # Stored from pipeline 2026-12-31a on; 0 for rows ingested earlier.
         _eqm_row = find_row(balance_df, "equity accounted holdings")
         _eqm0 = safe_float(balance_df, _eqm_row, 0) or 0.0
+        if _itm is not None:
+            _eqm0 = _itm_lines.get("equity_method_investments") or 0.0
 
         # Minority interest: the filed figure, no cap. (The cap at 20% of EV
         # hid wrong data instead of fixing it; the pipeline now stores the
@@ -4455,6 +4587,10 @@ def get_dcf(
         # each subsidiary, so its outside holders' claim is taken off at what
         # it is worth, not at book. Groups in holdings.csv only; never on a
         # standalone run (the sum of the parts' parent valuation).
+        if _itm is not None:
+            # the gate above checked the annual figures; the bridge takes the
+            # interim date's (no tag in the filing = no minority holders)
+            minority_interest = abs(_itm_lines.get("minority_interest") or 0.0)
         minority_interest_book = minority_interest
         _mi_listed = None
         _mi_basis = "filed (book value)"
@@ -4481,6 +4617,8 @@ def get_dcf(
                                 + "; ".join(_mi_listed["skipped"]))
         # Current loans given: a financial asset, added in the bridge
         _loans0 = loans_series[0] if loans_series else 0.0
+        if _itm is not None:
+            _loans0 = _itm_lines.get("loans_current") or 0.0
         if _loans0 and ca_series[0] and _loans0 > 0.10 * ca_series[0]:
             _dq_warnings.append(
                 f"Current loans given ({_loans0:,.0f}) are over 10% of current assets and "
@@ -4489,6 +4627,17 @@ def get_dcf(
         # Non-current trade payables: long-dated supplier credit, debt-like
         _ntp0 = ((safe_float(balance_df, ntp_row, _bcol0) or 0.0)
                  if (ntp_row and _bcol0 is not None) else 0.0)
+        if _itm is not None:
+            _ntp0 = _itm_lines.get("trade_payables_noncurrent") or 0.0
+        _debt_bridge = total_debt
+        if _itm is not None:
+            _debt_bridge = _itm_lines.get("total_debt") or 0.0
+            _itm_info["bridge"] = {k: round(v, 2) for k, v in (
+                ("cash", total_cash), ("total_debt", _debt_bridge),
+                ("minority_interest_book", minority_interest_book),
+                ("long_term_investments", investments), ("equity_method", _eqm0),
+                ("loans_current", _loans0), ("noncurrent_trade_payables", _ntp0))}
+            _itm_info["annual_total_debt"] = round(total_debt or 0.0, 2)
         if _ntp0 and enterprise_value and _ntp0 > 0.05 * abs(enterprise_value):
             _dq_warnings.append(
                 f"Non-current trade payables ({_ntp0:,.0f}) are over 5% of enterprise "
@@ -4502,16 +4651,29 @@ def get_dcf(
                 f"value and are deducted as debt. They are estimated from finance costs and "
                 f"lease payments; documented figures in lease_inputs.csv would replace the estimate.")
         equity_value_dcf = (
-            enterprise_value
+            enterprise_value_valued
             + total_cash
             + _loans0
             + investments
             + _eqm0
-            - total_debt
+            - _debt_bridge
             - _lease_liab
             - _ntp0
             - minority_interest
         )
+
+        # Share count at the interim date, when the pipeline found it
+        # consistent with Yahoo's or the annual count (else it stores none)
+        if _itm is not None:
+            _sh_i = _itm.get("shares")
+            _itm_info["annual_shares"] = shares_outstanding
+            if _sh_i and _sh_i > 0:
+                shares_outstanding = float(_sh_i)
+                _itm_info["shares"] = shares_outstanding
+            else:
+                _itm_info["shares"] = None
+                _itm_info["shares_note"] = "no checked share count in the interim filing; annual count kept"
+            _itm_info["enterprise_value_at_interim_date"] = round(enterprise_value_valued, 2)
 
         # ── Intrinsic Value ───────────────────────────────────────────────────
         intrinsic_value_per_share = equity_value_dcf / shares_outstanding
@@ -4519,7 +4681,7 @@ def get_dcf(
         # ── Terminal sensitivity: terminal growth x return on new capital ────
         # Explicit years held as computed; each cell re-solves the terminal
         # value with one stage (no fade): FCFF = NOPAT x (1 - g / RONIC).
-        _bridge_net = equity_value_dcf - enterprise_value
+        _bridge_net = equity_value_dcf - enterprise_value_valued
         _g0 = terminal_growth_rate
         _cols = [("WACC", wacc), ("WACC + 2.5 pts", wacc + 0.025),
                  ("WACC + 5 pts", wacc + 0.05), ("WACC + 10 pts", wacc + 0.10)]
@@ -4535,7 +4697,7 @@ def get_dcf(
                 _dn_g = _term_d_nct * (1 + _gg) / (1 + _g0)
                 _f_g = _nop_g * (1 - _gg / _ron) + _dn_g
                 _tv_g = _f_g / (wacc - _gg) if _f_g > 0 else 0.0
-                _ev_g = total_pv_fcff + _tv_g / ((1 + wacc) ** projection_years)
+                _ev_g = _roll(total_pv_fcff + _tv_g / ((1 + wacc) ** projection_years))
                 _cells[_lbl] = round((_ev_g + _bridge_net) / shares_outstanding, 2)
             _grid_rows.append({"terminal_growth": round(_gg, 4), "value_per_share": _cells})
         terminal_sensitivity = {
@@ -4876,20 +5038,29 @@ def get_dcf(
             "cash_like_in_bridge": round(cashlike_series[0] + _inferred_cashlike, 2),
             "investments":        round(investments,       2),
             "total_debt":         total_debt,
+            "total_debt_in_bridge": round(_debt_bridge, 2),
+            "enterprise_value_valued": round(enterprise_value_valued, 2),
             "minority_interest":  round(minority_interest, 2),
             "minority_interest_book": round(minority_interest_book, 2),
             "minority_interest_basis": _mi_basis,
             "minority_listed_subsidiaries": (_mi_listed or {}).get("subs") or None,
             "shares_outstanding": shares_outstanding,
             "bridge_lines": {
-                "cash_and_equivalents":       round(cash_series[0], 2),
-                "other_bank_balances":        round(_obb_in_bridge, 2),
+                "as_of":                      (_itm_info.get("period_end") if _itm is not None
+                                               else "latest annual balance sheet"),
+                "enterprise_value":           round(enterprise_value_valued, 2),
+                "cash_and_equivalents":       round(_itm_lines.get("cash") or 0.0, 2) if _itm is not None
+                                              else round(cash_series[0], 2),
+                "other_bank_balances":        (round(0.0 if exclude_bank_balances else
+                                                     (_itm_lines.get("other_bank_balances") or 0.0), 2)
+                                               if _itm is not None else round(_obb_in_bridge, 2)),
                 "other_bank_balances_note":   ("may include restricted balances (margin money, "
                                                "escrow, unpaid dividend accounts); add "
                                                "exclude_bank_balances=true to leave them out"
                                                if _obb0 else None),
-                "current_investments":        round(cashlike_series[0] - _obb0, 2),
-                "inferred_cash_like":         round(_inferred_cashlike, 2),
+                "current_investments":        (round(_itm_lines.get("current_investments") or 0.0, 2)
+                                               if _itm is not None else round(cashlike_series[0] - _obb0, 2)),
+                "inferred_cash_like":         0.0 if _itm is not None else round(_inferred_cashlike, 2),
                 "current_loans_given":        round(_loans0, 2),
                 "non_current_investments":    round(investments, 2),
                 "equity_accounted_holdings":  round(_eqm0, 2),
@@ -4897,7 +5068,7 @@ def get_dcf(
                                                    "method, at carrying value: associates and joint "
                                                    "ventures (consolidated) or subsidiaries at cost "
                                                    "(standalone)" if _eqm0 else None),
-                "borrowings":                 round(-total_debt, 2),
+                "borrowings":                 round(-_debt_bridge, 2),
                 "lease_liabilities": round(-_lease_liab, 2),
                 "lease_estimate":             _lease,
                 "non_current_trade_payables": round(-_ntp0, 2),
@@ -5154,8 +5325,10 @@ def get_dcf(
                              "fit fails and a flat margin is used instead."),
                 },
                 "acquisition_pro_forma": _acq_info,
+                "interim_balance_sheet": _itm_info,
                 "operating_margin": {
                     "basis":            margin_basis,
+                    "basis_source":     _margin_basis_source,
                     "used":             round(margin_used, 4),
                     "path":             ([round(m, 4) for m in margin_path]
                                          if margin_path else None),
@@ -5318,7 +5491,7 @@ def get_reverse_dcf(
     market_return: Optional[float] = Query(None),
     beta_floor: float = Query(0.50),
     beta_ceiling: float = Query(2.50),
-    margin_basis: str = Query("current"),
+    margin_basis: Optional[str] = Query(None),
 ):
     """Reverse DCF on the SAME engine as the DCF tab (Dec 2026).
 
@@ -7890,7 +8063,7 @@ def get_technicals(
         return {"error": f"Technicals failed: {e}"}
         
 # ── RESIDUAL INCOME MODEL AND JUSTIFIED PRICE TO BOOK ────────────────────────
-RIM_BUILD = ("2026-12-29a (banks valued on adjusted book value, book less net NPAs, "
+RIM_BUILD = ("2027-01-03a (share count from the interim balance sheet when the store holds one for the year after the latest annual year (book value stays annual; decided with Yllod, 1 Jan 2027); 2026-12-29a (banks valued on adjusted book value, book less net NPAs, "
              "as Indian brokers do: residual income and justified P/B start from it, "
              "market P/ABV shown next to P/B; plain book, labelled, when no NPA is filed; "
              "justified price to book and market-implied ROE alongside; "
@@ -8058,6 +8231,22 @@ def get_residual_income(
                              "so a residual income model cannot be built."}
 
         y_bv = max(equity)
+        # Share count at the interim date (30 Sep for March year ends) when
+        # stored: bonus issues, splits and mergers since the annual year end
+        # are in it. Book value and earnings stay annual (decided 1 Jan 2027).
+        _rim_itm_info = {"used": False}
+        try:
+            _ri, _ri_why = _interim_record(raw, market, info, y_bv)
+        except Exception as _e:
+            _ri, _ri_why = None, str(_e)[:100]
+        if _ri and _ri.get("shares") and _ri["shares"] > 0:
+            _rim_itm_info = {"used": True, "period_end": str(_ri["period_end"]),
+                             "shares": float(_ri["shares"]), "annual_shares": shares}
+            shares = float(_ri["shares"])
+        elif _ri:
+            _rim_itm_info["why_not_used"] = "the interim filing has no checked share count"
+        elif _ri_why:
+            _rim_itm_info["why_not_used"] = _ri_why
         bv0 = equity[y_bv]
         if not bv0 or bv0 <= 0:
             return {"error": "Book value is zero or negative. A residual income model "
@@ -8245,6 +8434,7 @@ def get_residual_income(
 
         return {
             "rim_build":  RIM_BUILD,
+            "interim_share_count": _rim_itm_info,
             "ticker":     raw,
             "market":     market,
             "data_source": data_source,
