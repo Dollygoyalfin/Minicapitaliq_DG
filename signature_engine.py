@@ -21,7 +21,7 @@ import pandas as pd
 import numpy as np
 from data_store import _conn
 
-SIGNATURE_BUILD = "2027-01-03a (weekly sampling keeps each stock's last trading day of every week, so a market closed on Friday keeps that week and each stock keeps its own latest close (US stopped at 18 Dec 2026 when 25 Dec and 1 Jan were holidays); clean-up removes only earlier rows of the same stock and week; 2027-01-01: beta leaves out daily moves over 40% from the stock and the index; 2026-09-27: update writes recent window only; table stays weekly)"
+SIGNATURE_BUILD = "2027-01-03b (update rebuilds in full when a split or bonus was first recorded in the last 72 hours, so weekly rows before it move to the new price basis; 2027-01-03a: weekly sampling keeps each stock's last trading day of every week, so a market closed on Friday keeps that week and each stock keeps its own latest close (US stopped at 18 Dec 2026 when 25 Dec and 1 Jan were holidays); clean-up removes only earlier rows of the same stock and week; 2027-01-01: beta leaves out daily moves over 40% from the stock and the index; 2026-09-27: update writes recent window only; table stays weekly)"
 
 
 def _init_table():
@@ -448,7 +448,21 @@ if __name__ == "__main__":
     elif cmd == "update":
         # Routine refresh: recompute only recent days, no TRUNCATE.
         # This is what the nightly workflow should call, not "backfill".
-        backfill_signatures(full_rebuild=False, recent_days=30)
+        # Except after a new split or bonus (3 Jan 2027): the price history
+        # before it was rescaled, and weekly rows older than 30 days would
+        # keep the old basis (a 1:20 split reads as a 95% crash in momentum
+        # and in the journal's returns). Then rebuild everything (3 minutes).
+        try:
+            from data_store import new_splits_since
+            n_new = new_splits_since(72)
+        except Exception:
+            n_new = 0
+        if n_new:
+            print(f"{n_new} split or bonus event(s) recorded in the last 72 hours: "
+                  f"full rebuild so older rows use the new price basis.")
+            backfill_signatures(full_rebuild=True)
+        else:
+            backfill_signatures(full_rebuild=False, recent_days=30)
     elif cmd == "init":
         _init_table()
     else:
