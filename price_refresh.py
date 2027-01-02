@@ -58,7 +58,7 @@ if hasattr(sys.stdout, "reconfigure"):
     sys.stdout.reconfigure(encoding="utf-8", errors="replace", line_buffering=True)
 from data_store import _conn
 
-PRICE_BUILD = ("2027-01-01j (rows off Yahoo by one constant ratio taken as a split or bonus missing from Yahoo's list (BOSCHLTD 2021); NSE priced from BSE; 2027-01-01i: Yahoo asked up to 3 times per symbol and refused tickers retried in a second pass; old dividend-adjusted rows recognised beyond 25% (high-dividend stocks); unexplained rows listed with examples; 2027-01-01h: rebuild reads on one shared connection and pauses 0.5 s, about twice as fast; 2027-01-01g: an unknown option stops the run, so a mistyped --dry-run never writes; 2027-01-01f: repair asks Yahoo from a start date, not a period: 6y is not a Yahoo period and came back empty for every ticker; 2027-01-01e: rebuild shows progress and time left on the screen; results written line by line when redirected; 2027-01-01d: from the price_sources.csv date the other exchange's close always wins and stale old-exchange rows are deleted; no Yahoo fallback fetch of a moved ticker's old symbol; 2027-01-01c: tickers listed only on another exchange priced from it (price_sources.csv: HERCULES on BSE); 2027-01-01b: US closes split-only like NSE, not dividend-adjusted; rebuild us moves the stored US history; rebuild covers the whole stored history; 2027-01-01: refresh starts after the last day with full coverage; split repair rebuilds the whole stored history on a split-only basis and never stores today's bar; REIT and InvIT series kept; 2026-10-06: DB reconnect; no mid-session US closes)")
+PRICE_BUILD = ("2027-01-03b (splits and bonuses: found on the ex-date from NSE's adjusted previous close (any size, a market move cannot trigger it), saved to corporate_splits and the stored history rescaled once, Yahoo's split list read to confirm; Yahoo's split list also saved whenever a history is repaired; the Yahoo jump guard checks moves of 30% or more (was 40%, which missed a 1:2 bonus) once per ticker; splits command seeds events since 2025 for a market; 2027-01-03a: price history starts on a set date for a company whose business changed (HEGAM from 7 Sep 2026, the HEG demerger record date): earlier rows are removed by repair and never re-added; 2027-01-01j (rows off Yahoo by one constant ratio taken as a split or bonus missing from Yahoo's list (BOSCHLTD 2021); NSE priced from BSE; 2027-01-01i: Yahoo asked up to 3 times per symbol and refused tickers retried in a second pass; old dividend-adjusted rows recognised beyond 25% (high-dividend stocks); unexplained rows listed with examples; 2027-01-01h: rebuild reads on one shared connection and pauses 0.5 s, about twice as fast; 2027-01-01g: an unknown option stops the run, so a mistyped --dry-run never writes; 2027-01-01f: repair asks Yahoo from a start date, not a period: 6y is not a Yahoo period and came back empty for every ticker; 2027-01-01e: rebuild shows progress and time left on the screen; results written line by line when redirected; 2027-01-01d: from the price_sources.csv date the other exchange's close always wins and stale old-exchange rows are deleted; no Yahoo fallback fetch of a moved ticker's old symbol; 2027-01-01c: tickers listed only on another exchange priced from it (price_sources.csv: HERCULES on BSE); 2027-01-01b: US closes split-only like NSE, not dividend-adjusted; rebuild us moves the stored US history; rebuild covers the whole stored history; 2027-01-01: refresh starts after the last day with full coverage; split repair rebuilds the whole stored history on a split-only basis and never stores today's bar; REIT and InvIT series kept; 2026-10-06: DB reconnect; no mid-session US closes)")
 
 MAX_BACKFILL_DAYS = 90      # never try to heal more than this in one run
 STALE_AFTER_DAYS = 5        # calendar days; covers a weekend plus a holiday
@@ -177,12 +177,15 @@ def _num(x):
         return None
 
 
-def parse_bhavcopy(raw: bytes):
+def parse_bhavcopy(raw: bytes, with_prev: bool = False):
     """Pure function. Accepts either format NSE publishes:
       - UDiFF zip (since Jul 2024): TradDt, TckrSymb, SctySrs, ClsPric, TtlTradgVol
       - sec_bhavdata_full CSV:      SYMBOL, SERIES, DATE1, CLOSE_PRICE, TTL_TRD_QNTY
     Returns {symbol: (close, volume)} and the trade date, preferring the EQ
-    series when a symbol trades in more than one."""
+    series when a symbol trades in more than one. with_prev=True adds a third
+    result, {symbol: previous close} (PrvsClsgPric / PREV_CLOSE): NSE sets it
+    on the ex-date of a split or bonus to the adjusted close, which is how
+    the nightly refresh sees the event (3 Jan 2027)."""
     if raw[:2] == b"PK":
         with zipfile.ZipFile(io.BytesIO(raw)) as z:
             name = next(n for n in z.namelist() if n.lower().endswith(".csv"))
@@ -194,13 +197,15 @@ def parse_bhavcopy(raw: bytes):
     if {"TckrSymb", "ClsPric"} <= f:
         k_sym, k_ser, k_cls, k_vol, k_dt = ("TckrSymb", "SctySrs", "ClsPric",
                                            "TtlTradgVol", "TradDt")
+        k_prev = "PrvsClsgPric"
     elif {"SYMBOL", "CLOSE_PRICE"} <= f:
         k_sym, k_ser, k_cls, k_vol, k_dt = ("SYMBOL", "SERIES", "CLOSE_PRICE",
                                            "TTL_TRD_QNTY", "DATE1")
+        k_prev = "PREV_CLOSE"
     else:
         raise ValueError(f"Unrecognised bhavcopy columns: {sorted(f)[:8]}")
 
-    out, trade_date = {}, None
+    out, trade_date, prevs = {}, None, {}
     for row in reader:
         row = {k.strip() if k else k: (v.strip() if isinstance(v, str) else v)
                for k, v in row.items()}
@@ -214,13 +219,22 @@ def parse_bhavcopy(raw: bytes):
             continue                       # EQ wins over BE/BZ duplicates
         vol = _num(row.get(k_vol))
         out[sym.upper()] = (cls, int(vol) if vol is not None else None)
+        pv = _num(row.get(k_prev))
+        if pv and pv > 0:
+            prevs[sym.upper()] = pv
+        else:
+            prevs.pop(sym.upper(), None)
         if trade_date is None:
             trade_date = row.get(k_dt)
+    if with_prev:
+        return out, trade_date, prevs
     return out, trade_date
 
 
-def fetch_bhavcopy(d: date):
-    """None on a holiday or when NSE is unreachable; parsed dict otherwise."""
+def fetch_bhavcopy(d: date, with_prev: bool = False):
+    """{"__error__": reason} on a holiday or when NSE is unreachable; parsed
+    dict otherwise. with_prev=True: the previous closes ride along under the
+    key "__prev__" (never a symbol)."""
     from india_data_pipeline import _nse_get
     urls = (
         f"https://nsearchives.nseindia.com/content/cm/"
@@ -232,8 +246,10 @@ def fetch_bhavcopy(d: date):
     for u in urls:
         try:
             resp = _nse_get(u, retries=2)
-            closes, _ = parse_bhavcopy(resp.content)
+            closes, _, prevs = parse_bhavcopy(resp.content, with_prev=True)
             if closes:
+                if with_prev:
+                    closes["__prev__"] = prevs
                 return closes
         except Exception as e:
             last_err = str(e)[:100]
@@ -256,15 +272,22 @@ def refresh_india():
           + f"; checking {len(days)} weekday(s) from {start} via NSE bhavcopy")
 
     wanted = {t.replace(".NS", ""): t for t in tickers}
+    alt_src = _price_sources()          # BSE-only and other-source tickers: not NSE closes
     total, got_days, errors = 0, 0, 0
     for d in days:
-        res = fetch_bhavcopy(d)
+        res = fetch_bhavcopy(d, with_prev=True)
         if "__error__" in res:
             errors += 1
             # 404 on a holiday is normal; only report the reason once
             if errors == 1:
                 print(f"  {d}: no file ({res['__error__']})")
             continue
+        prevs = res.pop("__prev__", {}) or {}
+        try:
+            _nse_split_events(d, {wanted[s]: p for s, p in prevs.items()
+                                  if s in wanted and wanted[s] not in alt_src})
+        except Exception as e:
+            print(f"  {d}: split check failed ({str(e)[:80]}); the Yahoo split guard still runs")
         rows = [(wanted[s], d, c, v) for s, (c, v) in res.items() if s in wanted]
         try:
             total += _bulk_upsert(rows)
@@ -286,6 +309,100 @@ def refresh_india():
     total += refresh_other_exchanges(tickers)
     print(f"India: {total:,} rows written.")
     return total
+
+
+NSE_EVENT_MIN_RATIO = 1.08      # below this a previous-close change is a rights
+                                # issue or a data gap, not a split or bonus
+NSE_EVENTS = []                 # (ticker, ex_date, ratio) found this run
+
+
+def clean_ratio(r: float, prev_nse: float, max_den: int = 10):
+    """n/m (m <= max_den) that explains NSE's adjusted previous close to its
+    tick: NSE sets it to our stored close / ratio rounded to 5 paise, so
+    |stored / (n/m) - prev_nse| <= 0.05 (+ 0.02% for float noise). A rights
+    issue's adjustment is not a clean ratio to the tick. None if none does."""
+    if not r or r <= 0:
+        return None
+    inv = r < 1
+    x = 1 / r if inv else r
+    best = None
+    for m in range(1, max_den + 1):
+        n = round(x * m)
+        if n <= m:
+            continue
+        q = n / m
+        if best is None or abs(q - x) < abs(best - x):
+            best = q
+    if best is None:
+        return None
+    q = 1 / best if inv else best
+    stored = r * prev_nse
+    return q if abs(stored / q - prev_nse) <= 0.05 + 0.0002 * prev_nse else None
+
+
+def _nse_split_events(d: date, prevs: dict):
+    """Splits and bonuses with ex-date d (3 Jan 2027): NSE's previous close for
+    d is the adjusted one, so stored last close / NSE previous close is the
+    ratio (a 1:10 bonus as well as a 1:5 split; a market move cannot produce
+    it, both figures are the same day's close). Only tickers whose last
+    stored close is the last full session before d are compared. A found
+    event is saved (corporate_splits) and the stored history before d is
+    rescaled (close / ratio, volume x ratio), once: after the rescale the
+    ratio reads 1, so a rerun finds nothing."""
+    if not prevs:
+        return []
+    conn = _conn()
+    try:
+        with conn.cursor() as cur:
+            cur.execute("""SELECT date FROM price_history WHERE ticker = ANY(%s) AND date < %s
+                           GROUP BY date HAVING COUNT(*) >= 0.5 * %s
+                           ORDER BY date DESC LIMIT 1""", (list(prevs), d, len(prevs)))
+            r0 = cur.fetchone()
+            if not r0:
+                return []
+            last_session = r0[0]
+            cur.execute("""SELECT ticker, close FROM price_history
+                           WHERE ticker = ANY(%s) AND date = %s AND close > 0""",
+                        (list(prevs), last_session))
+            stored = dict(cur.fetchall())
+    finally:
+        conn.close()
+    found = []
+    for t, p in prevs.items():
+        c = stored.get(t)
+        if not c:
+            continue
+        r = c / p
+        if 1 / NSE_EVENT_MIN_RATIO < r < NSE_EVENT_MIN_RATIO:
+            continue
+        q = clean_ratio(r, p)
+        if q is None:
+            print(f"    {t}: {d} NSE previous close {p:,.2f} vs stored {c:,.2f} (x{r:.4f}), "
+                  f"not a clean split or bonus ratio: left alone (rights issue? data gap?)")
+            continue
+        found.append((t, q))
+    for t, q in found:
+        new = False
+        try:
+            from data_store import save_split
+            new = save_split(t, d, q, "NSE bhavcopy previous close")
+        except ImportError:
+            pass
+        conn = _conn()
+        try:
+            with conn.cursor() as cur:
+                cur.execute("""UPDATE price_history SET close = close / %s,
+                                      volume = CASE WHEN volume IS NULL THEN NULL
+                                                    ELSE ROUND(volume * %s) END
+                               WHERE ticker = %s AND date < %s""", (q, q, t, d))
+                n = cur.rowcount
+            conn.commit()
+        finally:
+            conn.close()
+        NSE_EVENTS.append((t, d, q))
+        print(f"    {t}: split or bonus x{q:g} ex {d} (NSE previous close); "
+              f"{n:,} earlier closes rescaled" + ("" if new else " (event already recorded)"))
+    return found
 
 
 def _price_sources():
@@ -475,7 +592,11 @@ def refresh_us():
 # day - which would trip the paper book's stop rule and poison every
 # momentum rank. Such jumps are detected here and the ticker's history is
 # re-downloaded fully adjusted.
-def detect_splits(days_back: int = 10, threshold: float = 0.40):
+def detect_splits(days_back: int = 10, threshold: float = 0.30):
+    # 30% (3 Jan 2027; was 40%, which missed a 1:2 bonus, -33%). Smaller
+    # events (a 1:4 bonus is -20%, the size of a circuit move) are found
+    # exactly from NSE's previous close in refresh_india; this Yahoo-based
+    # guard is the backstop for the US and for days the bhavcopy missed.
     conn = _conn()
     try:
         with conn.cursor() as cur:
@@ -749,6 +870,135 @@ def repair_history(ticker: str, years: int = 5, dry_run: bool = False, reader=No
             reader.close()
 
 
+# Price history that belongs to today's business only (3 Jan 2027). HEG
+# demerged its graphite business (about 99% of revenue) with record date
+# 7 Sep 2026; the renamed company (HEGAM) opened about 64% lower that day.
+# Earlier closes price a different business and would read as a crash in
+# the momentum, trend and 52-week signatures.
+PRICE_HISTORY_START = {
+    "HEGAM.NS": date(2026, 9, 7),
+}
+
+
+def _save_splits(ticker, splits, source="Yahoo split list"):
+    """Keep the split and bonus events (3 Jan 2027): the DCF multiplies a share
+    count by every ratio dated after the count. Returns how many were new."""
+    if not splits:
+        return 0
+    try:
+        from data_store import save_split
+    except ImportError:                  # data_store older than 2027-01-03
+        return 0
+    new = 0
+    for d, r in sorted(splits.items()):
+        try:
+            if r and r > 0 and abs(r - 1) > 1e-9:
+                new += bool(save_split(ticker, d, r, source))
+        except Exception as e:
+            print(f"    {ticker}: split {d} x{r:g} not saved ({str(e)[:60]})")
+    return new
+
+
+def calendar_events(since: date, until: date = None, ticker: str = None):
+    """{ticker: {ex_date: factor}} from event_calendar (NSE corporate actions,
+    filled by events_calendar.py): bonus and split rows, the ratio read from
+    NSE's subject by paper_portfolio.action_factor; a split and a bonus on
+    the same day multiply (Bosch, 23 Dec 2026: 1:5 split and 3:1 bonus, x20).
+    Rows whose ratio cannot be read are listed under None."""
+    try:
+        from paper_portfolio import action_factor
+    except Exception:
+        return {}
+    until = until or date.today()
+    conn = _conn()
+    try:
+        with conn.cursor() as cur:
+            cur.execute("SELECT to_regclass('event_calendar') IS NOT NULL")
+            if not cur.fetchone()[0]:
+                return {}
+            cur.execute("""SELECT ticker, event_date, kind, title FROM event_calendar
+                           WHERE kind IN ('bonus', 'split') AND event_date >= %s
+                             AND event_date <= %s AND (%s::text IS NULL OR ticker = %s)
+                           ORDER BY ticker, event_date""", (since, until, ticker, ticker))
+            rows = cur.fetchall()
+    finally:
+        conn.close()
+    out = {}
+    for t, d, kind, title in rows:
+        f = action_factor(kind, title)
+        ev = out.setdefault(t, {})
+        if f is None:
+            ev.setdefault(None, []).append((d, title))
+        else:
+            ev[d] = ev.get(d, 1.0) * f
+    return out
+
+
+def record_splits(market: str, since: date = date(2025, 1, 1), dry_run: bool = False,
+                  pause: float = 0.5):
+    """One-off seed (3 Jan 2027): events since `since` for every ticker of a
+    market. India: NSE's corporate actions (event_calendar) first, with
+    NSE's ex-date; Yahoo's split list fills the rest, and a Yahoo ratio that
+    disagrees with NSE's is printed for a check. US: Yahoo's split list.
+    Prices are not touched (the split-only rebuild already adjusted them)."""
+    tickers = sorted(universe(market))
+    cal = calendar_events(since) if market == "india" else {}
+    if market == "india":
+        n_cal = sum(len([d for d in v if d is not None]) for v in cal.values())
+        print(f"NSE corporate actions in event_calendar since {since}: {n_cal} event(s) "
+              f"on {len(cal)} ticker(s)" + ("" if cal else " (none: run python events_calendar.py all)"))
+        for t, ev in sorted(cal.items()):
+            for d, title in ev.get(None, []):
+                print(f"    {t:<16} {d}  ratio not readable from '{title}': CHECK by hand")
+    if cal and not dry_run:
+        # saved first, so a Yahoo rate limit later cannot leave them out
+        for t in tickers:
+            ev = {d: f for d, f in (cal.get(t) or {}).items() if d is not None}
+            if ev:
+                _save_splits(t, ev, source="NSE corporate actions")
+    print(f"Split events since {since} for {len(tickers)} {market} tickers"
+          + (" (dry run, nothing written)" if dry_run else ""))
+    found, empty_run, no_data = [], 0, []
+    for i, t in enumerate(tickers, 1):
+        if i == 1 or i % 25 == 0 or i == len(tickers):
+            sys.stderr.write(f"  splits {market}: {i}/{len(tickers)}\n")
+            sys.stderr.flush()
+        try:
+            yahoo, splits, _adj = _yahoo_split_only(t, since)
+        except Exception as e:
+            yahoo, splits = None, {}
+            print(f"    {t}: failed ({str(e)[:60]})")
+        if not yahoo:
+            no_data.append(t)
+            empty_run += 1
+            if empty_run >= 15:
+                print(f"STOPPED after {i} of {len(tickers)}: 15 tickers in a row got nothing "
+                      f"from Yahoo (rate limit). Run the same command again later.")
+                break
+            continue
+        empty_run = 0
+        recent = {d: r for d, r in splits.items() if d >= since}
+        nse = {d: f for d, f in (cal.get(t) or {}).items() if d is not None}
+        for d, f in sorted(nse.items()):
+            near = {yd: yr for yd, yr in recent.items() if abs((yd - d).days) <= 3}
+            yr_txt = ("" if not near else
+                      ("; Yahoo agrees" if any(abs(v / f - 1) <= 0.01 for v in near.values())
+                       else f"; Yahoo says x{list(near.values())[0]:g}: CHECK"))
+            found.append((t, d, f))
+            print(f"    {t:<16} {d}  x{f:g} (NSE){yr_txt}")
+            for yd in near:
+                recent.pop(yd)               # NSE's date and ratio kept
+        for d, r in sorted(recent.items()):
+            found.append((t, d, r))
+            print(f"    {t:<16} {d}  x{r:g} (Yahoo" + (", not in NSE's list)" if market == "india" and cal else ")"))
+        if recent and not dry_run:
+            _save_splits(t, recent)
+        time.sleep(pause)
+    print(f"{len(found)} split or bonus event(s) since {since}"
+          + (f"; no Yahoo data: {len(no_data)} ({', '.join(no_data[:15])})" if no_data else ""))
+    return found
+
+
 def _repair_history(ticker, years, dry_run, reader):
     oldest = reader.query("SELECT MIN(date) FROM price_history WHERE ticker=%s", (ticker,))[0][0]
     # `years` back, or from the oldest stored close when the store reaches
@@ -756,7 +1006,13 @@ def _repair_history(ticker, years, dry_run, reader):
     start = date.today() - timedelta(days=int(years * 365.25))
     if oldest and oldest < start:
         start = oldest
+    hs = PRICE_HISTORY_START.get(ticker)
+    if hs and start < hs:
+        start = hs
     yahoo, splits, adj = _yahoo_split_only(ticker, start)
+    if hs and yahoo:
+        yahoo = {d: v for d, v in yahoo.items() if d >= hs}
+        splits = {d: r for d, r in splits.items() if d >= hs}
     if not yahoo:
         # said out loud: a rebuild blocked by Yahoo used to run for an hour
         # and write nothing at all (1 Jan 2027)
@@ -771,6 +1027,12 @@ def _repair_history(ticker, years, dry_run, reader):
                                    adj=adj, examples=examples,
                                    trust_yahoo=_yahoo_sourced(ticker),
                                    only_source_from=_price_source_since(ticker))
+    if hs:
+        before = [r[0] for r in reader.query(
+            "SELECT date FROM price_history WHERE ticker=%s AND date < %s", (ticker, hs))]
+        if before:
+            dels = sorted(set(dels) | set(before))
+            notes[f"deleted: before {hs} (price history starts then)"] = len(before)
     summary = ", ".join(f"{k} {v}" for k, v in sorted(notes.items()))
     split_txt = ", ".join(f"{d} x{r:g}" for d, r in sorted(splits.items())) or "none"
     print(f"    {ticker}: splits {split_txt}; {summary}"
@@ -782,6 +1044,7 @@ def _repair_history(ticker, years, dry_run, reader):
               + "; ".join(f"{d} stored {sc:,.2f} vs Yahoo {yc:,.2f}" for d, sc, yc in pick))
     if dry_run:
         return len(ups) + len(dels)
+    _save_splits(ticker, splits)
     n = _bulk_upsert([(ticker, d, c, v) for d, c, v in ups])
     if dels:
         conn = _conn()
@@ -860,11 +1123,45 @@ def rebuild_market(market: str, dry_run: bool = True, pause: float = 0.5):
 
 
 def split_guard():
-    jumps = detect_splits()
+    # Events the bhavcopy found tonight: history is already rescaled, so the
+    # Yahoo repair is skipped (it would undo the rescale while Yahoo has not
+    # listed the split yet); Yahoo's split list is only read to confirm.
+    for t, d, q in NSE_EVENTS:
+        try:
+            cal = {cd: f for cd, f in (calendar_events(d - timedelta(days=3), d + timedelta(days=3),
+                                                       ticker=t).get(t) or {}).items()
+                   if cd is not None}
+        except Exception:
+            cal = {}
+        if cal:
+            f = list(cal.values())[0]
+            print(f"  {t:<16} x{q:g} ex {d}: "
+                  + ("confirmed by NSE corporate actions" if abs(f / q - 1) <= 0.01
+                     else f"NSE corporate actions say x{f:g}: CHECK"))
+            continue
+        try:
+            _y, ys, _a = _yahoo_split_only(t, d - timedelta(days=10))
+            yr = {k: v for k, v in ys.items() if abs((k - d).days) <= 3}
+            if not _y:
+                msg = "Yahoo returned nothing; not confirmed"
+            elif not yr:
+                msg = "Yahoo lists NO split near this date: check the event (rights issue?)"
+            elif any(abs(v / q - 1) <= 0.01 for v in yr.values()):
+                msg = "confirmed by Yahoo"
+            else:
+                msg = f"Yahoo lists x{list(yr.values())[0]:g}: CHECK"
+        except Exception as e:
+            msg = f"Yahoo check failed ({str(e)[:50]})"
+        print(f"  {t:<16} x{q:g} ex {d}: {msg}")
+    done = {t for t, _d, _q in NSE_EVENTS}
+    jumps = [j for j in detect_splits() if j[0] not in done]
     if not jumps:
         return
-    print(f"\nPossible split/bonus on {len(jumps)} ticker(s) - re-adjusting history:")
+    by_ticker = {}
     for t, d, prev, cls in jumps:
+        by_ticker.setdefault(t, (d, prev, cls))
+    print(f"\nPossible split/bonus on {len(by_ticker)} ticker(s) - re-adjusting history:")
+    for t, (d, prev, cls) in sorted(by_ticker.items()):
         try:
             n = repair_history(t)
             status = f"repaired ({n:,} rows)" if n else "COULD NOT REPAIR (yfinance empty)"
@@ -948,6 +1245,14 @@ if __name__ == "__main__":
         sys.exit(0)
     if cmd == "rebuild" and len(sys.argv) > 2:
         rebuild_market(sys.argv[2].lower(), dry_run=dry)
+        sys.exit(0)
+    if cmd == "splits" and len(sys.argv) > 2:
+        # python price_refresh.py splits india|us [--dry-run]
+        mk = sys.argv[2].lower()
+        if mk not in ("india", "us"):
+            print("Usage: python price_refresh.py splits india|us [--dry-run]")
+            sys.exit(2)
+        record_splits(mk, dry_run=dry)
         sys.exit(0)
     if cmd in ("all", "india"):
         try:
