@@ -39,7 +39,7 @@ import json
 from datetime import date, timedelta
 from data_store import _conn
 
-PORTFOLIO_BUILD = "2027-01-02c (dcf_review.csv: a stock above +100% reviewed as genuine goes back on the shortlist; review and review-add commands; 2027-01-02b: shortlist leaves out DCF upside above +100%; builds on 2026-09-27c)"
+PORTFOLIO_BUILD = "2027-01-03a (a DCF the model refused to rate (Not Rated) counts as no usable DCF: off the upside tests, shown as DCF not rated; digest track-record line no longer breaks Telegram formatting; 2027-01-02c: dcf_review.csv: a stock above +100% reviewed as genuine goes back on the shortlist; review and review-add commands; 2027-01-02b: shortlist leaves out DCF upside above +100%; builds on 2026-09-27c)"
 
 # Don't repeat the same alert for the same reason within this many days
 ALERT_COOLDOWN_DAYS = 7
@@ -351,16 +351,20 @@ def market_summary(force: bool = False):
     try:
         with conn.cursor() as cur:
             for mkt, label, sym in (("india", "India", "₹"), ("us", "US", "$")):
-                # DISTINCT matters: there is one row per ticker per date, so
-                # a bare LIMIT 2 returns two rows of the SAME date and the
-                # join below then compares every stock against itself - which
-                # is exactly 0.0% every time.
-                cur.execute("""SELECT DISTINCT date FROM stock_signatures
-                               WHERE market=%s ORDER BY date DESC LIMIT 2""",
-                            (mkt,))
-                dates = [r[0] for r in cur.fetchall()]
-                if len(dates) < 2 or dates[0] == dates[1]:
+                # Signatures hold one row per stock per WEEK, on that stock's
+                # last trading day of the week (3 Jan 2027): normally Friday,
+                # Thursday in a holiday week, an earlier day for a stock
+                # suspended mid-week. So compare the two latest weeks stock
+                # by stock, not the two latest dates (one suspended stock's
+                # Tuesday would otherwise become "the previous date").
+                cur.execute("""SELECT date_trunc('week', date)::date AS wk, MAX(date)
+                               FROM stock_signatures WHERE market=%s
+                                 AND date >= CURRENT_DATE - 60
+                               GROUP BY 1 ORDER BY 1 DESC LIMIT 2""", (mkt,))
+                weeks = cur.fetchall()
+                if len(weeks) < 2:
                     continue
+                (wk0, d0), (wk1, d1) = weeks
                 # Equal-weight move: mean of per-stock returns, not the change
                 # in an average price (that would count entries as returns)
                 cur.execute("""
@@ -368,10 +372,11 @@ def market_summary(force: bool = False):
                       SELECT (a.price / b.price - 1) * 100 AS chg
                       FROM stock_signatures a
                       JOIN stock_signatures b
-                        ON a.ticker = b.ticker AND b.date = %s
-                      WHERE a.date = %s AND a.market = %s
-                        AND b.price > 0
-                    ) t""", (dates[1], dates[0], mkt))
+                        ON a.ticker = b.ticker
+                       AND date_trunc('week', b.date)::date = %s
+                      WHERE date_trunc('week', a.date)::date = %s
+                        AND a.market = %s AND b.price > 0
+                    ) t""", (wk1, wk0, mkt))
                 move = cur.fetchone()[0]
                 # Breadth must use pct_vs_200dma (the raw price/dma200 - 1),
                 # NOT rank_vs_200dma. The rank is a cross-sectional percentile,
@@ -380,18 +385,19 @@ def market_summary(force: bool = False):
                 cur.execute("""SELECT
                        AVG(CASE WHEN pct_vs_200dma > 0 THEN 1.0 ELSE 0.0 END) * 100,
                        COUNT(pct_vs_200dma)
-                     FROM stock_signatures WHERE market=%s AND date=%s""",
-                     (mkt, dates[0]))
+                     FROM stock_signatures WHERE market=%s
+                       AND date_trunc('week', date)::date = %s""",
+                     (mkt, wk0))
                 breadth, n_breadth = cur.fetchone()
                 if not n_breadth:
                     breadth = None
                 if move is not None and breadth is not None:
                     # Signatures are sampled weekly, so name the window rather
                     # than letting it read as a day's move.
-                    span = (dates[0] - dates[1]).days
+                    span = (d0 - d1).days
                     out.append(
                         f"{label}: {move:+.1f}% equal-weight over {span}d "
-                        f"(to {dates[0]}), {breadth:.0f}% of {n_breadth} stocks "
+                        f"(to {d0}), {breadth:.0f}% of {n_breadth} stocks "
                         f"above their 200-day average")
     finally:
         conn.close()
@@ -631,9 +637,12 @@ def _track_record(cur, min_n: int = 20):
                 f"score. That is below the {min_n} needed to say anything about "
                 f"whether they work. Treat the list as a shortlist to research, "
                 f"not as a verdict._")
-    return (f"_{total:,} signals recorded, {mature:,} scoreable. Run "
-            f"`python signal_journal.py score` for the hit rate - it is the "
-            f"honest record and is not filtered to look good._")
+    # The command sits outside the italics: an underscore inside italics
+    # ("signal_journal") ends them early, and Telegram then refused the
+    # whole message, so the digest went out as plain text (2 Jan 2027).
+    return (f"_{total:,} signals recorded, {mature:,} scoreable._ Hit rate: "
+            f"`python signal_journal.py score` (the honest record, not "
+            f"filtered to look good).")
 
 
 def review_holdings(cur, holdings):
@@ -680,6 +689,12 @@ def review_holdings(cur, holdings):
         if reasons:
             out.append(f"• *{short}* - " + "; ".join(reasons))
     return out
+
+
+def _plain(text):
+    """Text safe inside Telegram's Markdown: no characters that open an
+    entity (a lone _ or * or ` makes Telegram refuse the whole message)."""
+    return str(text).replace("_", " ").replace("*", "").replace("`", "'").replace("[", "(")
 
 
 def _review_path(path=None):
@@ -803,8 +818,12 @@ def candidate_rows(cur, market: str, exclude=(), limit: int = 5,
           FROM signal_journal WHERE source='quality'
           ORDER BY ticker, signal_date DESC
         ), val AS (
+          -- A Not Rated verdict keeps the model's upside in the journal for
+          -- the record, but it is not a valuation: treat it as no DCF.
           SELECT DISTINCT ON (ticker) ticker,
-                 (detail->>'upside_pct')::float AS upside,
+                 CASE WHEN signal = 'Not Rated' THEN NULL
+                      ELSE (detail->>'upside_pct')::float END AS upside,
+                 signal AS dcf_signal,
                  signal_date
           FROM signal_journal
           WHERE source='dcf'
@@ -822,7 +841,8 @@ def candidate_rows(cur, market: str, exclude=(), limit: int = 5,
                (  q.score * 0.45
                 + COALESCE(l.rank_mom_12m, 50) * 0.30
                 + COALESCE(l.rank_vs_200dma, 50) * 0.15
-                + (100 - COALESCE(l.rank_volatility, 50)) * 0.10) AS composite
+                + (100 - COALESCE(l.rank_volatility, 50)) * 0.10) AS composite,
+               v.dcf_signal
         FROM companies c
         JOIN latest l ON l.ticker = c.ticker
         JOIN qual   q ON q.ticker = c.ticker
@@ -844,7 +864,7 @@ def candidate_rows(cur, market: str, exclude=(), limit: int = 5,
     exclude = set(exclude or ())
     out = []
     for (tkr, name, sec, grade, score, price, mom, trend, vol, upside,
-         comp) in cur.fetchall():
+         comp, dcf_signal) in cur.fetchall():
         if tkr in exclude or not price:
             continue
         review = None
@@ -865,7 +885,8 @@ def candidate_rows(cur, market: str, exclude=(), limit: int = 5,
         out.append({"ticker": tkr, "name": name, "sector": sec,
                     "grade": grade, "quality": score, "price": float(price),
                     "dcf_upside": upside, "composite": float(comp),
-                    "reasons": why, "review": review})
+                    "reasons": why, "review": review,
+                    "dcf_signal": dcf_signal})
         if len(out) >= limit:
             break
     return out
@@ -887,7 +908,9 @@ def find_candidates(cur, market: str, exclude, limit: int = 5,
         short = tkr.replace(".NS", "")
         sym = "₹" if tkr.endswith(".NS") else "$"
         up = c["dcf_upside"]
-        if up is None:
+        if up is None and c.get("dcf_signal") == "Not Rated":
+            val = "⚠ DCF not rated"
+        elif up is None:
             val = "⚠ no recent DCF"
         elif c.get("review"):
             val = f"DCF {up:+.0f}% ({c['review']})"
@@ -912,7 +935,7 @@ def find_candidates(cur, market: str, exclude, limit: int = 5,
         out.append("_Left out (DCF upside above "
                    f"{EXTREME_DCF_UPSIDE:+.0f}%, usually a model error):_ "
                    + "; ".join(f"{c['ticker'].replace('.NS', '')} {c['dcf_upside']:+.0f}% "
-                               f"({review_status(c['ticker'], c['dcf_upside'], reviews)[1]})"
+                               f"({_plain(review_status(c['ticker'], c['dcf_upside'], reviews)[1])})"
                                for c in held))
     return out
 
@@ -985,12 +1008,16 @@ def review_add(ticker, verdict, reason, expires=None, upside=None):
                 else:
                     print(f"{ticker} is not in companies. Nothing written.")
                     return 2
-            cur.execute("""SELECT (detail->>'upside_pct')::float, detail->>'dcf_build'
+            cur.execute("""SELECT (detail->>'upside_pct')::float, detail->>'dcf_build', signal
                            FROM signal_journal WHERE source='dcf' AND ticker=%s
                            ORDER BY signal_date DESC LIMIT 1""", (t,))
             row = cur.fetchone()
     finally:
         conn.close()
+    if row and row[2] == "Not Rated":
+        print(f"{t}'s latest DCF is Not Rated, so the upside limit does not apply "
+              f"and there is nothing to review. Nothing written.")
+        return 2
     if row:
         build = (row[1] or "").split(" ")[0]
         if upside is None:
