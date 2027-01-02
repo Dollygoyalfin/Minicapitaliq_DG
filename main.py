@@ -2090,7 +2090,7 @@ def get_convergence(
 # ─────────────────────────────────────────────────────────────────────────────
 
 # Requires: from fmp_data_layer import get_company_data   (add this import to main.py)
-DCF_BUILD = "2027-01-03a (default operating margin by sector: rolling 5-year margin for Energy and Basic Materials, latest year otherwise (Yllod, 2 Jan 2027); acquisitions.csv pro-forma revenue is also the base the revenue path grows from; interim balance sheet (India, from india_data_pipeline halfyear): equity bridge and share count at the interim date, value rolled forward to that date with only the rest of Year 1 counted; 2027-01-02a: acquisitions.csv: sourced pro-forma base-year revenue for base-year capital ratios when an acquisition was consolidated late in the year (TORNTPHARM/JB); history growth needs at least 3 year-on-year rates; forecast basis compared on the basis word only (MCX); 2027-01-01a: margin_basis=rolling5 option for calibration: each projected year's margin is the average of the 5 years before it, projected years included; default unchanged (current); 2026-12-31c: with a documented lambda below 1 the beta is the Damodaran global industry beta, not the regression against the Indian index (Yllod, 31 Dec 2026); 2026-12-31b: terminal-value check against the share of a company with the same growth path, constant cash margin, same WACC and terminal growth, + 10 points (Yllod, 31 Dec 2026; was the steady-state share at terminal growth from Year 1); cost-plus volume model from volume_inputs.csv: profit and plant follow volume, revenue and working capital follow volume x price, new plant only above the utilisation cap; 100-115% message no longer asks for a longer window at 10 years; beta clamped flag only when a bound applied; investments accounted for using the equity method added in the equity bridge; minority interest at or above total equity is not a data error when owners' equity is negative and the lines agree; default horizon 10 years (calibration of 31 Dec 2026: lowest median and 90th-percentile gap to price in both markets); listed stakes and listed subsidiaries' minority holders on shares held when entered, stake % otherwise; ROIC for the moat test and the capex-heavy exception on operating capital: CWIP left out except CWIP provably over 2 years old, strict ROIC shown alongside; minority holders of listed subsidiaries in holdings.csv at market value, the rest of the filed minority interest at book; under 2 years of revenue history: Not Meaningful unless a broker forecast for Years 1-2 or a given growth rate is used; documented lease figures from lease_inputs.csv; credit rating on borrowings only, lease-adjusted rating when lease-adjusted cover is below 1.5x; undocumented lease rate = government yield + 1 point; leases and borrowings each at their own rate; tax saving on debt at the marginal rate; India lease liabilities estimated from finance costs, bounded by lease payments, deducted as debt and in WACC; all 144 Yahoo industry labels mapped to Damodaran industries; cost of equity = risk-free + beta x mature-market premium + lambda x country risk premium, lambda 1 unless a documented override; actual cost of debt only up to the synthetic rate + 2 points and not below the risk-free rate; waste companies on Environmental & Waste Services; missing interest flagged; terminal value bands: capex-heavy exception only up to 100% of EV and with positive final-year FCFF; 100-115% forecast window too short; above 115% model breakdown; capex on producing assets: CWIP commissioned over 2 years, asset turnover fades to the historical median; terminal reinvestment = g / return on new capital, = WACC unless the ROIC moat test passes (then a 10-year fade to WACC); terminal sensitivity grid; broker forecast for Years 1-2 from forecasts.csv; cost of equity vs cost of debt and WACC-growth spread checks; terminal-value check against the steady-state share; terminal growth defaults to the rates table: India 5%, US 3%; working-capital check by industry; all three tabs take the DCF tab's inputs; one DCF engine for /dcf, /convergence and /reverse-dcf; sanity checks; missing years annualised; levered industry beta for financial firms; line-by-line working capital; maintenance + growth capex; industry beta on detailed industry, no floor on industry betas; synthetic cost of debt; no assumed debt; no MI cap; data-error gate)"
+DCF_BUILD = "2027-01-03b (share count moved to today by splits and bonuses with an ex-date after the count's own date (corporate_splits; interim count from its period end); a year with no cost line is missing data, not a 100% margin (revenue - operating income used when that exists; none for the latest year: not computed); fast growers: history growth above 25% capped in Year 1 at 30% (positive latest FCFF or median ROIC >= WACC + 5 points) or 25%, linear fade to terminal growth over 5 years, broker and volume paths unchanged; memory chips (MU, SNDK): margin = median of the last 5 actual years (Yllod, 2 Jan 2027); 2027-01-03a: default operating margin by sector: rolling 5-year margin for Energy and Basic Materials, latest year otherwise (Yllod, 2 Jan 2027); acquisitions.csv pro-forma revenue is also the base the revenue path grows from; interim balance sheet (India, from india_data_pipeline halfyear): equity bridge and share count at the interim date, value rolled forward to that date with only the rest of Year 1 counted; 2027-01-02a: acquisitions.csv: sourced pro-forma base-year revenue for base-year capital ratios when an acquisition was consolidated late in the year (TORNTPHARM/JB); history growth needs at least 3 year-on-year rates; forecast basis compared on the basis word only (MCX); 2027-01-01a: margin_basis=rolling5 option for calibration: each projected year's margin is the average of the 5 years before it, projected years included; default unchanged (current); 2026-12-31c: with a documented lambda below 1 the beta is the Damodaran global industry beta, not the regression against the Indian index (Yllod, 31 Dec 2026); 2026-12-31b: terminal-value check against the share of a company with the same growth path, constant cash margin, same WACC and terminal growth, + 10 points (Yllod, 31 Dec 2026; was the steady-state share at terminal growth from Year 1); cost-plus volume model from volume_inputs.csv: profit and plant follow volume, revenue and working capital follow volume x price, new plant only above the utilisation cap; 100-115% message no longer asks for a longer window at 10 years; beta clamped flag only when a bound applied; investments accounted for using the equity method added in the equity bridge; minority interest at or above total equity is not a data error when owners' equity is negative and the lines agree; default horizon 10 years (calibration of 31 Dec 2026: lowest median and 90th-percentile gap to price in both markets); listed stakes and listed subsidiaries' minority holders on shares held when entered, stake % otherwise; ROIC for the moat test and the capex-heavy exception on operating capital: CWIP left out except CWIP provably over 2 years old, strict ROIC shown alongside; minority holders of listed subsidiaries in holdings.csv at market value, the rest of the filed minority interest at book; under 2 years of revenue history: Not Meaningful unless a broker forecast for Years 1-2 or a given growth rate is used; documented lease figures from lease_inputs.csv; credit rating on borrowings only, lease-adjusted rating when lease-adjusted cover is below 1.5x; undocumented lease rate = government yield + 1 point; leases and borrowings each at their own rate; tax saving on debt at the marginal rate; India lease liabilities estimated from finance costs, bounded by lease payments, deducted as debt and in WACC; all 144 Yahoo industry labels mapped to Damodaran industries; cost of equity = risk-free + beta x mature-market premium + lambda x country risk premium, lambda 1 unless a documented override; actual cost of debt only up to the synthetic rate + 2 points and not below the risk-free rate; waste companies on Environmental & Waste Services; missing interest flagged; terminal value bands: capex-heavy exception only up to 100% of EV and with positive final-year FCFF; 100-115% forecast window too short; above 115% model breakdown; capex on producing assets: CWIP commissioned over 2 years, asset turnover fades to the historical median; terminal reinvestment = g / return on new capital, = WACC unless the ROIC moat test passes (then a 10-year fade to WACC); terminal sensitivity grid; broker forecast for Years 1-2 from forecasts.csv; cost of equity vs cost of debt and WACC-growth spread checks; terminal-value check against the steady-state share; terminal growth defaults to the rates table: India 5%, US 3%; working-capital check by industry; all three tabs take the DCF tab's inputs; one DCF engine for /dcf, /convergence and /reverse-dcf; sanity checks; missing years annualised; levered industry beta for financial firms; line-by-line working capital; maintenance + growth capex; industry beta on detailed industry, no floor on industry betas; synthetic cost of debt; no assumed debt; no MI cap; data-error gate)"
 
  
 def _json_safe(fn):
@@ -2261,6 +2261,31 @@ _ACQ_CACHE = {"mtime": None, "rows": {}}
 # (101% vs 104%) and failed where the window holds loss or COVID years of a
 # business that has since changed. An explicit margin_basis always wins.
 MARGIN_ROLLING_SECTORS = {"Energy", "Basic Materials"}
+# Memory chips (Yllod, 2 Jan 2027): DRAM and NAND margins swing with the
+# cycle (Micron 74.6% at the 2026 peak), so the margin held is the median of
+# the last 5 actual years, not the latest year.
+MEMORY_CYCLE_TICKERS = {"MU", "SNDK"}
+
+# Fast growers (Yllod, 2 Jan 2027): see the DCF engine
+FAST_GROWER_THRESHOLD = 0.25
+FAST_GROWER_CAP_HIGH = 0.30
+FAST_GROWER_CAP_LOW = 0.25
+FAST_GROWER_ROIC_SPREAD = 0.05
+FAST_GROWER_FADE_YEARS = 5
+
+
+def _splits_since(raw_ticker, market, as_of):
+    """(factor, [(ex_date, ratio)]) for splits and bonuses with an ex-date
+    strictly after as_of (3 Jan 2027). (1.0, []) when none or unreadable."""
+    try:
+        from data_store import splits_after
+        ev = splits_after(raw_ticker, as_of, market) if as_of else []
+    except Exception:
+        ev = []
+    f = 1.0
+    for _d, r in ev:
+        f *= r
+    return f, [(str(d), r) for d, r in ev]
 
 
 def _interim_record(raw_ticker, market, info, base_fy):
@@ -2433,9 +2458,9 @@ def get_dcf(
     # far outside anything the company has ever achieved, with no assumption
     # having been made anywhere. Now the margin is an explicit input.
     margin_basis: Optional[str] = Query(None,
-                                 description="current | average | median | rolling5 | custom; "
+                                 description="current | average | median | median5 | rolling5 | custom; "
                                              "default: rolling5 for Energy and Basic Materials, "
-                                             "current otherwise"),
+                                             "median5 for memory chips (MU, SNDK), current otherwise"),
     interim_balance: bool = Query(True, description=(
         "India: use the latest interim balance sheet (30 Sep for March year ends) for the "
         "equity bridge and share count, and value the company at that date")),
@@ -2885,6 +2910,7 @@ def get_dcf(
         bs_present_series, nct_prior_series = [], []
         lines_present_series, prior_lines_series, prior_extra_series = [], [], []
         _fc_addback_years = []
+        _opex_missing_years, _opex_from_ebit_years = [], []
         _year_sources = info.get("_year_sources") or {}
 
         for col in range(n_years):
@@ -2913,13 +2939,20 @@ def get_dcf(
             else:
                 yr_tax = 0.25
 
-            # OpEx
-            if opex_row:
-                opex = abs(safe_float(income_df, opex_row, col) or 0.0)
+            # OpEx. A year with no cost line is missing data, not a year with
+            # no costs (3 Jan 2027, Yllod): it used to read as 0 and gave a
+            # 100% operating margin (ETN 2022, CVNA 2021). Without the cost
+            # line, revenue - operating income is used; with neither the year
+            # has no cost (None) and is left out of margins and cost fits.
+            ebit_row_fb = find_row(income_df, "ebit") or find_row(income_df, "operating income")
+            _opx_raw = safe_float(income_df, opex_row, col) if opex_row else None
+            if _opx_raw:
+                opex = abs(_opx_raw)
             else:
-                ebit_row_fb = find_row(income_df, "ebit") or find_row(income_df, "operating income")
-                ebit_val    = safe_float(income_df, ebit_row_fb, col) or 0.0
-                opex        = abs(revenue - ebit_val)
+                ebit_val = safe_float(income_df, ebit_row_fb, col)
+                opex = abs(revenue - ebit_val) if ebit_val is not None else None
+                if opex_row and opex is not None:
+                    _opex_from_ebit_years.append(str(_col_year(income_df.columns[col]) or ""))
 
             # Ind-AS "total expenses" INCLUDE finance costs, so revenue minus
             # expenses is profit AFTER interest. Free cash flow to the firm is
@@ -2928,9 +2961,18 @@ def get_dcf(
             # operating expenses for years filed with NSE.
             _ylab = str(_col_year(income_df.columns[col]) or "")
             _int_y = safe_float(income_df, interest_row, col)
-            if (opex_row and _int_y and "nse" in str(_year_sources.get(_ylab) or "").lower()):
+            if (opex_row and _opx_raw and _int_y
+                    and "nse" in str(_year_sources.get(_ylab) or "").lower()):
                 opex = max(opex - abs(_int_y), 0.0)
                 _fc_addback_years.append(_ylab)
+            if opex is not None and opex <= 0:
+                opex = None                       # no costs at all: not data
+            if opex is None:
+                if col == 0 or not revenue_series:
+                    return {"error": f"Operating costs are missing for the latest year "
+                                     f"(FY{_ylab}): the margin would read as 100%, so the "
+                                     f"DCF is not computed. Re-ingest the company."}
+                _opex_missing_years.append(_ylab)
 
             # Balance sheet values, from the balance sheet of the SAME year
             bcol = _bal_col_for(col)
@@ -3311,18 +3353,18 @@ def get_dcf(
             # CapEx (which is computed as dPP&E + depreciation). That
             # understated free cash flow by roughly the full D&A figure every
             # year, in every valuation this app has ever produced.
-            nop    = rev - opex
-            nop_at = nop * (1 - t)
+            nop    = rev - opex if opex is not None else None
+            nop_at = nop * (1 - t) if nop is not None else None
             fcff   = (nop_at + depr - d_nwc - capex
-                      if d_nwc is not None and capex is not None else None)
+                      if d_nwc is not None and capex is not None and nop_at is not None else None)
 
             historical_table.append({
                 "year":               year_labels[i],
                 "revenue":            round(rev,   2),
-                "operating_expenses": round(-opex,  2),
-                "nop":                round(nop,   2),
+                "operating_expenses": round(-opex,  2) if opex is not None else None,
+                "nop":                round(nop,   2) if nop is not None else None,
                 "tax_rate":           round(t,     4),
-                "nop_after_tax":      round(nop_at,2),
+                "nop_after_tax":      round(nop_at,2) if nop_at is not None else None,
                 "depreciation_addback": round(depr, 2),
                 "delta_nwc":          round(-d_nwc, 2) if d_nwc is not None else None,
                 "capex":              round(-capex, 2) if capex is not None else None,
@@ -3687,12 +3729,61 @@ def get_dcf(
                                                "from the stored base year" if not _rep_ok else
                                                "pro-forma revenue is not above the reported revenue"))
 
+        def _ic_operating(r):
+            _cw = r.get("bs_cwip") or 0.0
+            _aged = r.get("cwip_over_2y_min")
+            _kept = _cw if _aged is None else min(_aged, _cw)
+            return (r.get("bs_net_ppe") or 0.0) - _cw + _kept + (r.get("bs_wc") or 0.0)
+
         proj_rev_list  = project_fading(base_rev * _pf_k, revenue_growth,
                                         terminal_growth_rate, projection_years)
         growth_path    = [round(revenue_growth if projection_years == 1
                           else revenue_growth + (terminal_growth_rate - revenue_growth)
                                * (i / projection_years), 4)
                           for i in range(projection_years)]
+
+        # ── Fast growers (Yllod, 2 Jan 2027) ─────────────────────────────────
+        # A history growth rate above 25% (LLOYDSME 92%, PREMIERENE 107%,
+        # NVDA 65%) faded over 10 years compounds into values far above the
+        # price. Year 1 is capped, and growth fades linearly to terminal
+        # growth over 5 years (terminal from Year 6). The higher cap (30%)
+        # needs proof the growth pays for itself: positive free cash flow in
+        # the latest year, or median ROIC at least WACC + 5 points; else 25%.
+        # History growth only: a given start_growth (scenarios, Reverse DCF)
+        # is left alone, and a broker forecast replaces Years 1-2 below.
+        _fg_info = {"applies": False, "threshold": FAST_GROWER_THRESHOLD}
+        if start_growth is None and revenue_growth > FAST_GROWER_THRESHOLD:
+            _fcff_0 = historical_table[0].get("fcff") if historical_table else None
+            _roics_fg = sorted(r["nop_after_tax"] / _ic_operating(r) for r in historical_table
+                               if r.get("nop_after_tax") is not None and r.get("bs_wc") is not None
+                               and r.get("bs_net_ppe") is not None and _ic_operating(r) > 0)
+            _roic_fg = ((_roics_fg[len(_roics_fg) // 2] if len(_roics_fg) % 2 else
+                         (_roics_fg[len(_roics_fg) // 2 - 1] + _roics_fg[len(_roics_fg) // 2]) / 2)
+                        if _roics_fg else None)
+            _fcf_ok = _fcff_0 is not None and _fcff_0 > 0
+            _roic_ok = _roic_fg is not None and _roic_fg >= wacc + FAST_GROWER_ROIC_SPREAD
+            _cap_fg = FAST_GROWER_CAP_HIGH if (_fcf_ok or _roic_ok) else FAST_GROWER_CAP_LOW
+            _g1_fg = min(revenue_growth, _cap_fg)
+            _n_fade = min(FAST_GROWER_FADE_YEARS, projection_years)
+            _gp_fg = [_g1_fg + (terminal_growth_rate - _g1_fg) * min(i, _n_fade) / _n_fade
+                      for i in range(projection_years)]
+            _v, proj_rev_list = base_rev * _pf_k, []
+            for _g in _gp_fg:
+                _v *= (1 + _g)
+                proj_rev_list.append(_v)
+            growth_path = [round(x, 4) for x in _gp_fg]
+            _fg_info = {"applies": True, "threshold": FAST_GROWER_THRESHOLD,
+                        "history_growth": round(revenue_growth, 4),
+                        "latest_fcff": round(_fcff_0, 2) if _fcff_0 is not None else None,
+                        "median_roic": round(_roic_fg, 4) if _roic_fg is not None else None,
+                        "roic_needed": round(wacc + FAST_GROWER_ROIC_SPREAD, 4),
+                        "higher_cap_earned": bool(_fcf_ok or _roic_ok),
+                        "year_one_cap": _cap_fg, "year_one_growth": round(_g1_fg, 4),
+                        "fade_years": _n_fade,
+                        "rule": ("history growth above 25%: Year 1 capped at 30% with positive "
+                                 "latest free cash flow or median ROIC >= WACC + 5 points, else "
+                                 "25%; linear fade to terminal growth over 5 years")}
+            revenue_growth = _g1_fg
 
         # ── Broker forecast for Years 1 and 2 (decided with Yllod, 25 Dec) ───
         # Used only when: growth_source is auto, no start_growth was given
@@ -3749,6 +3840,11 @@ def get_dcf(
                         _gp.append(_g)
                     proj_rev_list = _rev_path[:projection_years]
                     growth_path = [round(x, 4) for x in _gp[:projection_years]]
+                    if _fg_info.get("applies"):
+                        # the broker's Years 1-2 replace the capped history path
+                        revenue_growth = raw_revenue_growth
+                        _fg_info = {"applies": False, "threshold": FAST_GROWER_THRESHOLD,
+                                    "why_not_used": "a broker forecast sets Years 1-2"}
                     _fc_info = {"used": True, "source": "broker forecast",
                                 "years": [f"FY{_base_fy + 1}"] + ([f"FY{_base_fy + 2}"] if _two else []),
                                 "broker": _y1r["source"], "report_date": _y1r["report_date"],
@@ -3804,6 +3900,10 @@ def get_dcf(
             for _rv in proj_rev_list:
                 _gp_cp.append(_rv / _pr - 1); _pr = _rv
             growth_path = [round(x, 4) for x in _gp_cp]
+            if _fg_info.get("applies"):
+                revenue_growth = raw_revenue_growth
+                _fg_info = {"applies": False, "threshold": FAST_GROWER_THRESHOLD,
+                            "why_not_used": "the volume model (volume_inputs.csv) sets the revenue path"}
             _cp = {"applied": True,
                    "volume_growth_path": [round(x, 4) for x in _vol_g],
                    "price_change_path": [round(x, 4) for x in _px_g],
@@ -3844,6 +3944,10 @@ def get_dcf(
                             else "current")
             _margin_basis_source = ("sector default (rolling 5-year margin for Energy and "
                                     "Basic Materials, latest year otherwise)")
+            if raw_ticker.upper().replace(".NS", "") in MEMORY_CYCLE_TICKERS:
+                margin_basis = "median5"
+                _margin_basis_source = ("memory-chip cycle: median of the last 5 actual "
+                                        "years' margins (Yllod, 2 Jan 2027)")
         if margin_basis == "rolling5" and hist_margins:
             _win = list(reversed(hist_margins[:5]))           # oldest -> newest
             _n_w = len(_win)
@@ -3855,6 +3959,10 @@ def get_dcf(
             margin_used = margin_path[0]
         elif margin_basis == "average" and hist_margins:
             margin_used = sum(hist_margins) / len(hist_margins)
+        elif margin_basis == "median5" and hist_margins:
+            _w5 = sorted(hist_margins[:5])
+            _n5 = len(_w5)
+            margin_used = _w5[_n5 // 2] if _n5 % 2 else (_w5[_n5 // 2 - 1] + _w5[_n5 // 2]) / 2
         elif margin_basis == "median" and hist_margins:
             s = sorted(hist_margins)
             margin_used = s[len(s) // 2]
@@ -4337,12 +4445,6 @@ def get_dcf(
         # in either.
         _MOAT_FADE_YEARS = 10
 
-        def _ic_operating(r):
-            _cw = r.get("bs_cwip") or 0.0
-            _aged = r.get("cwip_over_2y_min")
-            _kept = _cw if _aged is None else min(_aged, _cw)
-            return (r.get("bs_net_ppe") or 0.0) - _cw + _kept + (r.get("bs_wc") or 0.0)
-
         def _median(vals):
             v = sorted(vals)
             if not v:
@@ -4668,8 +4770,14 @@ def get_dcf(
             _sh_i = _itm.get("shares")
             _itm_info["annual_shares"] = shares_outstanding
             if _sh_i and _sh_i > 0:
-                shares_outstanding = float(_sh_i)
+                # splits and bonuses with an ex-date after the interim date
+                # (Bosch: x20 ex 23 Dec 2026 after a 30 Sep count)
+                _f_i, _ev_i = _splits_since(raw_ticker, market, _itm.get("period_end"))
+                shares_outstanding = float(_sh_i) * _f_i
                 _itm_info["shares"] = shares_outstanding
+                if _ev_i:
+                    _itm_info["shares_filed"] = float(_sh_i)
+                    _itm_info["splits_after_interim"] = _ev_i
             else:
                 _itm_info["shares"] = None
                 _itm_info["shares_note"] = "no checked share count in the interim filing; annual count kept"
@@ -5128,6 +5236,7 @@ def get_dcf(
                          "caused it rather than guessed at."),
             },
             "assumptions_applied": {
+                "fast_grower": _fg_info,
                 "revenue_growth": {
                     "raw_from_data":  round(raw_revenue_growth, 4),
                     "year_one_used":  round(revenue_growth, 4),
@@ -5326,6 +5435,15 @@ def get_dcf(
                 },
                 "acquisition_pro_forma": _acq_info,
                 "interim_balance_sheet": _itm_info,
+                # splits and bonuses after the annual count's date (3 Jan 2027)
+                "share_count_splits": {
+                    "filed_count": info.get("_shares_raw"),
+                    "filed_as_of": (str(info.get("_shares_raw_as_of"))
+                                    if info.get("_shares_raw_as_of") else None),
+                    "factor":      info.get("_shares_split_factor", 1.0),
+                    "events":      info.get("_shares_splits", []),
+                    "note":        info.get("_shares_split_note"),
+                },
                 "operating_margin": {
                     "basis":            margin_basis,
                     "basis_source":     _margin_basis_source,
@@ -5338,6 +5456,8 @@ def get_dcf(
                                          if hist_margins else None),
                     "historical_avg":   (round(sum(hist_margins)/len(hist_margins), 4)
                                          if hist_margins else None),
+                    "years_without_costs": _opex_missing_years or None,
+                    "years_cost_from_operating_income": _opex_from_ebit_years or None,
                     "note": ("Costs are projected as a function of revenue at "
                              "this margin, so margins stay flat unless you "
                              "change the basis. Previously revenue and costs "
@@ -7783,6 +7903,22 @@ def get_ideas(
                 WHERE severity = 'red_flag'
                   AND event_date >= CURRENT_DATE - INTERVAL '180 days'
                 GROUP BY ticker
+            ),
+            -- splits and bonuses after the stored count's date (3 Jan 2027):
+            -- the price is already on the new basis, EPS is not
+            split_f AS (
+                SELECT c2.ticker, EXP(SUM(LN(cs.ratio))) AS f
+                FROM companies c2
+                JOIN corporate_splits cs ON cs.ticker = c2.ticker
+                                        AND cs.ex_date > c2.shares_as_of
+                WHERE cs.ratio > 0
+                GROUP BY c2.ticker
+            ),
+            c AS (
+                SELECT c0.ticker, c0.name, c0.sector, c0.market,
+                       c0.eps / COALESCE(sf.f, 1) AS eps,
+                       c0.shares_outstanding * COALESCE(sf.f, 1) AS shares_outstanding
+                FROM companies c0 LEFT JOIN split_f sf ON sf.ticker = c0.ticker
             )
             SELECT c.ticker, c.name, c.sector, c.eps, c.shares_outstanding,
                    q.grade, q.score,
@@ -7795,7 +7931,7 @@ def get_ideas(
                     + COALESCE(s.rank_vs_200dma, 50) * 0.15
                     + (100 - COALESCE(s.rank_volatility, 50)) * 0.10
                    ) AS composite
-            FROM companies c
+            FROM c
             JOIN latest_sig s ON s.ticker = c.ticker
             JOIN latest_q   q ON q.ticker = c.ticker
             LEFT JOIN flags f ON f.ticker = c.ticker
@@ -7811,6 +7947,11 @@ def get_ideas(
         sql += f" ORDER BY {order} LIMIT %s"
         params.append(limit)
 
+        try:                                   # corporate_splits, shares_as_of
+            from data_store import _ensure_new_columns
+            _ensure_new_columns()
+        except Exception:
+            pass
         with _conn() as conn:
             with conn.cursor() as cur:
                 cur.execute("SET statement_timeout = '60s'")
@@ -8063,7 +8204,7 @@ def get_technicals(
         return {"error": f"Technicals failed: {e}"}
         
 # ── RESIDUAL INCOME MODEL AND JUSTIFIED PRICE TO BOOK ────────────────────────
-RIM_BUILD = ("2027-01-03a (share count from the interim balance sheet when the store holds one for the year after the latest annual year (book value stays annual; decided with Yllod, 1 Jan 2027); 2026-12-29a (banks valued on adjusted book value, book less net NPAs, "
+RIM_BUILD = ("2027-01-03b (interim share count moved to today by splits and bonuses with an ex-date after the interim date; annual count likewise through the store read; 2027-01-03a: share count from the interim balance sheet when the store holds one for the year after the latest annual year (book value stays annual; decided with Yllod, 1 Jan 2027); 2026-12-29a (banks valued on adjusted book value, book less net NPAs, "
              "as Indian brokers do: residual income and justified P/B start from it, "
              "market P/ABV shown next to P/B; plain book, labelled, when no NPA is filed; "
              "justified price to book and market-implied ROE alongside; "
@@ -8240,9 +8381,12 @@ def get_residual_income(
         except Exception as _e:
             _ri, _ri_why = None, str(_e)[:100]
         if _ri and _ri.get("shares") and _ri["shares"] > 0:
+            _f_r, _ev_r = _splits_since(raw, market, _ri.get("period_end"))
             _rim_itm_info = {"used": True, "period_end": str(_ri["period_end"]),
-                             "shares": float(_ri["shares"]), "annual_shares": shares}
-            shares = float(_ri["shares"])
+                             "shares": float(_ri["shares"]) * _f_r, "annual_shares": shares}
+            if _ev_r:
+                _rim_itm_info.update(shares_filed=float(_ri["shares"]), splits_after_interim=_ev_r)
+            shares = float(_ri["shares"]) * _f_r
         elif _ri:
             _rim_itm_info["why_not_used"] = "the interim filing has no checked share count"
         elif _ri_why:
@@ -8435,6 +8579,9 @@ def get_residual_income(
         return {
             "rim_build":  RIM_BUILD,
             "interim_share_count": _rim_itm_info,
+            "share_count_splits": {"factor": info.get("_shares_split_factor", 1.0),
+                                   "events": info.get("_shares_splits", []),
+                                   "note": info.get("_shares_split_note")},
             "ticker":     raw,
             "market":     market,
             "data_source": data_source,
