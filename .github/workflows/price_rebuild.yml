@@ -5,6 +5,9 @@ name: Price Rebuild
 #   action repair,  target TICKER     : one ticker (e.g. HERCULES.NS)
 #   action signatures (target ignored): only recompute the price signatures
 #                                       in full; always a real run
+#   action splits,  target india | us : record split and bonus events since
+#                                       2025 (NSE corporate actions, then
+#                                       Yahoo); prices not touched (3 Jan 2027)
 # Dry run (the default) only reads and starts at once. A real run writes
 # prices, so it joins the supabase-writes queue with the nightly refresh,
 # overnight and full backfill, and never runs at the same time as them.
@@ -16,12 +19,12 @@ on:
   workflow_dispatch:
     inputs:
       action:
-        description: "rebuild (a whole market), repair (one ticker) or signatures (recompute only)"
+        description: "rebuild (a whole market), repair (one ticker), signatures (recompute only) or splits (record events for a market)"
         type: choice
-        options: [rebuild, repair, signatures]
+        options: [rebuild, repair, signatures, splits]
         default: rebuild
       target:
-        description: "india or us for rebuild; a ticker such as HERCULES.NS for repair"
+        description: "india or us for rebuild and splits; a ticker such as HERCULES.NS for repair"
         required: true
         default: us
       dry_run:
@@ -51,8 +54,8 @@ jobs:
         run: pip install -r requirements.txt
       - name: Check the inputs
         run: |
-          if [ "$ACTION" = "rebuild" ] && [ "$TARGET" != "india" ] && [ "$TARGET" != "us" ]; then
-            echo "rebuild needs target india or us, got '$TARGET'"; exit 1; fi
+          if { [ "$ACTION" = "rebuild" ] || [ "$ACTION" = "splits" ]; } && [ "$TARGET" != "india" ] && [ "$TARGET" != "us" ]; then
+            echo "$ACTION needs target india or us, got '$TARGET'"; exit 1; fi
           if [ "$ACTION" = "repair" ] && ! [[ "$TARGET" =~ ^[A-Za-z0-9.\&_-]{1,20}$ ]]; then
             echo "repair needs one ticker, got '$TARGET'"; exit 1; fi
       - name: Run
