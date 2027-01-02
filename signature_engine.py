@@ -21,7 +21,7 @@ import pandas as pd
 import numpy as np
 from data_store import _conn
 
-SIGNATURE_BUILD = "2027-01-01 (beta leaves out daily moves over 40% from the stock and the index; 2026-09-27: update writes recent window only; table stays weekly)"
+SIGNATURE_BUILD = "2027-01-03a (weekly sampling keeps each stock's last trading day of every week, so a market closed on Friday keeps that week and each stock keeps its own latest close (US stopped at 18 Dec 2026 when 25 Dec and 1 Jan were holidays); clean-up removes only earlier rows of the same stock and week; 2027-01-01: beta leaves out daily moves over 40% from the stock and the index; 2026-09-27: update writes recent window only; table stays weekly)"
 
 
 def _init_table():
@@ -264,13 +264,20 @@ def backfill_signatures(full_rebuild: bool = True, recent_days: int = None,
     # analysis we run while cutting this table - which was 63% of the whole
     # database - by roughly 80%.
     #
-    # The most recent date is always kept, so "today's signature" stays exact.
+    # One row per stock per week: the stock's LAST trading day of that week
+    # (Monday-based weeks, as Postgres date_trunc('week')). Normally Friday;
+    # Thursday when Friday is a holiday; and in the current week the stock's
+    # own latest close, so "today's signature" stays exact for every market.
+    # Until 3 Jan 2027 this kept Fridays plus the single latest date across
+    # ALL stocks, so a Friday holiday dropped the week and a market whose
+    # last close came before the other market's (US 31 Dec vs India 1 Jan)
+    # had no latest row at all: US signatures stopped at 18 Dec 2026.
     if sample_weekly:
         before = len(feats)
         feats = feats.sort_values(["ticker", "date"])
-        latest_date = feats["date"].max()
-        keep = (feats["date"].dt.dayofweek == 4) | (feats["date"] == latest_date)
-        feats = feats[keep]
+        week = feats["date"] - pd.to_timedelta(feats["date"].dt.weekday, unit="D")
+        last_in_week = feats.groupby([feats["ticker"], week])["date"].transform("max")
+        feats = feats[feats["date"] == last_in_week]
         print(f"  weekly sampling: {before:,} → {len(feats):,} rows "
               f"({100 - len(feats)/before*100:.0f}% smaller)")
 
@@ -396,21 +403,26 @@ def backfill_signatures(full_rebuild: bool = True, recent_days: int = None,
     print(f"  {written:,} of {len(rows):,} rows written ({time.time()-t0:.0f}s)")
 
     # ── Keep the table weekly ────────────────────────────────────────────
-    # Sampling keeps Fridays plus the latest date. Tomorrow the latest date
-    # moves on, but yesterday's non-Friday "latest" row was already written
-    # and nothing removed it - so the recent end of the table slowly turned
-    # daily again. That bloats storage and, worse, breaks the base-rate
-    # engine, whose horizons count ROWS as weeks (1m = 4 rows). Remove the
-    # stale mid-week rows in the window, only after a clean write.
+    # Yesterday's row was that week's latest then; tonight a later day of the
+    # same week replaces it as the week's row, but the old row stays unless
+    # removed - and the table would slowly turn daily. That bloats storage
+    # and, worse, breaks the base-rate engine, whose horizons count ROWS as
+    # weeks (1m = 4 rows). Remove, in the window, every row that has a later
+    # row of the same stock in the same week, only after a clean write.
     if cutoff is not None and sample_weekly and not failed_batches:
         try:
             conn = _connect_with_retry()
             try:
                 with conn.cursor() as cur:
-                    cur.execute("""DELETE FROM stock_signatures
-                                   WHERE date >= %s AND date < %s
-                                     AND EXTRACT(ISODOW FROM date) <> 5""",
-                                (cutoff.date(), latest_date.date()))
+                    cur.execute("""DELETE FROM stock_signatures s
+                                   WHERE s.date >= %s
+                                     AND EXISTS (
+                                       SELECT 1 FROM stock_signatures t
+                                       WHERE t.ticker = s.ticker
+                                         AND t.date > s.date
+                                         AND date_trunc('week', t.date)
+                                             = date_trunc('week', s.date))""",
+                                (cutoff.date() - pd.Timedelta(days=7),))
                     removed = cur.rowcount
                 conn.commit()
             finally:
