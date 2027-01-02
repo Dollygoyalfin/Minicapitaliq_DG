@@ -4,7 +4,7 @@ FMP Data Layer for MiniTradeIQ
 Fetches financial statements from Financial Modeling Prep's /stable API
 and converts them into the SAME shape that yfinance returns
 (income_df, balance_df, cashflow_df as pandas DataFrames with line-item
-names as the index, and an `info` dict) — so dcf_endpoint.py,
+names as the index, and an `info` dict), so dcf_endpoint.py,
 screener_endpoint.py etc. don't need to change their find_row() logic
 at all. Only the data source changes.
 
@@ -277,7 +277,7 @@ def _fetch_from_yfinance(ticker: str):
     return result
 
 
-# ── FMP fetcher — builds the unified shape ──────────────────────────────────────
+# ── FMP fetcher: builds the unified shape ──────────────────────────────────────
 
 def _fetch_from_fmp(ticker: str):
     cache_key = f"fmp:{ticker}"
@@ -316,11 +316,11 @@ def _fetch_from_fmp(ticker: str):
 
 def get_stooq_price(ticker: str, market: str = "us"):
     """
-    Free price fallback via Stooq CSV (no auth, no key). US tickers only —
+    Free price fallback via Stooq CSV (no auth, no key). US tickers only:
     format 'aapl.us'. Returns float close price or None.
     """
     if market.lower() == "india":
-        return None  # Stooq NSE coverage is unreliable — India stays on yfinance
+        return None  # Stooq NSE coverage is unreliable; India stays on yfinance
     sym = ticker.lower().replace(".ns", "") + ".us"
     url = f"https://stooq.com/q/l/?s={sym}&f=sd2t2ohlcv&h&e=csv"
     try:
@@ -356,12 +356,17 @@ def _mark_ingest_attempt():
     _INGEST_LOG.append(time.time())
 
 
+class PriceOnlyCompany(RuntimeError):
+    """The company is in the store for prices only (no annual year of its
+    current business yet)."""
+
+
 def get_company_data(ticker: str, market: str = "us", source: str = "auto"):
     """
     Returns (info, income_df, balance_df, cashflow_df, data_source_label).
 
     READ ORDER (this is the key to eliminating rate limits):
-      1. YOUR STORE (Postgres) — instant, no rate limits, fundamentals
+      1. YOUR STORE (Postgres): instant, no rate limits, fundamentals
          + live price fetched separately (small fast call)
       2. If not in store → live fetch (SEC/yfinance/FMP) as fallback
 
@@ -408,7 +413,24 @@ def get_company_data(ticker: str, market: str = "us", source: str = "auto"):
                         info["priceToBook"] = live_price / info["bookValue"]
                 return (info, inc, bal, cf, info.get("_data_source", "store"))
         except Exception:
-            # Store unavailable (e.g. DATABASE_URL not set) — fall through to live
+            # Store unavailable (e.g. DATABASE_URL not set): fall through to live
+            pass
+
+        # A price-only company (3 Jan 2027: HEGAM and HEGRAPHITE after the HEG
+        # demerger) has no annual year of today's business yet. Without this
+        # check the request fell through to Yahoo, whose figures for HEGAM are
+        # the old HEG's (about 99% graphite), and a valuation of a business
+        # the company no longer owns was shown.
+        try:
+            from data_store import is_price_only
+            if is_price_only(raw_ticker, market):
+                raise PriceOnlyCompany(
+                    f"{raw_ticker.replace('.NS', '')} is tracked for prices only: its business "
+                    f"changed (a demerger) and it has no full annual year since, so no "
+                    f"valuation is shown until its first clean annual results.")
+        except PriceOnlyCompany:
+            raise
+        except Exception:
             pass
 
         if source == "store":
@@ -422,7 +444,7 @@ def get_company_data(ticker: str, market: str = "us", source: str = "auto"):
         # calls from one server IP and get us blocked.
         if _ingest_budget_available():
             try:
-                print(f"[ingest-on-demand] {raw_ticker} not in store — ingesting once")
+                print(f"[ingest-on-demand] {raw_ticker} not in store, ingesting once")
                 _mark_ingest_attempt()
                 if is_india:
                     from india_data_pipeline import ingest_india_own
@@ -458,6 +480,13 @@ def get_company_data(ticker: str, market: str = "us", source: str = "auto"):
         try:
             from sec_edgar_layer import get_sec_company_data
             info, inc, bal, cf = get_sec_company_data(raw_ticker.replace(".NS", ""))
+            # splits and bonuses after the count's date (3 Jan 2027); the
+            # store read does the same, and the result is safe to store
+            try:
+                from data_store import apply_splits
+                apply_splits(info, raw_ticker, "us")
+            except Exception as _sp_err:
+                info["_shares_split_note"] = f"splits not checked ({str(_sp_err)[:80]})"
             return (info, inc, bal, cf, "sec_edgar")
         except Exception as sec_err:
             try:
